@@ -37,12 +37,31 @@ from gpustack.schemas.clusters import (
     ClusterProvider,
 )
 from gpustack.cloud_providers.common import factory
-from gpustack.routes.proxy import proxy_to
+from gpustack.routes.proxy import CREDENTIAL_HEADERS, proxy_to
 from gpustack.schemas.principals import platform_principal_id
 
 router = APIRouter()
 
 _LINKED_CLUSTER_PREVIEW_LIMIT = 5
+_PROVIDER_PROXY_STRIPPED_HEADERS = frozenset(
+    (*CREDENTIAL_HEADERS, "proxy-authorization", "cookie")
+)
+
+
+def _build_provider_proxy_headers(
+    provider_cls: Any,
+    key: Optional[str],
+    secret: Optional[str],
+    options: Dict[str, Any],
+    headers: Dict[str, str],
+) -> Dict[str, str]:
+    """Strip caller credentials before attaching the provider auth header."""
+    cleaned = {
+        header_name: header_value
+        for header_name, header_value in headers.items()
+        if header_name.lower() not in _PROVIDER_PROXY_STRIPPED_HEADERS
+    }
+    return provider_cls.process_header(key, secret, options, cleaned)
 
 
 async def _query_referencing_clusters(
@@ -297,16 +316,17 @@ async def proxy_cluster_provider_api(
     """
 
     credential = await CloudCredential.one_by_id(session=session, id=id)
-    if not credential:
+    if not credential or credential.deleted_at is not None:
         raise NotFoundException(message=f"Credential {id} not found")
-    # Proxying via the credential's secret bridges into the cloud
-    # provider's API; treat as a "use" / read-class permission, gated
-    # the same way as a visibility check.
+    # Check visibility first so callers outside the owning organization get 404
+    # without learning whether the credential exists, then require org-owner or
+    # platform-admin privileges before spending the stored secret upstream.
     assert_resource_visible(
         ctx,
         credential,
         not_found_message=f"Credential {id} not found",
     )
+    assert_org_owned_writable(ctx, credential, resource_label="cloud credential")
     if credential.provider in [ClusterProvider.Docker, ClusterProvider.Kubernetes]:
         raise NotFoundException(message=f"Provider {credential.provider} not supported")
     provider = factory.get(credential.provider, None)
@@ -342,7 +362,11 @@ async def proxy_cluster_provider_api(
         **(credential.options or {}),
     }
     header_modifier = partial(
-        provider[0].process_header, credential.key, credential.secret, options
+        _build_provider_proxy_headers,
+        provider[0],
+        credential.key,
+        credential.secret,
+        options,
     )
     response = await proxy_to(request, url, header_modifier)
     if response.status_code in [401, 403, 404]:

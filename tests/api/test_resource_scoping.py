@@ -30,7 +30,7 @@ from gpustack.schemas.clusters import (
     GpuInstanceOptions,
     K8sOptions,
 )
-from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server import services as services_module
 
 OWNER_PRINCIPAL = 999
@@ -414,7 +414,7 @@ async def test_provider_proxy_rejects_host_override(monkeypatch):
         await cloud_credentials_route.proxy_cluster_provider_api(
             request=request,
             session=MagicMock(),
-            ctx=_user_ctx(),
+            ctx=_user_ctx(org_role=OrgRole.OWNER),
             id=1,
             path="//evil.example.com/steal",
         )
@@ -456,7 +456,7 @@ async def test_provider_proxy_allows_provider_path(monkeypatch):
     result = await cloud_credentials_route.proxy_cluster_provider_api(
         request=request,
         session=MagicMock(),
-        ctx=_user_ctx(),
+        ctx=_user_ctx(org_role=OrgRole.OWNER),
         id=1,
         path="v2/account",
     )

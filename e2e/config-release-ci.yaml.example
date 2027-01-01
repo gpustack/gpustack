@@ -1,0 +1,27 @@
+# Copy to e2e/config-release-ci.yaml for CI release runs. The workflow
+# generates this file from the example per matrix item, substituting the
+# hardware route's values, so edit the route in
+# e2e/release_hardware.yaml rather than hardcoding machine facts here.
+#
+# Placeholders (all replaced by the workflow):
+#   __GPU_TYPE__        route gpu_type (nvidia / amd / ascend)
+#   __DOCKER_RUNTIME__  route docker_runtime
+#   __CACHE_DIR__       route cache_dir (shared across runs)
+#   __DATA_DIR__        route data_dir base (per-run suffix is appended
+#                       automatically by the release run preparation)
+#   __ARTIFACTS_DIR__   $RUNNER_TEMP/artifacts
+test_mode: deploy
+edition: community
+gpu:
+  type: __GPU_TYPE__
+docker:
+  runtime: __DOCKER_RUNTIME__
+  cache_dir: __CACHE_DIR__
+  data_dir: __DATA_DIR__
+  # First boot of a release container runs migrations and the gateway;
+  # CI machines are slower than a laptop.
+  health_timeout: 900
+test:
+  cleanup: true
+  artifacts_dir: __ARTIFACTS_DIR__
+  save_logs_on_failure: true

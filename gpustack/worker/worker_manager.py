@@ -24,6 +24,8 @@ from gpustack.ssl_context import make_ssl_context
 from gpustack.utils import platform
 from gpustack.worker.collector import WorkerStatusCollector
 from gpustack.config.registration import (
+    clear_registration_key,
+    get_or_create_registration_key,
     registration_client,
     read_worker_token,
     write_worker_token,
@@ -131,7 +133,8 @@ class WorkerManager:
             self._prepare_clients(token)
             return self._clientset, worker_registerred.worker_config
         except Exception as e:
-            logger.error(f"Failed to register worker: {e}")
+            # Some transport errors, such as httpx.ReadTimeout, have no message.
+            logger.error(f"Failed to register worker: {str(e) or type(e).__name__}")
             raise
 
     async def _register_worker(self) -> WorkerRegistrationPublic:
@@ -170,12 +173,16 @@ class WorkerManager:
                     "worker_version": resolve_version_info()[0],
                 }
             )
-            created = await self._registration_client.create_async(to_register)
+            created = await self._registration_client.create_async(
+                to_register,
+                idempotency_key=get_or_create_registration_key(self._cfg.data_dir),
+            )
             logger.info(
                 f"Worker {created.name} registered with worker_id {created.id}."
             )
             set_worker_name(self._cfg.data_dir, created.name)
             set_legacy_uuid(self._cfg.data_dir, created.worker_uuid)
+            clear_registration_key(self._cfg.data_dir)
             return created
         finally:
             # The registration client is single-use. Close it so its pooled

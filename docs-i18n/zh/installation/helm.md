@@ -185,6 +185,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    首次连接到空 OceanBase 数据库安装时，初始数据库迁移耗时可能超过默认的 300 秒 Server 启动探针时限（`server.startupProbe.failureThreshold=30`、`periodSeconds=10`）。建议在首次安装时调高 `server.startupProbe.failureThreshold`（例如设为 `90`，提供 15 分钟启动窗口）：
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### 使用自定义证书启用 HTTPS { #enabling-https-with-a-custom-certificate }
 
 通过 `server.ingress.tls` 提供 PEM 格式的证书和密钥内容。两者均设置后，Ingress 协议将变为 HTTPS：
@@ -298,6 +309,18 @@ worker:
 
 这样网关只承载客户端推理流量，网关重启不再影响 Worker 的注册、心跳和 watch。代理模式本身参见 [Worker 连接模式](../user-guide/cluster-management.md#worker-connection-modes)。
 
+### 在 Higress 中隔离 Watch 请求 { #isolating-watch-requests-in-higress }
+
+指向 Server `/v2` API 的 Watch 长连接过去走网关的 `/` 路由，每个请求都会在每个推理 Wasm 过滤器里创建一个 context。context 会钉住创建它的 Wasm VM 代际，因此只要流还开着，Higress 就无法释放旧 VM。Server 现在默认把整个 `/v2` 前缀与这些过滤器隔离：它在主 Ingress 旁创建一个 `<release>-api` Ingress（`/v2`，`pathType: Prefix`），以及一个在该路由上禁用推理 Wasm 过滤器的 EnvoyFilter。鉴权和请求头清洗仍然生效；已有的流在重连前继续使用原路由。
+
+由 Server 的 `gateway_watch_isolation` 配置项（`--gateway-watch-isolation`、`GPUSTACK_GATEWAY_WATCH_ISOLATION`）控制：
+
+- `auto`（默认）：网关为 Higress 2.2.8 及以上时启用。版本号读取网关命名空间中 `higress-config` ConfigMap、其次 `higress-gateway` Deployment 上的 `app.kubernetes.io/version` 标签；内置网关使用其打包的版本。无法确定版本时隔离关闭，Server 会在日志中说明原因。
+- `on`：无论网关版本都启用。仅用于已知支持按路由 `FilterConfig.disabled` 的网关；旧版 Envoy 会拒绝整个路由配置。
+- `off`：不创建资源，并删除之前创建的资源。
+
+对于更早的 Server，Server release 上的 `gateway.watchIsolation.enabled=true` 仍是手动开关。它要求 `higress-core.global.enableIstioAPI=true`，并创建一个 `<release>-watch` Ingress，仅匹配对 `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks` 和 `/v2/cache-service-instances` 精确路径、带 `watch=true` 的新 `GET` 请求，以及一个跳过十个推理 Wasm 过滤器的 `<release>-watch-disable-ai-wasm` EnvoyFilter。启用前，如果曾手动创建这些资源，请检查其 Helm 归属。
+
 ### 从私有镜像仓库拉取镜像 { #pulling-images-from-a-private-registry }
 
 如需从镜像同步的私有仓库拉取 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot 镜像，请覆盖 `global.hub`：
@@ -359,6 +382,7 @@ global:
 | `server.environmentConfig` | `{}` | GPUStack Server 的额外环境变量。 |
 | `server.nodeSelector` | `{}` | Server Pod 的 nodeSelector；非空时替换 `global.nodeSelector`。 |
 | `gateway.ingressClassname` | `higress` | Higress IngressClass 名称；找到对应项时启用集群内网关模式。 |
+| `gateway.watchIsolation.enabled` | `false` | 为不会自行隔离 `/v2` 路由的旧版 Server 提供手动的 Watch 隔离；参见 [在 Higress 中隔离 Watch 请求](#isolating-watch-requests-in-higress)。 |
 | `higress-core.enabled` | `true` | 部署内置 Higress 网关；若已安装，则禁用。 |
 | `higress-core.gateway.replicas` | `2` | Higress 网关副本数；保持 >= 2 以保证可用性。 |
 | `higress-core.gateway.resources` | limits `4` CPU / `4096Mi` | 网关资源；limits 高于子 Chart 默认值。参见 [Higress 网关资源配置](#sizing-the-higress-gateway)。 |

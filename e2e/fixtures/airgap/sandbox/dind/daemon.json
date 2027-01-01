@@ -1,0 +1,14 @@
+{
+  "storage-driver": "overlay2",
+  "runtimes": {
+    "nvidia": {
+      "path": "nvidia-container-runtime",
+      "args": []
+    }
+  },
+  "insecure-registries": ["registry:5000"],
+  "registry-mirrors": ["http://registry:5000"],
+  "bip": "10.220.0.1/24",
+  "default-address-pools": [{ "base": "10.221.0.0/16", "size": 24 }],
+  "debug": true
+}

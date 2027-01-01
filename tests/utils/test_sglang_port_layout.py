@@ -1,4 +1,6 @@
+import json
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
 
 import pytest
 
@@ -6,6 +8,7 @@ from gpustack.schemas.models import (
     DisaggregationSpec,
     DistributedServers,
     ModelInstanceSubordinateWorker,
+    ModelPublic,
     PortBand,
 )
 from gpustack.utils.command import find_parameter
@@ -82,6 +85,19 @@ def test_router_does_not_inherit_engine_port_rules():
     assert layout.internal_count == 0
     assert layout.runtime_ports == ()
     assert layout.port_requests() == [('_api', 1, None)]
+
+
+@pytest.mark.parametrize(
+    'version, count, offset', [('0.5.23', 14, 7), ('1.0.0', 16, 15), (None, 16, 15)]
+)
+def test_rust_server_on_reserves_scheduler_inputs_before_nccl(version, count, offset):
+    model = _model()
+    model.backend_version = version
+    model.backend_parameters = ['--tp=8', '--attn-dp-size=8']
+    model.env = {'SGLANG_RUST_SERVER': 'on'}
+    layout = sglang_port_layout(model, None, [8])
+    assert layout.internal_count == count
+    assert layout.nccl_offset == offset
 
 
 def test_native_layout_does_not_accept_connector_declarations():
@@ -181,6 +197,105 @@ def test_missing_published_pd_band_is_rejected():
         sglang_port_layout_for_instance(model, mi).bind(mi, '10.0.0.1')
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_auto_cache_routing_consumes_only_the_selected_router_bands(native):
+    model, mi = _model(), _instance(managed=True)
+    model.backend_version = None
+    model.backend_parameters = ['--tp=2', '--attn-dp-size=2', '--policy=cache_aware']
+    mi.named_ports['_sglang_kv_events'] = PortBand(base=40031, count=2)
+    mi.ports.append(40031)
+    budget = sglang_port_layout(model, None, [2]).port_requests()
+    assert sum(count for _, count, _ in budget) == 19
+    layout = sglang_port_layout_for_instance(model, mi, native_router=native)
+    requests = {name for name, _, _ in layout.port_requests()}
+    assert ('_sglang_smg_metrics' in requests) is not native
+    assert ('_sglang_kv_events' in requests) is native
+    before = mi.model_dump()
+    layout.validate_runtime_port_demand(mi, model.backend_parameters)
+    declared = layout.bind(mi, mi.worker_ip).declared_ports
+    assert set(declared) == {40000, *range(40010, 40024)} | (
+        {40031, 40032} if native else set()
+    )
+    args = layout.publisher_arguments(mi)
+    if native:
+        assert len(args) == 2 and args[0] == '--kv-events-config'
+        assert json.loads(args[1]) == {
+            'publisher': 'zmq',
+            'endpoint': 'tcp://127.0.0.1:40031',
+            'bind': True,
+            'topic': '',
+        }
+    else:
+        assert args == []
+    assert mi.model_dump() == before
+
+
+@pytest.mark.parametrize('name', ['_sglang_kv_events', '_sglang_load'])
+def test_router_recovery_checks_bands_without_reselecting_the_runner(monkeypatch, name):
+    def unexpected(*args, **kwargs):
+        pytest.fail('The registered Engine already selected its Router')
+
+    monkeypatch.setattr(
+        'gpustack.utils.model_instance_workers.list_runners', unexpected
+    )
+    now = datetime.now(timezone.utc)
+    model = ModelPublic.model_validate(
+        {
+            **_model().model_dump(),
+            'backend_version': None,
+            'image_name': 'gpustack/runner:cuda13.0-sglang1.0.0',
+            'backend_parameters': ['--dp=2', '--dp-rank-policy=least_tokens'],
+            'created_at': now,
+            'updated_at': now,
+        }
+    )
+    mi = _instance(managed=True)
+    mi.named_ports['_sglang_kv_events'] = PortBand(base=40030, count=2)
+    mi.named_ports['_sglang_load'] = PortBand(base=40040, count=2)
+    mi.ports.extend([40030, 40040])
+    layout = sglang_port_layout_for_instance(model, mi, native_router=True)
+    assert set(layout.validate_publisher_bands(mi)) == {
+        '_sglang_kv_events',
+        '_sglang_load',
+    }
+    mi.ports.remove(mi.named_ports[name].base)
+    with pytest.raises(ValueError, match=name):
+        layout.validate_publisher_bands(mi)
+    mi.ports.append(mi.named_ports[name].base)
+    mi.named_ports[name].count -= 1
+    with pytest.raises(ValueError, match=name):
+        layout.validate_publisher_bands(mi)
+
+
+@pytest.mark.parametrize(
+    'kv,load,argv,cross,error',
+    [
+        (None, 40040, ['--dp=2'], False, '_sglang_kv_events'),
+        (40030, None, ['--dp=2'], False, '_sglang_load'),
+        (40030, 40040, ['--dp=4'], False, '4'),
+        (40030, 40040, ['--dp=2', '--nnodes=2'], False, 'one worker'),
+        (40030, 40040, ['--attn-dp-size=2', '--pp-size=2'], True, 'one worker'),
+        (40030, 65535, ['--dp=2'], False, 'port band'),
+        (40030, 40031, ['--dp=2'], False, 'overlap'),
+        (40030, 40049, ['--dp=2'], False, 'overlap'),
+        (40023, 40040, ['--dp=2'], False, 'overlap'),
+    ],
+)
+def test_native_publishers_recheck_final_command_and_bands(
+    kv, load, argv, cross, error
+):
+    model, mi = _model(), _instance(managed=True, cross=cross)
+    model.backend_version = '1.0.0'
+    model.backend_parameters = ['--dp=2', '--dp-rank-policy=least_tokens']
+    for name, base in (('_sglang_kv_events', kv), ('_sglang_load', load)):
+        if base is not None:
+            mi.named_ports[name] = PortBand(base=base, count=2)
+            mi.ports.append(base)
+    layout = sglang_port_layout_for_instance(model, mi)
+    with pytest.raises(ValueError, match=error):
+        layout.validate_runtime_port_demand(mi, argv)
+
+
 @pytest.mark.parametrize('leader', [False, True])
 def test_multinode_bind_handles_missing_subordinate_metadata(leader):
     layout = sglang_port_layout(_model(pd=True), 'prefill', [1, 1])
@@ -260,13 +375,25 @@ def test_rendered_dpa_checks_native_port_capacity_without_mutating_allocation(
     assert mi.model_dump() == before
 
 
-@pytest.mark.parametrize('role', [None, 'prefill'])
-def test_rendered_dpa_preserves_native_single_node_port_selection(role):
-    model, mi = _model(attention=False, pd=role is not None), _instance(role=role)
+def test_rendered_dpa_preserves_native_single_node_port_selection():
+    model, mi = _model(attention=False), _instance()
     mi.named_ports = None
     sglang_port_layout_for_instance(model, mi).validate_runtime_port_demand(
         mi, ['--dp=2', '--enable-dp-attention']
     )
+
+
+@pytest.mark.parametrize(
+    'argv', [['--attn-dp-size=2'], ['--dp=2', '--enable-dp-attention']]
+)
+def test_pd_requires_reserved_band_when_only_rendered_args_enable_dpa(argv):
+    model, mi = _model(attention=False, pd=True), _instance(role='prefill')
+    mi.named_ports = None
+    layout = sglang_port_layout_for_instance(model, mi)
+    assert not layout.attention
+    layout.validate_runtime_port_demand(mi, ['--tp=2'])
+    with pytest.raises(ValueError, match='14 ports'):
+        layout.validate_runtime_port_demand(mi, argv)
 
 
 @pytest.mark.parametrize('count', [None, 1, 13, 14])

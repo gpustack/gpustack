@@ -7,7 +7,6 @@ from typing import Dict, List, Literal, Optional
 
 from gpustack.schemas.models import RoleSpec, find_role
 from gpustack.schemas.pd_modes import PDRouterProtocolEnum
-from gpustack.utils.command import flatten_to_argv
 
 MODEL_PATH_PLACEHOLDER = "{{model_path}}"
 
@@ -136,7 +135,8 @@ def _router_launch_reads_model_path(model, role_name: str) -> bool:
 
     executable = model._frozen_pd_router
     router = model._frozen_pd_mode.router
-    overrides = flatten_to_argv(getattr(executable, 'backend_parameters', None))
+    # The frozen executable stores argv. A flag inside a value is not an override.
+    overrides = getattr(executable, 'backend_parameters', None) or []
     role = find_role(model, role_name) if hasattr(model, 'roles') else None
     replaced = suppressed_parameters(role) | {
         flag for flag, _ in argument_groups(overrides, tokenized=True) if flag

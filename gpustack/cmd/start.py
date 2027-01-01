@@ -21,6 +21,7 @@ from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
 from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
+from gpustack.schemas.config import GatewayWatchIsolationEnum
 from gpustack.server.server import Server
 from gpustack.gateway import initialize_gateway
 
@@ -163,7 +164,10 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     common_group.add_argument(
         "--gateway-mode",
         type=str,
-        help="Gateway running mode. Options: embedded, in-cluster, external, disabled, or auto (default).",
+        help=(
+            "Gateway running mode. Options: embedded, incluster, external, "
+            "disabled, or auto (default)."
+        ),
         default=get_gpustack_env("GATEWAY_MODE"),
     )
     common_group.add_argument(
@@ -171,6 +175,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="Path to the kubeconfig file for gatway. Only useful for external gateway-mode.",
         default=get_gpustack_env("GATEWAY_KUBECONFIG"),
+    )
+    common_group.add_argument(
+        "--gateway-upstream-server-address",
+        type=str,
+        help="Comma-separated host:port addresses (e.g. '10.0.0.10:8080,10.0.0.11:8080') that an external gateway uses to reach GPUStack servers. Either IP addresses, or DNS names that share one port. Used for the gpustack upstream and cold-start entry upstreams when gateway-mode is external.",
+        default=get_gpustack_env("GATEWAY_UPSTREAM_SERVER_ADDRESS"),
     )
     common_group.add_argument(
         "--gateway-namespace",
@@ -249,6 +259,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env_bool(
             "DISABLE_METRICS",
         ),
+    )
+    server_group.add_argument(
+        "--trace-ingest-port",
+        type=int,
+        help="Internal HTTP port for authenticated Worker trace uploads.",
+        default=get_gpustack_env("TRACE_INGEST_PORT"),
     )
     server_group.add_argument(
         "--usage-ingest-port",
@@ -387,6 +403,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("GATEWAY_CONCURRENCY"),
     )
     server_group.add_argument(
+        "--gateway-watch-isolation",
+        type=str,
+        choices=[mode.value for mode in GatewayWatchIsolationEnum],
+        help="Keep the /v2 API route out of the inference Wasm filters so long-lived Watch streams stop pinning old Wasm VMs. Options: auto (default: on when the gateway is Higress >= 2.2.8), on, off.",
+        default=get_gpustack_env("GATEWAY_WATCH_ISOLATION"),
+    )
+    server_group.add_argument(
         "--gateway-plugin-server-url",
         type=str,
         help=argparse.SUPPRESS,
@@ -509,7 +532,7 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--allow-headers",
         action='append',
-        help='HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: --allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type. Default: ["Authorization", "Content-Type", "X-API-Key"].',
+        help='HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: --allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type. Default: ["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"].',
     )
     server_group.add_argument(
         "--trusted-hosts",
@@ -640,13 +663,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--cas-server-url",
         type=str,
-        help="CAS (Central Authentication Service) server base URL, e.g., 'https://cas.example.com/cas'. Setting this enables CAS login.",
+        help="CAS (Central Authentication Service) server base URL, e.g., 'https://cas.example.com/cas'. Setting this enables CAS login and requires --cas-callback-url or --server-external-url.",
         default=get_gpustack_env("CAS_SERVER_URL"),
     )
     server_group.add_argument(
         "--cas-callback-url",
         type=str,
-        help="CAS callback URL registered with the CAS server. Defaults to `<server-url>/auth/cas/callback` when unset.",
+        help="CAS callback URL registered with the CAS server. Required when CAS is enabled unless --server-external-url is set (in which case it defaults to `<server-external-url>/auth/cas/callback`).",
         default=get_gpustack_env("CAS_CALLBACK_URL"),
     )
     server_group.add_argument(
@@ -951,14 +974,18 @@ def export_insecure_tls_env(cfg: Config):
 
 
 def run(args: argparse.Namespace):
+    from gpustack.server.settings.storage import load_deployment_key
+
     try:
+        load_deployment_key()
         cfg = parse_args(args)
         export_insecure_tls_env(cfg)
         setup_application_logging(cfg, "worker" if cfg.server_url else "server")
         debug_env_info()
         set_third_party_env(cfg=cfg)
         start_tracemalloc_if_enabled()
-        initialize_gateway(cfg)
+        if cfg.server_url:
+            initialize_gateway(cfg)
         multiprocessing.set_start_method('spawn')
 
         version, git_commit = resolve_version_info()
@@ -1036,7 +1063,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
+def parse_args(args: argparse.Namespace, for_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -1046,13 +1073,11 @@ def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Conf
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
-    if for_usage_ingest:
+    if for_ingest:
         # Config.__init__ resolves the external-auth provider, which for OIDC
         # fetches the discovery document over the network, and validates the
-        # TLS file settings. The ingest service authenticates reports with the
-        # derived gateway token over plain HTTP: it neither needs the
-        # provider nor should its startup depend on the IdP, and the TLS
-        # files the server mounts are not mounted in its pod.
+        # TLS file settings. Ingest services use gateway or Worker credentials. They do
+        # not need interactive sign-in or the public API TLS files.
         for option in (
             "oidc_issuer",
             "saml_idp_server_url",
@@ -1102,6 +1127,7 @@ def set_common_options(args, config_data: dict):
         "proxy_port",
         "gateway_mode",
         "gateway_kubeconfig",
+        "gateway_upstream_server_address",
         "gateway_namespace",
         "trusted_proxy_cidrs",
         "service_discovery_name",
@@ -1140,7 +1166,12 @@ def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
     for source in (config_data, env, cli):
         url = source.get("log_query_url")
         if isinstance(url, str) and not url.strip():
-            resolved.update(dict.fromkeys(fields))
+            # Clear supplied credentials without claiming unset fields as
+            # explicit deployment inputs in Settings.
+            resolved["log_query_url"] = None
+            for key in security:
+                if key in resolved or source.get(key) is not None:
+                    resolved[key] = None
             credential_urls.clear()
             continue
         if url is not None:
@@ -1173,6 +1204,7 @@ def set_server_options(args, config_data: dict):
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "trace_ingest_port",
         "usage_ingest_port",
         "usage_ingest_address",
         "disable_usage_ingest",
@@ -1234,6 +1266,7 @@ def set_server_options(args, config_data: dict):
         "gateway_concurrency",
         "gateway_plugin_server_url",
         "gateway_ingress_class",
+        "gateway_watch_isolation",
         "shuihua_api_base_url",
         "disable_builtin_observability",
         "builtin_prometheus_port",

@@ -16,6 +16,11 @@ from gpustack.api.exceptions import (
     InvalidException,
     InternalServerErrorException,
 )
+from gpustack.utils.http_headers import (
+    CREDENTIAL_REQUEST_HEADERS,
+    HOP_BY_HOP_HEADERS,
+    filter_proxy_request_headers,
+)
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
 
@@ -26,26 +31,20 @@ SERVICE_ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 TOKEN_PATH = SERVICE_ACCOUNT_DIR / "token"
 CA_PATH = SERVICE_ACCOUNT_DIR / "ca.crt"
 
-# Hop-by-hop and connection-control headers we never forward in either direction.
-_REQUEST_HEADER_SKIP = {
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "upgrade",
-    # Drop the inbound auth — the API server is reached with the SA token below.
-    "authorization",
-    "cookie",
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "x-forwarded-proto",
-    "x-gpustack-gateway-hop",
-}
+# Hop-by-hop, credential, and connection-control headers never forwarded to the
+# in-cluster Kubernetes API server (reached with the SA token below).
+_REQUEST_HEADER_SKIP = (
+    CREDENTIAL_REQUEST_HEADERS
+    | HOP_BY_HOP_HEADERS
+    | {
+        "host",
+        "content-length",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-gpustack-gateway-hop",
+    }
+)
 _RESPONSE_HEADER_SKIP = {
     "transfer-encoding",
     "content-length",
@@ -166,11 +165,11 @@ async def cluster_proxy(path: str, request: Request):
     base_url, _ = _resolve_kube_target()
     target_url = f"{base_url}/{path}"
 
-    headers = {
-        k: v
-        for k, v in request.headers.items()
-        if k.lower() not in _REQUEST_HEADER_SKIP
-    }
+    headers = filter_proxy_request_headers(
+        request.headers,
+        extra_excluded=_REQUEST_HEADER_SKIP,
+        strip_internal_prefix=True,
+    )
     headers["Authorization"] = f"Bearer {_read_token()}"
 
     # Stream the request body through to avoid buffering large payloads

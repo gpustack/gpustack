@@ -63,6 +63,11 @@ ascend_950dt_8x: {label: 8x Ascend 950DT, vendor: ascend, vendor_variant: "950",
 m890: {label: PPU M890, vendor: thead, gpu_names: ["*M890*"], memory_gb: 144}
 
 # Hygon DCU device names. K100_AI is also reported with a space or hyphen.
-k100_ai: {label: K100 AI, vendor: hygon, gpu_names: ["K100", "K100_AI", "K100 AI", "K100-AI", "K100AI"]}
+# BW matches the whole BW family; bw100, bw1000 and bw1100 match specific models
+# (without trailing wildcards on bw100 so it does not match BW1000).
+k100_ai: {label: K100 AI, vendor: hygon, gpu_names: ["K100", "K100_AI", "K100 AI", "K100-AI", "K100AI"], memory_gb: 64}
 bw: {label: BW, vendor: hygon, gpu_names: ["BW", "BW[0-9]*", "BW_[0-9]*", "BW-[0-9]*", "BW [0-9]*"]}
+bw100: {label: BW100, vendor: hygon, gpu_names: ["BW100", "BW_100", "BW-100", "BW 100", "BW100 *"], memory_gb: 64}
+bw1000: {label: BW1000, vendor: hygon, gpu_names: ["BW1000", "BW_1000", "BW-1000", "BW 1000", "BW1000 *"], memory_gb: 64}
+bw1100: {label: BW1100, vendor: hygon, gpu_names: ["BW1100", "BW_1100", "BW-1100", "BW 1100", "BW1100 *"]}
 z100: {label: Z100, vendor: hygon, gpu_names: ["Z100"]}

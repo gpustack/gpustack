@@ -21,6 +21,9 @@ from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
     Model,
+    ModelInstanceSleepStatus,
+    SleepPhaseEnum,
+    SleepReasonEnum,
     SourceEnum,
     PlacementStrategyEnum,
 )
@@ -230,6 +233,51 @@ async def test_group_slot_simulation_retains_cache_reservations():
     assert capacity._resource_view.allocatable(worker).ram == 50
 
 
+@pytest.mark.parametrize(
+    "reserved,expected_ram,expected_vram",
+    [
+        (None, 90, 60),
+        (SystemReserved(ram=5), 85, 60),
+        (SystemReserved(vram=7), 90, 53),
+        (SystemReserved(ram=5, vram=7), 85, 53),
+    ],
+)
+def test_allocatable_with_optional_system_reservations(
+    reserved, expected_ram, expected_vram, caplog
+):
+    worker = _worker()
+    worker.system_reserved = reserved
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=100),
+        gpu_devices=[{"index": 0, "type": "cuda", "memory": {"total": 80}}],
+    )
+    view = ResourceView([_instance(1, ram=10, vram=20)])
+
+    with caplog.at_level("DEBUG", logger="gpustack.policies.resource_view"):
+        available = view.allocatable(worker, "cuda")
+
+    assert available.ram == expected_ram
+    assert available.vram == {0: expected_vram}
+    assert worker.system_reserved == reserved
+    assert f"allocatable memory: {expected_ram}," in caplog.text
+
+
+def test_allocatable_skips_debug_formatting_when_disabled(caplog):
+    class WorkerName(str):
+        def __format__(self, spec):
+            raise AssertionError("Worker name formatted with debug logging disabled")
+
+    worker = _worker()
+    worker.name = WorkerName("worker")
+    worker.system_reserved = None
+
+    with caplog.at_level("WARNING", logger="gpustack.policies.resource_view"):
+        available = ResourceView([]).allocatable(worker)
+
+    assert available.ram == 100
+    assert worker.system_reserved is None
+
+
 @pytest.mark.parametrize("ram_claim, expected_groups", [(40, 1), (50, 0)])
 def test_gpu_grouping_uses_shared_memory_after_reservations(ram_claim, expected_groups):
     from gpustack.policies.utils import group_worker_gpu_by_memory
@@ -426,6 +474,69 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+@pytest.mark.parametrize(
+    "sleep, expected_ram",
+    [
+        (None, 10),
+        (ModelInstanceSleepStatus(current_level="L2", locked_ram_bytes=0), 10),
+        (ModelInstanceSleepStatus(current_level="L1", locked_ram_bytes=500), 510),
+    ],
+)
+def test_a_sleeping_engine_keeps_its_devices_and_holds_its_weights(sleep, expected_ram):
+    instance = _instance(1)
+    instance.sleep_status = sleep
+    allocated = ResourceView([instance]).allocated(1, "cuda")
+    assert allocated.ram == expected_ram
+    assert allocated.vram == {0: 20}
+
+
+@pytest.mark.parametrize(
+    "phase, residual, reason, expected",
+    [
+        (SleepPhaseEnum.ASLEEP, 3, SleepReasonEnum.POOL, 3),
+        # Not measured yet, or about to use all of it.
+        (SleepPhaseEnum.ASLEEP, None, SleepReasonEnum.POOL, 20),
+        (SleepPhaseEnum.FALLING_ASLEEP, 3, SleepReasonEnum.POOL, 20),
+        (SleepPhaseEnum.WAKING, 3, SleepReasonEnum.POOL, 20),
+        # Its GPU stays its own.
+        (SleepPhaseEnum.ASLEEP, 3, SleepReasonEnum.WARM_CACHE, 20),
+    ],
+)
+def test_only_a_sleeper_of_a_pool_leaves_its_gpu_to_others(
+    phase, residual, reason, expected
+):
+    instance = _instance(1)
+    instance.sleep_status = ModelInstanceSleepStatus(
+        phase=phase, reason=reason, residual_vram_bytes=residual
+    )
+    assert ResourceView([instance]).allocated(1, "cuda").vram == {0: expected}
+
+
+@pytest.mark.parametrize(
+    "claim, residual, expected",
+    [
+        ({0: 20}, 3, {0: 3}),
+        ({0: 20}, 30, {0: 20}),
+        ({2: 20, 0: 20}, 7, {0: 3, 2: 4}),
+        ({0: 10, 1: 30}, 20, {0: 5, 1: 15}),
+        ({0: 10, 1: 30}, 50, {0: 10, 1: 30}),
+        ({0: 0, 1: 30}, 7, {0: 0, 1: 7}),
+        ({0: 10, 1: 30}, 0, {0: 0, 1: 0}),
+    ],
+)
+def test_a_pool_sleeper_accounts_for_its_total_residual_once(claim, residual, expected):
+    instance = _instance(1)
+    instance.gpu_indexes = list(claim)
+    instance.computed_resource_claim.vram = claim
+    instance.sleep_status = ModelInstanceSleepStatus(
+        phase=SleepPhaseEnum.ASLEEP,
+        reason=SleepReasonEnum.POOL,
+        residual_vram_bytes=residual,
+    )
+
+    assert ResourceView([instance]).allocated(1, "cuda").vram == expected
 
 
 def test_vram_holders_lists_every_instance_on_a_gpu():

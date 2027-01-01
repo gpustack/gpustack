@@ -189,6 +189,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    Boş bir OceanBase veritabanına ilk kez kurulum yaparken, başlangıç şema geçişleri varsayılan 300 saniyelik sunucu başlangıç yoklaması sınırını (`server.startupProbe.failureThreshold=30`, `periodSeconds=10`) aşabilir. İlk kurulumda `server.startupProbe.failureThreshold` değerini artırın (örneğin 15 dakika için `90`):
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### HTTPS'yi Özel Sertifikayla Etkinleştirme { #enabling-https-with-a-custom-certificate }
 
 Sertifikayı ve anahtar içeriklerini (PEM) `server.ingress.tls` aracılığıyla sağlayın. Her ikisi de ayarlandığında giriş şeması HTTPS olur:
@@ -302,6 +313,18 @@ worker:
 
 Böylece ağ geçidi yalnızca istemci çıkarım trafiğini taşır ve ağ geçidinin yeniden başlatılması artık çalışan kaydını, kalp atışlarını ve watch'ları etkilemez. Vekil modlarının kendisi için [Çalışan Bağlantı Modları](../user-guide/cluster-management.md#worker-connection-modes) bölümüne bakın.
 
+### Higress'te Watch İsteklerini Ayırma { #isolating-watch-requests-in-higress }
+
+Sunucunun `/v2` API'sine uzun süre açık kalan Watch akışları daha önce ağ geçidinin `/` rotasını kullanıyordu; bu rotada her istek her çıkarım Wasm filtresinde bir bağlam oluşturur. Bağlam, oluşturulduğu Wasm VM kuşağını sabit tutar, bu yüzden akış açık kaldığı sürece Higress eski VM'leri serbest bırakamazdı. Sunucu artık `/v2` önekünün tamamını bu filtrelerden varsayılan olarak ayırır: ana Ingress'in yanına bir `<release>-api` Ingress (`/v2`, `pathType: Prefix`) ve bu rotada çıkarım Wasm filtrelerini devre dışı bırakan bir EnvoyFilter oluşturur. Kimlik doğrulama ve istek başlığı temizliği etkin kalır; mevcut akışlar yeniden bağlanana kadar özgün rotayı kullanır.
+
+Sunucunun `gateway_watch_isolation` ayarı (`--gateway-watch-isolation`, `GPUSTACK_GATEWAY_WATCH_ISOLATION`) bunu kontrol eder:
+
+- `auto` (varsayılan): ağ geçidi Higress 2.2.8 veya daha yeniyse etkin. Sürüm, ağ geçidi ad alanındaki `higress-config` ConfigMap, ardından `higress-gateway` Deployment üzerindeki `app.kubernetes.io/version` etiketinden okunur; gömülü ağ geçidi paketlenen sürümünü kullanır. Sürüm belirlenemezse ayırma kapalıdır ve sunucu nedenini günlüğe yazar.
+- `on`: ağ geçidi sürümünden bağımsız olarak etkin. Yalnızca rotaya özgü `FilterConfig.disabled` değerini dikkate aldığı bilinen bir ağ geçidinde kullanın; eski bir Envoy rota yapılandırmasının tamamını reddeder.
+- `off`: kaynaklar oluşturulmaz, daha önce oluşturulanlar silinir.
+
+Bundan daha eski bir sunucu için sunucu sürümünde `gateway.watchIsolation.enabled=true` ayarı elle kullanılan anahtar olarak kalır. `higress-core.global.enableIstioAPI=true` gerektirir ve yalnızca `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` ve `/v2/cache-service-instances` tam yollarına `watch=true` ile yapılan yeni `GET` istekleriyle eşleşen bir `<release>-watch` Ingress ile on çıkarım Wasm filtresini atlayan bir `<release>-watch-disable-ai-wasm` EnvoyFilter oluşturur. Bu kaynakları elle oluşturduysanız etkinleştirmeden önce Helm sahipliğini kontrol edin.
+
 ### Özel Kayıttan İmaj Çekme { #pulling-images-from-a-private-registry }
 
 GPUStack sunucusu/çalışanı, higress eklentileri ve paket halindeki higress-core ağ geçidi/denetleyici/pilot imajlarını yansıtılmış özel bir kayıt defterinden çekmek için `global.hub`'i geçersiz kılın:
@@ -363,6 +386,7 @@ En sık kullanılan parametreler aşağıda listelenmiştir. Tam ve yetkili list
 | `server.environmentConfig`             | `{}`                     | GPUStack sunucusu için ekstra ortam değişkenleri. |
 | `server.nodeSelector`                  | `{}`                     | Sunucu bölmesi nodeSelector; boş olmadığında `global.nodeSelector`'in yerine geçer. |
 | `gateway.ingressClassname`             | `higress`                | Higress Giriş Sınıfı adı; bulunduğunda küme içi ağ geçidi modunu etkinleştirir. |
+| `gateway.watchIsolation.enabled`       | `false`                  | `/v2` rotasını kendisi ayırmayan eski sunucular için elle Watch ayırma; bkz. [Higress'te Watch İsteklerini Ayırma](#isolating-watch-requests-in-higress). |
 | `higress-core.enabled`                 | `true`                   | Birlikte verilen Higress ağ geçidini dağıtın; Zaten yüklüyse devre dışı bırakın. |
 | `higress-core.gateway.replicas`        | `2`                      | Higress ağ geçidi kopya sayısı; kullanılabilirlik için >= 2 tutun. |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ağ geçidi kaynakları; limits, alt chart varsayılanlarının üzerine çıkarılmıştır. Bkz. [Higress Ağ Geçidi Kaynak Boyutlandırma](#sizing-the-higress-gateway). |

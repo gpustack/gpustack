@@ -56,7 +56,7 @@ Ortam değişkenlerini iki düzeyde tanımlayabilirsiniz:
 - **Arka uç seviyesi** (`Default Environment Variables`): Arka ucun tüm sürümlerine uygulanır
 - **Sürüm düzeyi** (`Environment Variables`): Bir sürüme özeldir, arka uç düzeyi değişkenlerini geçersiz kılar
 
-Ortam değişkenlerine, `{{VAR_NAME}}` sözdizimi kullanılarak komutlarda başvurulabilir.
+Komutta bir ortam değişkenine başvurmak için `{{VAR_NAME}}` kullanın. Örneğin, `TP` değerini `{{gpu_count}}` olarak ayarlayın ve komutta `--tp={{TP}}` kullanın. İki GPU atanan bir Worker üzerinde sonuç `--tp=2` olur. GPUStack v2.4.0 ve sonraki sürümlerde başvurulan değerdeki dağıtım yer tutucuları yalnızca bir kez genişletilir. Ortam değişkenleri birbirine başvuramaz. Adlar aynıysa dağıtım değişkenleri önceliklidir.
 
 **Örnek:**
 

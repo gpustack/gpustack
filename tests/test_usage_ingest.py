@@ -39,8 +39,8 @@ def ingest(config, monkeypatch):
 @pytest.mark.asyncio
 async def test_usage_ingest_app_accepts_gateway_reports(ingest, monkeypatch):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
-    token = ingest.app.state.server_config.get_derived_gateway_token()
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
+    token = ingest.app.state.server_config.get_derived_gateway_metrics_token()
 
     async with ingest.client() as client:
         response = await client.post(
@@ -196,9 +196,16 @@ async def test_serve_configures_graceful_shutdown_timeout(config, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_usage_ingest_app_rejects_reports_without_the_gateway_token(ingest):
+async def test_usage_ingest_app_rejects_missing_and_forwarding_tokens(ingest):
     async with ingest.client() as client:
         response = await client.post("/v2/usage/gateway-metrics", json=[_REPORT])
+        assert response.status_code == 401
+        token = ingest.app.state.server_config.get_derived_gateway_token()
+        response = await client.post(
+            "/v2/usage/gateway-metrics",
+            json=[_REPORT],
+            headers={GATEWAY_AUTH_TOKEN_HEADER: token},
+        )
         assert response.status_code == 401
 
 
@@ -214,8 +221,8 @@ async def test_a_received_report_is_logged_at_debug_only(ingest, monkeypatch, ca
     """The receipt line is one per report, so at the request rates this
     endpoint is built for it is the noise an operator has to read the failures
     through."""
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", AsyncMock())
-    token = ingest.app.state.server_config.get_derived_gateway_token()
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", AsyncMock())
+    token = ingest.app.state.server_config.get_derived_gateway_metrics_token()
 
     async with ingest.client() as client:
         with caplog.at_level(logging.INFO, logger="gpustack.routes.gateway_metrics"):
@@ -328,7 +335,7 @@ def test_the_access_log_keeps_a_record_whose_status_it_cannot_read(args):
 async def test_a_mid_body_disconnect_is_logged(ingest, caplog):
     """Uvicorn emits no access record when the client disappears before the
     response starts, so the receive wrapper is the only trace of that POST."""
-    token = ingest.app.state.server_config.get_derived_gateway_token()
+    token = ingest.app.state.server_config.get_derived_gateway_metrics_token()
     scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -377,7 +384,7 @@ async def test_a_mid_body_disconnect_is_logged(ingest, caplog):
 
 @pytest.mark.asyncio
 async def test_a_complete_request_does_not_log_a_disconnect(ingest, caplog):
-    token = ingest.app.state.server_config.get_derived_gateway_token()
+    token = ingest.app.state.server_config.get_derived_gateway_metrics_token()
 
     async with ingest.client() as client:
         with caplog.at_level(logging.INFO):

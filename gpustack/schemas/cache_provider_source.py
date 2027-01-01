@@ -23,6 +23,7 @@ from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.utils.yaml_error import describe_yaml_error
 
 from .cache_providers import (
     CacheProvider,
@@ -206,8 +207,8 @@ def load_cache_providers_document(
     """
     try:
         data = yaml.safe_load(raw or "")
-    except yaml.YAMLError as e:
-        raise ValueError(f"content is not valid YAML: {e}")
+    except Exception as e:
+        raise ValueError(f"content is not valid YAML: {describe_yaml_error(e)}")
     if data is None:
         data = []
     if not isinstance(data, list):

@@ -124,15 +124,25 @@ async def test_worker_probes_remain_available(worker_app, path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("credential", [None, "worker-token", "test"])
-async def test_worker_management_auth_remains_enforced(worker_app, credential):
+@pytest.mark.parametrize(
+    "credential, expected_status",
+    [
+        (None, 401),
+        ("worker-token", 200),
+        # The shared cluster registration token must not unlock management APIs.
+        ("test", 401),
+    ],
+)
+async def test_worker_management_auth_remains_enforced(
+    worker_app, credential, expected_status
+):
     headers = {"Authorization": "Bearer " + credential} if credential else {}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=worker_app), base_url="http://worker"
     ) as client:
         response = await client.get("/debug/log_level", headers=headers)
 
-    assert response.status_code == (200 if credential else 401)
+    assert response.status_code == expected_status
 
 
 @pytest.mark.asyncio

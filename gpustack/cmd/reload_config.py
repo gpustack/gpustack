@@ -211,7 +211,7 @@ def resolve_scope_headers(args: argparse.Namespace) -> Dict[str, Dict[str, str]]
             )
             headers["server"] = {"Cookie": f"{SESSION_COOKIE_NAME}={jwt_token}"}
 
-    # Worker endpoint: worker_auth only accepts the worker/registration token,
+    # Worker endpoint: worker_auth only accepts the node-specific worker token,
     # not an admin API key — prefer the local worker token and fall back to
     # --api-key only when none is present.
     worker_token = read_worker_token(data_dir)

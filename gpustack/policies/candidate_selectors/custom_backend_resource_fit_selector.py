@@ -1,5 +1,4 @@
 import logging
-import shlex
 from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -35,7 +34,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.config import Config
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import find_last_parameter, flatten_to_argv, safe_split
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -81,6 +80,8 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
     - Supports both GPU and CPU-only deployments
     """
 
+    supports_idle_profile_reuse: bool = True
+
     def __init__(
         self,
         cfg: Config,
@@ -113,11 +114,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # `get_resource_claim` then falls back to the weights estimate.
         self._reserved_vram = 0
 
-        # Set for a member that takes no accelerator at all — today, a
-        # disaggregated group's router. Distinct from `cpu_offloading`, which
-        # means "GPU placement preferred, CPU acceptable": this one means the
-        # GPU paths must not be tried, because a candidate found on one would
-        # be a router holding a card it will never use.
+        # Set for workloads that require neither accelerators nor model weights.
+        # Distinct from `cpu_offloading`, which means "GPU placement preferred,
+        # CPU acceptable": the GPU paths must not be tried, because they would
+        # reserve a card the workload will never use.
         self._cpu_only = cpu_only
 
         # The accelerator-free role's declared memory, resolved by the caller
@@ -147,10 +147,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         command = getattr(self._model, "run_command", None)
         if command:
             try:
-                tokens.extend(shlex.split(command))
+                tokens.extend(safe_split(command))
             except ValueError:
                 pass
-        tokens.extend(self._model.backend_parameters or [])
+        tokens.extend(flatten_to_argv(self._model.backend_parameters))
         return tokens
 
     def _find_whole_card_fraction(self) -> Optional[float]:
@@ -176,7 +176,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # first; they predate `find_last_parameter` and changing them would
         # move placement for deployments that already run.)
         raw = find_last_parameter(
-            self._declared_arguments(), list(_WHOLE_CARD_FRACTION_PARAMETERS)
+            self._declared_arguments(),
+            list(_WHOLE_CARD_FRACTION_PARAMETERS),
+            tokenized=True,
         )
         if raw is None:
             return None
@@ -203,7 +205,13 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         return max(self._vram_claim, int(total * self._whole_card_fraction))
 
     def get_messages(self) -> List[str]:
-        """Get scheduling messages."""
+        if self._cpu_only:
+            return self.get_notes()
+        return self.get_notes() + self._get_gpu_count_messages(
+            self._gpu_count, {}, allow_distributed=False
+        )
+
+    def get_notes(self) -> List[str]:
         return self._messages
 
     def _should_check_vision_tp_divisibility(self) -> bool:
@@ -250,13 +258,14 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         """
         if self._cpu_only:
             # Deliberately not estimated. `estimate_model_vram` sizes the
-            # model's weights, and this member never loads them — a router
+            # model's weights, and this service never loads them — a router
             # proxies requests to the members that do. Estimating anyway is
             # not merely wasted work: it is what made a router ask for the
             # weights' worth of VRAM and sit unschedulable on a full host.
             self._vram_claim = 0
             self._ram_claim = ROUTER_DEFAULT_MEMORY
         else:
+            self._record_gpu_count_workers(workers)
             # Estimate VRAM requirements using actual model weight
             self._vram_claim = await estimate_model_vram(
                 self._model, self._config.huggingface_token, workers
@@ -325,6 +334,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
 
             candidates = candidate_func(workers)
             if candidates:
+                self._record_gpu_count_result(candidates)
                 # Prepare diagnostic messages for the user
                 self._set_messages()
                 return candidates

@@ -9,13 +9,17 @@ from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.model_usage import OperationEnum
 
-# The only two outcomes a usage-detail row can record: ``200`` for a request
-# that completed, ``500`` for one that failed or was interrupted. The gateway
-# plugin reports the value; a report without one is classified by ingest from
-# ``completed`` (see ``metrics_collector._resolve_status_code``).
+# The success / fallback outcomes on a usage-detail row: ``200`` for a
+# request that succeeded (any 2xx the gateway saw is normalized to it), ``500``
+# when the outcome had to be derived from ``completed`` or from a reported
+# code that is neither 2xx nor 4xx/5xx. A reported failure keeps its own HTTP
+# status (4xx / 5xx); see ``metrics_collector._resolve_status_code``.
 USAGE_STATUS_OK = 200
 USAGE_STATUS_ERROR = 500
-USAGE_STATUS_CODES = (USAGE_STATUS_OK, USAGE_STATUS_ERROR)
+# The failure statuses kept from the gateway and accepted by status filters
+# alongside ``USAGE_STATUS_OK``: any other value is not stored on a row.
+USAGE_STATUS_CODE_MIN = 400
+USAGE_STATUS_CODE_MAX = 599
 
 # The outcome classes the audit page filters by: ``success`` is a 2xx response,
 # ``failure`` anything from 4xx up (client refused, upstream error, timeout).
@@ -88,30 +92,56 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
     )
-    # Media generation units, same meaning as on ``ModelUsage``.
-    image_count: int = Field(
+    # Generic physical-unit media columns, disambiguated by ``operation``.
+    # ``output_duration_ms`` (e.g. generated video) and ``input_duration_ms``
+    # (e.g. transcribed audio) are nullable so unknown durations stay distinct
+    # from measured zero. ``media_width`` and ``media_height`` preserve exact
+    # pixel dimensions for audit and downstream billing without hardcoding
+    # resolution tier boundaries in storage.
+    media_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    image_pixel_count: int = Field(
+    media_pixels: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    # True iff the canonical usage chunk was observed before the stream
-    # ended (token counts above are authoritative). False means the request
-    # was interrupted and the token counts are server-side estimates (see
-    # ``_estimate_partial_usage``). Billing reads this to gate per-request
-    # charges — image / tts / stt are billed per request and have no token
-    # fallback, so an interrupted one must not be charged — and to flag
+    output_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_characters: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    media_width: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    media_height: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    # True iff the gateway saw a 2xx response reach its normal terminus
+    # (token counts above are authoritative). False means the request either
+    # failed (a reported non-2xx) or was interrupted; a report with no
+    # reported status and completed=False counts as interrupted, and an
+    # interrupted response has its token counts estimated server-side (see
+    # ``_estimate_partial_usage``), while a reported failure is left
+    # unestimated. Billing reads this to gate per-request charges —
+    # image / tts / stt are billed per request and have no token fallback,
+    # so a failed or interrupted one must not be charged — and to flag
     # estimated token-billed rows for reconciliation / transparency.
     completed: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
     )
-    # Per-request outcome, ``USAGE_STATUS_OK`` (200) or ``USAGE_STATUS_ERROR``
-    # (500). Two values on purpose: the audit page and billing reconciliation
-    # need "did this request succeed", not the full HTTP status vocabulary, and
-    # a 200 / 500 pair keeps the filter and the export column unambiguous.
+    # Per-request outcome: ``USAGE_STATUS_OK`` (200) for a request that
+    # succeeded (any 2xx the gateway saw is normalized to it), the reported
+    # 4xx / 5xx HTTP status for one that failed, or ``USAGE_STATUS_ERROR``
+    # (500) when the outcome had to be derived from ``completed`` or from a
+    # reported code that is neither 2xx nor 4xx/5xx. Keeping a
+    # failure's own status lets the audit page tell a missing worker (404)
+    # from an upstream error (503) while the success/failure split stays a
+    # single ``status_code != 200`` test.
     #
     # Nullable in the database, with no server default: during a rolling
     # upgrade a replica on the previous release writes rows without the
@@ -235,21 +265,43 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
     )
-    # Media generation units, same meaning as on ``ModelUsage``.
-    image_count: int = Field(
+    # Generic physical-unit media columns, disambiguated by ``operation``.
+    # ``output_duration_ms`` (e.g. generated video) and ``input_duration_ms``
+    # (e.g. transcribed audio) are nullable so unknown durations stay distinct
+    # from measured zero. ``media_width`` and ``media_height`` preserve exact
+    # pixel dimensions for audit and downstream billing without hardcoding
+    # resolution tier boundaries in storage.
+    media_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    image_pixel_count: int = Field(
+    media_pixels: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    # True iff the canonical usage chunk was observed before the stream
-    # ended (token counts above are authoritative). False means the request
-    # was interrupted and the token counts are server-side estimates (see
-    # ``_estimate_partial_usage``). Billing reads this to gate per-request
-    # charges — image / tts / stt are billed per request and have no token
-    # fallback, so an interrupted one must not be charged — and to flag
+    output_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_characters: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    media_width: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    media_height: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    # True iff the gateway saw a 2xx response reach its normal terminus
+    # (token counts above are authoritative). False means the request either
+    # failed (a reported non-2xx) or was interrupted; a report with no
+    # reported status and completed=False counts as interrupted, and an
+    # interrupted response has its token counts estimated server-side (see
+    # ``_estimate_partial_usage``), while a reported failure is left
+    # unestimated. Billing reads this to gate per-request charges —
+    # image / tts / stt are billed per request and have no token fallback,
+    # so a failed or interrupted one must not be charged — and to flag
     # estimated token-billed rows for reconciliation / transparency.
     completed: bool = Field(
         default=False,

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import multiprocessing
 import threading
+from functools import partial
 from concurrent.futures import Future, ThreadPoolExecutor
 from uuid import uuid4
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +17,7 @@ from gpustack.api.exceptions import (
     ForbiddenException,
     HTTPException,
     NotFoundException,
+    ServiceUnavailableException,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -29,6 +31,9 @@ from gpustack.schemas.models import (
     PortBand,
     RoleSpec,
     SourceEnum,
+    ModelInstanceSleepStatus,
+    SleepPhaseEnum,
+    SleepReasonEnum,
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.schemas.workers import WorkerStateEnum
@@ -41,6 +46,7 @@ from gpustack.worker.log_sources import (
     engine_log_targets,
     sidecar_container_log_path,
 )
+from gpustack.worker import eviction, serve_manager
 from gpustack.worker.serve_manager import ServeManager
 from gpustack.worker.backends.base import InferenceServer
 from gpustack_runtime.deployer import Container, WorkloadPlan, WorkloadStatusStateEnum
@@ -97,10 +103,18 @@ def managed(manager, monkeypatch):
         model_update = report
         assert isinstance(model_update, ModelInstanceMemberReport)
         assert model_update.restart_count == state.instance.restart_count
-        from gpustack.routes.model_instances import _apply_workload_observations
+        from gpustack.routes.model_instances import (
+            _apply_workload_observations,
+            _claim_smg_create,
+        )
         from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
         local = get_model_instance_workloads(state.instance, serve._worker_id)
+        if model_update.smg_create_attempt is not None:
+            state.instance.distributed_servers = _claim_smg_create(
+                state.instance, serve._worker_id, local, model_update.smg_create_attempt
+            )
+            return state.instance.model_copy(deep=True)
         if model_update.workloads is not None:
             local = [
                 ModelInstanceWorkload.model_validate(w.model_dump())
@@ -339,7 +353,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -347,7 +361,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def check_health():
         try:
             state.serve._sync_managed_rank_health(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -514,7 +528,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
     def retry():
         try:
             state.serve._retry_managed_stops()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
 
     def write():
@@ -525,7 +539,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
                 state.serve._stop_model_instance(other)
             else:
                 state.serve._stop_smg(other, item)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             written.set()
@@ -579,7 +593,7 @@ def test_slow_smg_lifecycle_does_not_block_reconciliation(smg, monkeypatch, oper
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -798,7 +812,7 @@ def test_deleted_instance_reaping_does_not_wait_for_background_stop(
     def reconcile():
         try:
             state.serve.sync_model_instances_state()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -988,7 +1002,7 @@ def test_instance_snapshot_survives_background_teardown(smg, monkeypatch, entryp
                 state.serve.sync_model_instances_state()
             else:
                 state.serve.sync_model_instances_inference_health()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
 
     caller = threading.Thread(target=reconcile, daemon=True)
@@ -1029,7 +1043,7 @@ def test_slow_managed_stop_keeps_reconciliation_free_and_ports_reserved(
         try:
             state.serve._sync_managed_model_instance(state.instance)
             getattr(state.serve, entrypoint)()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -2337,6 +2351,146 @@ def test_legacy_failed_member_reports_without_restarting_locally(manager, state)
     assert mi.restart_count == 7
 
 
+def test_an_order_from_an_earlier_epoch_is_refused(managed):
+    """Epochs count per replica: the order that stands may be an old leader's."""
+    state = managed
+    instance = _running_managed(state)
+    state.delete.side_effect = lambda name: None
+
+    def order(epoch):
+        told = instance.model_copy(deep=True)
+        told.distributed_servers.stop_epoch = epoch
+        before = state.delete.call_count
+        state.serve._stop_model_instance(told)
+        return state.delete.call_count > before
+
+    assert order(4)
+    assert not order(3)
+    assert order(4)
+    assert order(6)
+    assert not order(4)
+    # A teardown that somebody asked for carries none.
+    assert order(None)
+
+
+def _under_kubernetes(state, monkeypatch, refusal=None):
+    asked = []
+
+    def evict(name):
+        asked.append(name)
+        if refusal is not None:
+            raise eviction.EvictionRefused(refusal)
+
+    monkeypatch.setattr(eviction, "applies", lambda: True)
+    monkeypatch.setattr(state.serve._evictor, "evict", evict)
+    return asked
+
+
+@pytest.mark.parametrize("refusal", [None, "budget web needs 2 pods"])
+def test_a_managed_replica_leaves_as_the_disruption_budget_allows(
+    managed, monkeypatch, refusal
+):
+    state = managed
+    state.instance.distributed_servers.stop_requested = True
+    state.instance.distributed_servers.stop_epoch = 4
+    instance = _running_managed(state)
+    asked = _under_kubernetes(state, monkeypatch, refusal)
+    state.serve._update_model_instance = MagicMock()
+
+    assert state.serve._stop_model_instance(instance) is (refusal is None)
+    assert len(asked) == 2
+    if refusal is None:
+        assert state.delete.call_count == 2
+        return
+    state.delete.assert_not_called()
+    assert instance.id in state.serve._assigned_ports
+    state.serve._update_model_instance.assert_called_with(
+        instance.id, state_message=f"Eviction refused: {refusal}"
+    )
+
+
+@pytest.mark.parametrize(
+    "reason, phase, state_now, failed, asks",
+    [
+        ("POOL", "ASLEEP", "SLEEPING", False, False),
+        # Somebody wants it stopped while it is still on its way.
+        ("POOL", "WAKING", "SLEEPING", False, True),
+        ("POOL", "FALLING_ASLEEP", "SLEEPING", False, True),
+        ("POOL", "ASLEEP", "RUNNING", False, True),
+        ("WARM_CACHE", "ASLEEP", "SLEEPING", False, True),
+        # It hangs, or did not do as asked.
+        ("POOL", "WAKING", "SLEEPING", True, False),
+        ("POOL", "FALLING_ASLEEP", "SLEEPING", True, False),
+        ("WARM_CACHE", "WAKING", "SLEEPING", True, False),
+        # Its container was lost.
+        ("POOL", "ASLEEP", "ERROR", False, False),
+        ("POOL", "WAKING", "ERROR", False, False),
+    ],
+)
+def test_a_budget_keeps_no_engine_that_sleeps_for_its_pool_or_failed_to(
+    managed, monkeypatch, reason, phase, state_now, failed, asks
+):
+    """Such a one serves nobody, and others wait for the room it takes."""
+    state = managed
+    state.instance.distributed_servers.stop_requested = True
+    state.instance.distributed_servers.stop_epoch = 4
+    instance = _running_managed(state)
+    state.instance.state = ModelInstanceStateEnum[state_now]
+    state.instance.sleep_status = ModelInstanceSleepStatus(
+        phase=SleepPhaseEnum[phase], reason=SleepReasonEnum[reason], failed=failed
+    )
+    asked = _under_kubernetes(state, monkeypatch, "budget web needs 2 pods")
+    state.serve._update_model_instance = MagicMock()
+
+    assert state.serve._stop_model_instance(instance) is not asks
+    assert bool(asked) is asks
+    assert state.delete.called is not asks
+
+
+def test_a_teardown_somebody_asked_for_ignores_disruption_budgets(managed, monkeypatch):
+    state = managed
+    state.instance.distributed_servers.stop_requested = True
+    instance = _running_managed(state)
+    asked = _under_kubernetes(state, monkeypatch, "budget web needs 2 pods")
+    assert state.serve._stop_model_instance(instance)
+    assert asked == []
+    assert state.delete.call_count == 2
+
+
+def test_a_refused_legacy_stop_is_reported_and_not_confirmed(managed, monkeypatch):
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    s = managed
+    mi = s.instance
+    mi.distributed_servers.workloads = None
+    mi.distributed_servers.orchestration_mode = 'legacy'
+    mi.state = ModelInstanceStateEnum.RUNNING
+    guard = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=3,
+        worker_ids=[1, 2],
+        worker_principal_ids={1: 10, 2: 20},
+    )
+    mi.distributed_servers.legacy_stop = guard
+    mi.distributed_servers.stop_epoch = 4
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.psutil.process_iter', lambda *a, **k: []
+    )
+    s.serve._model_instance_by_instance_id[mi.id] = mi
+    name = mi.get_deployment_metadata(s.serve._worker_id).name
+    s.runtime.append(SimpleNamespace(name=name, labels={}))
+    asked = _under_kubernetes(s, monkeypatch, "budget web needs 2 pods")
+
+    assert not s.serve._stop_legacy_guarded_model_instance(mi, False)
+    assert asked == [name]
+    s.delete.assert_not_called()
+    (call,) = s.client.model_instances.confirm_stop.call_args_list
+    assert call.kwargs['report'].token == guard.token
+    assert call.kwargs['report'].refused == (
+        'Eviction refused: budget web needs 2 pods'
+    )
+
+
 @pytest.mark.parametrize('newer_local', [False, True])
 def test_late_legacy_stop_cannot_delete_or_forget_a_new_round(managed, newer_local):
     from gpustack.schemas.models import ModelInstanceLegacyStop
@@ -2537,6 +2691,7 @@ def manager(request, tmp_path, monkeypatch):
     clientset.model_instances.list.return_value = SimpleNamespace(items=[])
     clientset.cache_service_instances.list.return_value = SimpleNamespace(items=[])
     config = SimpleNamespace(
+        data_dir=str(tmp_path),
         log_dir=str(tmp_path),
         service_port_range="40000-40063",
         system_default_container_registry=None,
@@ -4198,9 +4353,8 @@ def test_guarded_legacy_stop_holds_claims_until_proved_and_reported(
     process = MagicMock()
     process.is_alive.return_value = blocked == 'preparer'
     s.serve._provisioning_processes[mi.id] = process
-    monkeypatch.setattr(
-        'gpustack.worker.serve_manager.terminate_multiprocessing_process', MagicMock()
-    )
+    terminate = MagicMock()
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', terminate)
     if blocked == 'terminating':
         s.runtime.append(SimpleNamespace(name=name))
         s.delete.side_effect = lambda name: None
@@ -4212,12 +4366,105 @@ def test_guarded_legacy_stop_holds_claims_until_proved_and_reported(
     assert mi.id in s.serve._assigned_ports
     if blocked != 'server':
         s.client.model_instances.confirm_stop.assert_not_called()
+    if blocked == 'preparer':
+        terminate.assert_called_once_with(process)
+        process.join.assert_called_once_with(timeout=0)
+        assert s.serve._provisioning_processes[mi.id] is process
     s.runtime.clear()
     process.is_alive.return_value = False
     s.get.side_effect = lambda name: None
     s.client.model_instances.confirm_stop.side_effect = report
     assert s.serve._stop_legacy_guarded_model_instance(mi, False) is True
     assert mi.id not in s.serve._assigned_ports
+
+
+@pytest.mark.parametrize("orchestration", ["managed", "legacy"])
+def test_a_stop_is_confirmed_only_once_the_gpu_has_room(
+    managed, monkeypatch, orchestration
+):
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    s = managed
+    serve = s.serve
+    monkeypatch.setattr(serve_manager, "_GPU_MEMORY_WAIT_SECONDS", 0)
+    monkeypatch.setattr(serve_manager.psutil, "process_iter", lambda *_, **__: [])
+    obstacle = MagicMock(return_value="GPU 0 has 1 MiB free")
+    monkeypatch.setattr(serve_manager.gpu_memory, "release_obstacle", obstacle)
+    if orchestration == "managed":
+        mi = _running_managed(s)
+        for known in (mi, serve._model_instance_by_instance_id[mi.id]):
+            known.worker_id = serve._worker_id
+        stop = partial(serve._stop_model_instance, mi)
+    else:
+        mi = s.instance
+        mi.worker_id = serve._worker_id
+        mi.distributed_servers.workloads = None
+        mi.distributed_servers.orchestration_mode = "legacy"
+        mi.distributed_servers.legacy_stop = ModelInstanceLegacyStop(
+            token=uuid4(),
+            restart_count=mi.restart_count,
+            worker_ids=[serve._worker_id],
+            worker_principal_ids={serve._worker_id: 10},
+        )
+        serve._model_instance_by_instance_id[mi.id] = mi
+        serve._assigned_ports[mi.id] = {40000}
+        stop = partial(serve._stop_legacy_guarded_model_instance, mi, False)
+
+        def report(*, id, report):
+            if report.refused is not None:
+                return
+            guard = mi.distributed_servers.legacy_stop
+            guard.confirmed_worker_ids = guard.worker_ids
+
+        s.client.model_instances.confirm_stop.side_effect = report
+        s.client.workers.get.return_value = SimpleNamespace(
+            state=WorkerStateEnum.READY, unreachable=False
+        )
+    s.client.model_instances.get.side_effect = lambda **_: mi
+    # One that is only restarted keeps the message of what went wrong.
+    serve._update_model_instance = MagicMock()
+    mi.draining_since = None
+    assert stop() is False
+    serve._update_model_instance.assert_not_called()
+    s.client.model_instances.confirm_stop.assert_not_called()
+    mi.draining_since = datetime.now(timezone.utc)
+    assert stop() is False
+    obstacle.assert_called_with(mi.computed_resource_claim)
+    assert mi.id in serve._assigned_ports
+    message = "GPU memory not released: GPU 0 has 1 MiB free"
+    if orchestration == "managed":
+        serve._update_model_instance.assert_called_once_with(
+            mi.id, state_message=message
+        )
+    else:
+        (call,) = s.client.model_instances.confirm_stop.call_args_list
+        assert call.kwargs["report"].refused == message
+    # The same obstacle is not reported over and over.
+    mi.state_message = message
+    s.client.model_instances.confirm_stop.reset_mock()
+    serve._update_model_instance.reset_mock()
+    assert stop() is False
+    s.client.model_instances.confirm_stop.assert_not_called()
+    serve._update_model_instance.assert_not_called()
+    obstacle.return_value = None
+    assert stop() is True
+    assert mi.id not in serve._assigned_ports
+
+
+def test_a_model_is_not_loaded_onto_a_gpu_without_room(manager, monkeypatch):
+    serve, _ = manager
+    instance = _instance()
+    instance.worker_id = serve._worker_id
+    monkeypatch.setattr(serve_manager, "_GPU_MEMORY_WAIT_SECONDS", 0)
+    monkeypatch.setattr(
+        serve_manager.gpu_memory, "loading_obstacle", lambda claim: "GPU 0 is taken."
+    )
+    serve._start_model_instance(instance)
+    assert instance.id not in serve._provisioning_processes
+    assert not serve._assigned_ports.get(instance.id)
+    reported = serve._update_model_instance.call_args.kwargs
+    assert reported["state"] == ModelInstanceStateEnum.ERROR
+    assert "GPU 0 is taken." in reported["state_message"]
 
 
 @pytest.mark.parametrize('kind', ['unknown', 'own_label', 'tracked_old'])
@@ -5438,6 +5685,70 @@ def test_parent_uncertain_late_failure_uses_existing_handoff_fence(smg):
     assert s.instance.id not in s.serve._error_model_instances
 
 
+@pytest.mark.parametrize(
+    'instance_state',
+    [
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.INITIALIZING,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.STARTING,
+    ],
+)
+def test_legacy_stop_ends_preparation_and_releases_local_state(
+    managed, monkeypatch, instance_state
+):
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    s = managed
+    mi = s.instance
+    mi.state = instance_state
+    mi.draining_since = datetime.now(timezone.utc)
+    mi.distributed_servers.workloads = None
+    mi.distributed_servers.orchestration_mode = "legacy"
+    guard = mi.distributed_servers.legacy_stop = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=mi.restart_count,
+        worker_ids=[s.serve._worker_id],
+        worker_principal_ids={s.serve._worker_id: 10},
+    )
+    process = MagicMock()
+    process.is_alive.return_value = True
+    s.serve._provisioning_processes[mi.id] = process
+    s.serve._assigned_ports[mi.id] = {40000}
+    persistence = MagicMock(workload_name=None)
+    s.serve._log_persistence[mi.id] = persistence
+    monkeypatch.setattr(
+        s.serve,
+        '_stop_container_log_persistence',
+        ServeManager._stop_container_log_persistence.__get__(s.serve),
+    )
+    monkeypatch.setattr(serve_manager.psutil, 'process_iter', lambda *_: [])
+
+    def terminate(process):
+        process.is_alive.return_value = False
+
+    stop = MagicMock(side_effect=terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', stop)
+
+    def confirm(*, id, report):
+        assert not process.is_alive()
+        process.join.assert_called_once_with(timeout=0)
+        assert report.token == guard.token
+        guard.confirmed_worker_ids = [s.serve._worker_id]
+
+    s.client.model_instances.confirm_stop.side_effect = confirm
+    assert s.serve._stop_legacy_guarded_model_instance(mi, delete_logs=True)
+    stop.assert_called_once_with(process)
+    s.client.model_instances.confirm_stop.assert_called_once()
+    s.delete.assert_not_called()
+    persistence.stop.assert_called_once_with(mi.id, 2.0)
+    assert mi.id not in s.serve._provisioning_processes
+    assert mi.id not in s.serve._assigned_ports
+    assert mi.id not in s.serve._log_persistence
+    assert mi.id not in s.serve._memory_waits
+    assert mi.id not in s.serve._model_instance_by_instance_id
+
+
 def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
     managed, monkeypatch
 ):
@@ -5461,7 +5772,8 @@ def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
         'gpustack.worker.serve_manager.psutil.pid_exists', lambda pid: not reaped
     )
     terminate = MagicMock()
-    monkeypatch.setattr('gpustack.worker.serve_manager.terminate_process', terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_process', terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', terminate)
     s.serve._legacy_stop_other_workloads_known = MagicMock(return_value=True)
 
     assert s.serve._legacy_stop_runtime_absent(mi, {'legacy-router'}) is True
@@ -5903,3 +6215,100 @@ async def test_blocked_smg_recovery_preserves_engine_observation(
     )
     assert engine.state == ('failed' if observed_failure else 'running')
     assert s.instance.restart_count == 3
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['same', 'next_generation'])
+def test_a_replayed_replica_this_worker_is_starting_is_not_launched_again(
+    manager, restarted
+):
+    """A watch reconnect replays every replica as CREATED, the ones still
+    starting included. Launching one of those again throws away the start
+    under way and keeps its requests waiting for a second cold start."""
+    serve, clientset = manager
+    starting = _instance().model_copy(
+        update={
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+            'restart_count': 0,
+        }
+    )
+    clientset.model_instances.get.return_value = starting
+    serve._start_model_instance(starting)
+    launches = multiprocessing.Process.call_count
+
+    replayed = starting.model_copy(
+        update={
+            'state': ModelInstanceStateEnum.STARTING,
+            'restart_count': 1 if restarted else 0,
+        }
+    )
+    clientset.model_instances.get.return_value = replayed
+    with patch('gpustack.worker.serve_manager.get_workload', return_value=MagicMock()):
+        serve._dispatch_model_instance_event(
+            Event(type=EventType.CREATED, data=replayed)
+        )
+
+    assert multiprocessing.Process.call_count == launches + (1 if restarted else 0)
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['stale', 'next_generation'])
+def test_an_update_still_showing_a_launched_replica_scheduled_does_not_launch_it_again(
+    manager, restarted
+):
+    """The writes that place a replica arrive as several UPDATED events which
+    all still show it SCHEDULED, and the Worker handles some of them after it
+    has launched the replica. Only a replica the Server still has SCHEDULED in
+    that generation is to be started over."""
+    serve, clientset = manager
+    scheduled = _instance().model_copy(
+        update={
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+            'restart_count': 0,
+        }
+    )
+    clientset.model_instances.get.return_value = scheduled
+    serve._start_model_instance(scheduled)
+    launches = multiprocessing.Process.call_count
+
+    event = scheduled.model_copy(update={'restart_count': 1 if restarted else 0})
+    clientset.model_instances.get.return_value = (
+        event
+        if restarted
+        else scheduled.model_copy(update={'state': ModelInstanceStateEnum.INITIALIZING})
+    )
+    with patch.object(serve, '_stop_model_instance') as stop:
+        serve._dispatch_model_instance_event(Event(type=EventType.UPDATED, data=event))
+
+    assert multiprocessing.Process.call_count == launches + (1 if restarted else 0)
+    assert stop.call_count == (1 if restarted else 0)
+
+
+@pytest.mark.parametrize(
+    "error", [ReadTimeout("Server timeout"), ServiceUnavailableException()]
+)
+def test_legacy_stop_defers_when_the_server_cannot_confirm_the_stop(
+    managed, monkeypatch, error
+):
+    state = managed
+    instance = state.instance
+    instance.distributed_servers = DistributedServers(stop_epoch=4)
+    labels = {'gpustack.ai/model-instance-id': str(instance.id)}
+    state.runtime.append(SimpleNamespace(name=instance.name, labels=labels))
+    monkeypatch.setattr(state.serve, '_legacy_preparers_absent', lambda _: True)
+    monkeypatch.setattr(
+        state.serve, '_legacy_stop_other_workloads_known', lambda *_: True
+    )
+    monkeypatch.setattr(state.serve, '_gpu_memory_returned', lambda _: True)
+    asked = _under_kubernetes(state, monkeypatch)
+    state.client.model_instances.get.side_effect = [error, instance]
+
+    assert not state.serve._legacy_stop_runtime_absent(instance, {instance.name})
+    state.delete.assert_not_called()
+    assert asked == []
+
+    assert state.serve._legacy_stop_runtime_absent(instance, {instance.name})
+    assert asked == [instance.name]
+    state.delete.assert_called_once_with(instance.name)

@@ -2,11 +2,12 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
 from gpustack.schemas.workers import SystemReserved, Worker
+from gpustack.utils.model_instance_workers import residual_claim
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,23 @@ def cpu_allocated_by_worker(instances: Iterable[ModelInstance]) -> Dict[int, int
     return allocated
 
 
+def _apportion_residual_vram(claim: Dict[int, int], residual: int) -> Dict[int, int]:
+    """Spread an engine's measured total over its originally claimed GPUs."""
+    total = sum(claim.values())
+    if not total:
+        return claim
+    residual = max(0, min(residual, total))
+    remains: Dict[int, int] = {}
+    cumulative_claim = accounted = 0
+    for index, amount in sorted(claim.items()):
+        cumulative_claim += amount
+        # Cumulative rounding assigns every byte while keeping each share within its claim.
+        cumulative_residual = residual * cumulative_claim // total
+        remains[index] = cumulative_residual - accounted
+        accounted = cumulative_residual
+    return remains
+
+
 def compute_worker_allocated(
     all_model_instances: List[ModelInstance],
     worker_id: int,
@@ -63,9 +81,9 @@ def compute_workers_allocated(
     """
     allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(worker: Allocated, claim, claim_type: Optional[str]):
+    def add_vram(worker: Allocated, vram_claim, claim_type: Optional[str]):
         typed = worker.vram_by_type.setdefault(claim_type, {})
-        for gpu_index, vram in (claim.vram or {}).items():
+        for gpu_index, vram in (vram_claim or {}).items():
             worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
             typed[gpu_index] = typed.get(gpu_index, 0) + vram
 
@@ -75,11 +93,22 @@ def compute_workers_allocated(
             claim = mi.computed_resource_claim
             if claim is not None:
                 primary.ram += claim.ram or 0
+                sleep = getattr(mi, "sleep_status", None)
+                if sleep is not None:
+                    # A sleeping engine keeps its claim, because it wakes where
+                    # it is, and may hold its weights in host memory besides.
+                    primary.ram += sleep.locked_ram_bytes or 0
                 primary.cpu_millicores += _model_cpu_millicores(mi)
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(primary, claim, mi.gpu_type)
+                    residual = residual_claim(mi)
+                    if residual is None:
+                        add_vram(primary, claim.vram, mi.gpu_type)
+                    else:
+                        # Others use the GPU in the meantime.
+                        remains = _apportion_residual_vram(claim.vram or {}, residual)
+                        add_vram(primary, remains, mi.gpu_type)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
@@ -92,7 +121,7 @@ def compute_workers_allocated(
                         or sw_gpu_type is None
                         or sw_gpu_type == gpu_type
                     ):
-                        add_vram(follower, sw.computed_resource_claim, sw_gpu_type)
+                        add_vram(follower, sw.computed_resource_claim.vram, sw_gpu_type)
 
     return allocated
 
@@ -110,7 +139,8 @@ def compute_allocatable(
     Returns:
         What the scheduler may still place on the Worker.
     """
-    memory = worker.status.memory
+    status = worker.status
+    memory = getattr(status, "memory", None)
     reserved = worker.system_reserved or SystemReserved()
     reserved_ram, reserved_vram = reserved.ram or 0, reserved.vram or 0
 
@@ -120,7 +150,7 @@ def compute_allocatable(
         allocatable.cpu_millicores = max(cpu - allocated.cpu_millicores, 0)
 
     claimed = allocated.vram_for(gpu_type)
-    for gpu in worker.status.gpu_devices or []:
+    for gpu in getattr(status, "gpu_devices", None) or []:
         if (
             gpu.memory is None
             or gpu.memory.total is None
@@ -204,6 +234,21 @@ class ResourceView:
         """Replace model bindings, including any simulated assignments."""
         return ResourceView(instances, self._reservations)
 
+    def with_reservations(self, extra: Mapping[int, Allocated]) -> "ResourceView":
+        """Count further reservations as occupied, on top of the present ones."""
+        combined = dict(self._reservations)
+        for worker_id, claim in extra.items():
+            present = combined.get(worker_id, Allocated(ram=0, vram={}))
+            vram = dict(present.vram)
+            for index, amount in claim.vram.items():
+                vram[index] = vram.get(index, 0) + amount
+            combined[worker_id] = Allocated(
+                ram=present.ram + claim.ram,
+                vram=vram,
+                cpu_millicores=present.cpu_millicores + claim.cpu_millicores,
+            )
+        return ResourceView(self._model_instances, combined)
+
     def persisted(self) -> "ResourceView":
         """Leave out members that a group solve has placed but not saved."""
         saved = [
@@ -220,6 +265,21 @@ class ResourceView:
         claim = self._reservations.get(worker_id)
         return bool(
             claim and (claim.ram or claim.cpu_millicores or any(claim.vram.values()))
+        )
+
+    def fully_reserved_gpu_indexes(self, worker: Worker) -> FrozenSet[int]:
+        """Devices withheld by external reservations, independent of model usage."""
+        claim = self._reservations.get(worker.id)
+        if not claim or not claim.vram:
+            return frozenset()
+        capacities = {
+            gpu.index: getattr(gpu.memory, "total", None)
+            for gpu in getattr(worker.status, "gpu_devices", None) or []
+        }
+        return frozenset(
+            index
+            for index, amount in claim.vram.items()
+            if amount > 0 and (not capacities.get(index) or amount >= capacities[index])
         )
 
     def reservation_key(self) -> Dict[int, dict]:
@@ -268,11 +328,13 @@ class ResourceView:
         """Subtract reservations and system memory, including shared UMA capacity."""
         allocatable = compute_allocatable(worker, self.allocated(worker.id), gpu_type)
 
-        logger.debug(
-            f"Worker {worker.name} gpu_type {gpu_type}, "
-            f"reserved memory: {worker.system_reserved.ram}, "
-            f"reserved gpu memory: {worker.system_reserved.vram}, "
-            f"allocatable memory: {allocatable.ram}, "
-            f"allocatable gpu memory: {allocatable.vram}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            reserved = worker.system_reserved
+            logger.debug(
+                f"Worker {worker.name} gpu_type {gpu_type}, "
+                f"reserved memory: {reserved.ram if reserved else None}, "
+                f"reserved gpu memory: {reserved.vram if reserved else None}, "
+                f"allocatable memory: {allocatable.ram}, "
+                f"allocatable gpu memory: {allocatable.vram}"
+            )
         return allocatable

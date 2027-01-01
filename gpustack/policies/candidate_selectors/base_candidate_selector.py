@@ -1,8 +1,9 @@
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from dataclasses import dataclass, fields
 import enum
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from transformers import PretrainedConfig
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -17,6 +18,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstanceSubordinateWorker,
     RoleEffectiveModel,
+    SourceEnum,
     find_role,
     get_backend_family,
     is_embedding_model,
@@ -296,6 +298,10 @@ class ModelParameters:
 
 
 class ScheduleCandidatesSelector(ABC):
+    # Opt-in flag for idle-worker hardware-profile offer reuse in GroupCapacity.
+    # Selectors that read external per-node state (e.g., K8s Devices CRDs) must
+    # leave this False.
+    supports_idle_profile_reuse: bool = False
     # GPUStack configuration.
     _config: Config
     # Model to be scheduled.
@@ -350,6 +356,8 @@ class ScheduleCandidatesSelector(ABC):
         # The workers under evaluation, kept for explaining a refusal.
         self._evaluated_workers: List[Worker] = []
         self._blocked_gpus: Optional[BlockedGPUs] = None
+        self._gpu_count_workers: Optional[List[Worker]] = None
+        self._gpu_count_candidate_found = False
 
     @abstractmethod
     def get_messages(self) -> List[str]:
@@ -499,6 +507,15 @@ class ScheduleCandidatesSelector(ABC):
         except (EngineCompatibilityError, PDPairingError):
             raise
         except Exception as e:
+            hub = {
+                SourceEnum.HUGGING_FACE: "Hugging Face",
+                SourceEnum.MODEL_SCOPE: "ModelScope",
+            }.get(self._model.source)
+            if hub and transient_metadata_error(e) is not None:
+                raise ValueError(
+                    f"Unable to fetch config.json from {hub} for model "
+                    f"{self._model.name}. Please retry."
+                ) from e
             raise ValueError(
                 f"Failed to parse model {self._model.name} hyperparameters: {e}"
             ) from e
@@ -843,7 +860,12 @@ class ScheduleCandidatesSelector(ABC):
         """Allow backends to refine RAM claims using the complete candidate layout."""
         pass
 
-    def _find_blocked_gpus(self, gpu_memory_utilization: Dict[str, float]) -> None:
+    def _find_blocked_gpus(
+        self,
+        gpu_memory_utilization: Dict[str, float],
+        *,
+        fractions_by_capacity: Optional[Dict[str, Dict[int, float]]] = None,
+    ) -> None:
         """Record the evaluated GPUs whose existing allocations rule them out."""
         self._blocked_gpus = find_blocked_gpus(
             self._evaluated_workers,
@@ -851,6 +873,7 @@ class ScheduleCandidatesSelector(ABC):
             gpu_memory_utilization,
             getattr(self._model, "owner_principal_id", None),
             self._selected_gpu_indexes_by_gpu_type_and_worker,
+            fractions_by_capacity=fractions_by_capacity,
         )
 
     def _with_blocked_gpus(self, messages: List[str]) -> List[str]:
@@ -860,6 +883,108 @@ class ScheduleCandidatesSelector(ABC):
             return messages
         last = messages[-1].rstrip("\n")
         return [*messages[:-1], f"{last}\n{ListMessageBuilder(line)}"]
+
+    def _record_gpu_count_workers(self, workers: List[Worker]) -> None:
+        """Keep the matched inventory before resource checks exclude devices."""
+        self._gpu_count_workers = list(workers)
+        self._gpu_count_candidate_found = False
+
+    def _record_gpu_count_result(
+        self, candidates: List[ModelInstanceScheduleCandidate]
+    ) -> None:
+        self._gpu_count_candidate_found = bool(candidates)
+
+    def _count_reported_gpus(
+        self, allow_distributed: bool, allowed_gpu_type: Optional[str]
+    ) -> Tuple[Dict[Optional[str], int], List[str]]:
+        selector = self._model.gpu_selector
+        # Read the original pins because resource checks can prune the working set.
+        pins = group_gpu_indexes_by_gpu_type_and_worker(
+            selector.gpu_ids if selector and selector.gpu_ids else []
+        )
+        selected_workers = set(self._selected_gpu_workers or [])
+        empty_workers = []
+        reported = defaultdict(int)
+        for worker in self._gpu_count_workers or []:
+            status = getattr(worker, "status", None)
+            devices = getattr(status, "gpu_devices", None) or []
+            if not devices and worker.name in selected_workers:
+                empty_workers.append(worker.name)
+            indexes: Dict[Optional[str], Set[Optional[int]]] = defaultdict(set)
+            for gpu in devices:
+                if allowed_gpu_type is not None and gpu.type != allowed_gpu_type:
+                    continue
+                if pins and gpu.index not in pins.get(gpu.type, {}).get(
+                    worker.name, []
+                ):
+                    continue
+                indexes[gpu.type].add(gpu.index)
+            for gpu_type, worker_indexes in indexes.items():
+                count = len(worker_indexes)
+                reported[gpu_type] = (
+                    reported[gpu_type] + count
+                    if allow_distributed
+                    else max(reported[gpu_type], count)
+                )
+        return reported, empty_workers
+
+    def _get_gpu_count_messages(
+        self,
+        required_gpu_count: int,
+        parallelism: Dict[str, int],
+        *,
+        allow_distributed: bool,
+        allowed_gpu_type: Optional[str] = None,
+    ) -> List[str]:
+        """Explain a failed placement using the inventory of the whole search.
+
+        Call from get_messages only. GroupCapacity reads get_notes after probing
+        individual workers, which may each supply part of a distributed layout.
+        """
+        if (
+            not required_gpu_count
+            or self._gpu_count_workers is None
+            or self._gpu_count_candidate_found
+        ):
+            return []
+        reported, empty_workers = self._count_reported_gpus(
+            allow_distributed, allowed_gpu_type
+        )
+        available = max(reported.values(), default=0)
+        if available >= required_gpu_count:
+            return []
+
+        if not parallelism and (width := gpu_pool_width(self._model)) is not None:
+            parallelism = {"gpus_per_replica": width}
+        details = ", ".join(f"{name}={value}" for name, value in parallelism.items())
+        backend = get_backend(self._model)
+        if isinstance(backend, BackendEnum):
+            backend = backend.value
+        gpu_label = "GPU" if required_gpu_count == 1 else "GPUs"
+        requirement = f"{backend} requires {required_gpu_count} {gpu_label} per replica"
+        if details:
+            requirement += f" ({details})"
+        available_label = "GPU" if available == 1 else "GPUs"
+        inventory = f"{available} eligible {available_label}"
+        if len(reported) > 1:
+            inventory += " of the same type"
+        if self._selected_gpu_workers:
+            inventory += " in the selected pool"
+        if allow_distributed:
+            message = (
+                f"{requirement}, but the matching workers provide only {inventory}."
+            )
+        else:
+            message = (
+                f"{requirement} on a single worker, but no matching worker "
+                f"provides more than {inventory}."
+            )
+        messages = ListMessageBuilder(message)
+        if empty_workers:
+            messages.append(
+                f"Selected workers reporting no GPUs: {', '.join(sorted(empty_workers))}."
+            )
+        return [f"{messages}\n"]
 
     def _worker_ram_overcommit_message(
         self, worker: Worker, ram: Optional[int], gpu_type: Optional[str] = None
@@ -1102,13 +1227,15 @@ class ScheduleCandidatesSelector(ABC):
         overcommit_msg = None
         for c in candidates:
             self._finalize_candidate_ram(c)
-            gpu_memory_utilization_for_type = gpu_memory_utilization.get(
-                c.gpu_type,
-                gpu_memory_utilization.get("*", 0),
-            )
+            # A mixed pool can produce different reservations for the same GPU type.
+            fraction = c.computed_resource_claim.vram_utilization
+            if fraction is None:
+                fraction = gpu_memory_utilization.get(
+                    c.gpu_type, gpu_memory_utilization.get("*", 0)
+                )
             overcommit, msg, effective_vram = (
                 self._generate_manual_selected_gpus_overcommit_message(
-                    c, workers, request, gpu_memory_utilization_for_type
+                    c, workers, request, fraction
                 )
             )
             c.overcommit = overcommit
@@ -1353,6 +1480,46 @@ class ScheduleCandidatesSelector(ABC):
             )
         ]
 
+    def _worker_gpus_meet_ratio(
+        self, worker: Worker, gpu_type: Optional[str], ratio: float
+    ) -> bool:
+        """Whether all GPUs offered by this worker meet the free VRAM ratio."""
+        if not worker.status or not worker.status.gpu_devices:
+            return False
+        if ratio <= 0:
+            return True
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+        return all(
+            gpu.memory
+            and gpu.memory.total
+            and allocatable.vram.get(gpu.index, 0) / gpu.memory.total >= ratio
+            for gpu in worker.status.gpu_devices
+        )
+
+    def _manual_multi_worker_sort_key(
+        self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
+    ) -> Tuple[int, ...]:
+        """Rank a worker whose GPU list contains only the pinned devices."""
+        return (
+            self._worker_gpus_meet_ratio(worker, gpu_type, gpu_memory_utilization),
+            len(worker.status.gpu_devices),
+        )
+
+    def _rank_manual_workers(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        gpu_type: Optional[str],
+    ) -> List[Worker]:
+        """Order the pinned Workers with the primary first."""
+        return sorted(
+            workers,
+            key=lambda worker: self._manual_multi_worker_sort_key(
+                worker, gpu_memory_utilization, gpu_type
+            ),
+            reverse=True,
+        )
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -1364,7 +1531,7 @@ class ScheduleCandidatesSelector(ABC):
         if len(workers) < 2:
             return []
 
-        # Main worker is the first one (with most GPUs)
+        workers = self._rank_manual_workers(workers, gpu_memory_utilization, gpu_type)
         main_worker = workers[0]
         main_worker_name = main_worker.name
         main_gpu_indexes = self._selected_gpu_indexes_by_gpu_type_and_worker.get(

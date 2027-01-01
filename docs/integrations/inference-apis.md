@@ -1,5 +1,9 @@
 # Inference APIs
 
+!!! note
+
+    For roughly 1 second after a new deployment (or a Prefill/Decode disaggregation group) first transitions to `RUNNING`, the gateway is still propagating the newly created route and upstream cluster. Requests sent during this brief window may receive HTTP `503`; clients should perform standard retries on `503` responses.
+
 ## OpenAI-Compatible APIs
 
 GPUStack provides [OpenAI-compatible APIs](https://platform.openai.com/docs/api-reference) at the `/v1` endpoint.
@@ -47,6 +51,45 @@ curl http://your_gpustack_server_url/v1/chat/completions \
     "stream": true
   }'
 ```
+
+### Multimodal Embeddings
+
+For text-only requests, `POST /v1/embeddings` uses the standard `input` field. When any entry includes an image, clients and the Embedding Playground send a 2D `messages` batch where each entry is a single-turn conversation containing `text` and/or `image_url` content parts:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "qwen3-vl-embedding-2b",
+    "encoding_format": "float",
+    "messages": [
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            { "type": "text", "text": "A cat on a sofa" }
+          ]
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "Plain text document" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
+| Backend | Requirement and Gateway Behavior |
+| --- | --- |
+| **vLLM** | Requires vLLM `>= 0.24.0` for batched 2D `messages` payloads; earlier versions only accept a single conversation. |
+| **SGLang** | The GPUStack gateway automatically converts batched `messages` (up to one image per entry) into SGLang's `input` object array (`[{ "text": "...", "image": "..." }]`). |
 
 ### Video generation
 
@@ -163,6 +206,44 @@ Example output:
   }
 }
 ```
+
+### Multimodal Rerank
+
+For text-only requests, `POST /v1/rerank` takes a string `query` and a string array `documents`. When images are included, `query` can be a string or `{ "content": [...] }`, and `documents` uses an array of `{ "content": [...] }` objects when any document contains an image:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/rerank \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "jina-reranker-m0",
+    "top_n": 2,
+    "query": {
+      "content": [
+        { "type": "image_url", "image_url": { "url": "https://example.com/query.png" } },
+        { "type": "text", "text": "Find the matching chart" }
+      ]
+    },
+    "documents": [
+      {
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/doc-1.png" } }
+        ]
+      },
+      {
+        "content": [
+          { "type": "text", "text": "Quarterly revenue summary" }
+        ]
+      }
+    ]
+  }'
+```
+
+| Backend | Requirement and Gateway Behavior |
+| --- | --- |
+| **vLLM** | Requires vLLM `>= 0.16.0` for multimodal `documents` arrays; earlier versions such as `0.13.0` only accept a single `documents` object or a plain string array. |
+| **SGLang** | The GPUStack gateway automatically unwraps each `content` array and sets `return_documents: false` when omitted. |
 
 ## System One Decision API
 

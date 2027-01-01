@@ -123,7 +123,7 @@ async def test_binpack_weighs_subordinate_workers_by_their_mean_score():
             return_value=session,
         ),
         patch(
-            "gpustack.policies.scorers.placement_scorer.Worker.all",
+            "gpustack.policies.scorers.placement_scorer.Worker.all_by_ids",
             AsyncMock(return_value=workers),
         ),
     ):

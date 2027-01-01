@@ -49,6 +49,9 @@ function run_guardrails() {
   gpustack::log::info "checking AST security guardrails"
   uv run python "${ROOT_DIR}/hack/check_security.py" --all
 
+  gpustack::log::info "checking AST performance guardrails"
+  uv run python "${ROOT_DIR}/hack/check_perf_guardrails.py" --all
+
   local py_output
   py_output="$(
     uv run python "${ROOT_DIR}/hack/changed_files.py" "${py_lint_args[@]}"

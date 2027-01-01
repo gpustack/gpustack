@@ -12,6 +12,7 @@ from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.utils.command import find_bool_parameter, find_parameter
 from gpustack.utils.compat_importlib import pkg_resources
+from gpustack.utils.version import version_in_range
 
 
 @pytest.mark.parametrize(
@@ -79,11 +80,28 @@ def test_sglang_presets_do_not_pass_vllm_auto_tool_choice(catalog_file):
 @pytest.mark.parametrize(
     "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
 )
+def test_sglang_presets_for_auto_or_v1_omit_removed_arguments(catalog_file):
+    # Auto can select SGLang 1.0 even when the preset declares no version.
+    for name, spec in _sglang_specs(catalog_file):
+        if spec.image_name or (
+            spec.backend_version and version_in_range(spec.backend_version, "<1.0.0")
+        ):
+            continue
+        parameters = spec.backend_parameters or []
+        assert not find_bool_parameter(parameters, ["enable-dp-attention"]), name
+        parser = find_parameter(parameters, ["tool-call-parser"])
+        assert parser not in {"qwen25", "glm45"}, name
+
+
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
 @pytest.mark.parametrize(
     "model_name,tool_call_parser,reasoning_parser",
     [
         ("Qwen3-30B-A3B-Instruct-2507", "qwen", None),
         ("Qwen3-30B-A3B-Thinking-2507", "qwen", "deepseek-r1"),
+        ("GLM-5.2", "glm47", "glm45"),
         ("Deepseek-V3.2", "deepseekv32", "deepseek-v3"),
         ("MiniMax-M2.7", "minimax-m2", "minimax-append-think"),
     ],

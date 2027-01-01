@@ -87,8 +87,8 @@ def _detail(
     provider_name=None,
     cluster_name=None,
     operation="chat_completion",
-    image_count=0,
-    image_pixel_count=0,
+    media_count=0,
+    media_pixels=0,
     completed=None,
 ):
     stamp = datetime(2026, day.month, day.day, 12)
@@ -117,8 +117,8 @@ def _detail(
         completed=(status == 200) if completed is None else completed,
         status_code=status,
         operation=operation,
-        image_count=image_count,
-        image_pixel_count=image_pixel_count,
+        media_count=media_count,
+        media_pixels=media_pixels,
         started_at=stamp,
         completed_at=stamp,
         ttft_ms=100,
@@ -218,9 +218,25 @@ async def app_and_engine():
                         # the images it produced and the pixels they cover.
                         tokens=0,
                         operation="image_generation",
-                        image_count=4,
-                        image_pixel_count=4 * 1024 * 1024,
+                        media_count=4,
+                        media_pixels=4 * 1024 * 1024,
                         request_path="/v1/images/generations",
+                    )
+                ),
+                # An archived failure carrying Envoy's 503 for an offline
+                # worker; read alongside the hot row 8 in the January range.
+                ModelUsageDetailsArchive(
+                    **_detail(
+                        9,
+                        day=date(2026, 1, 20),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=503,
+                        completed=False,
+                        tokens=0,
                     )
                 ),
                 # Bob's personal-scope traffic: a different tenant entirely.
@@ -264,6 +280,23 @@ async def app_and_engine():
                         key_id=200,
                         route_id=100,
                         status=None,
+                        completed=False,
+                        tokens=0,
+                    )
+                ),
+                # A failure carrying the gateway's own status: the worker was
+                # offline, so Envoy answered 503. Outside every other test's
+                # range.
+                ModelUsageDetails(
+                    **_detail(
+                        8,
+                        day=date(2026, 1, 15),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=503,
                         completed=False,
                         tokens=0,
                     )
@@ -336,6 +369,12 @@ async def test_a_range_reads_hot_and_archive_without_duplicates(
         "total_tokens": 180,
         "image_count": 4,
         "image_pixels": 4 * 1024 * 1024,
+        "video_count": 0,
+        "video_seconds": 0.0,
+        "video_unknown_duration_requests": 0,
+        "audio_characters": 0,
+        "audio_seconds": 0.0,
+        "audio_unknown_duration_requests": 0,
     }
     # The archived row is the image request; its units survive the archive.
     archived = page2["items"][1]
@@ -586,6 +625,48 @@ async def test_a_row_an_older_replica_wrote_without_an_outcome_is_classed_by_com
 
 
 @pytest.mark.asyncio
+async def test_a_failed_request_keeps_its_reported_status(app_and_engine):
+    # Envoy's 503 for an offline worker is stored and read back as 503, not
+    # folded into 500: the list, the options, the summary and the status
+    # filters all agree on the stored code.
+    client, _ = app_and_engine
+    jan = {"start_date": "2026-01-01", "end_date": "2026-01-31"}
+
+    body = (
+        await client.get("/usage/details", params={**jan, "status_code": 503})
+    ).json()
+    assert [item["id"] for item in body["items"]] == [9, 8]
+    assert {item["id"]: item["status_code"] for item in body["items"]} == {
+        9: 503,
+        8: 503,
+    }
+    assert all(item["completed"] is False for item in body["items"])
+    assert [item["archived"] for item in body["items"]] == [True, False]
+    assert body["summary"]["requests"] == 2
+    assert body["summary"]["failed_requests"] == 2
+
+    meta = (await client.get("/usage/details/meta", params=jan)).json()
+    assert meta["status_codes"] == [503]
+
+    failure = (
+        await client.get("/usage/details", params={**jan, "status": "failure"})
+    ).json()
+    assert [i["id"] for i in failure["items"]] == [9, 8]
+    success = (
+        await client.get("/usage/details", params={**jan, "status": "success"})
+    ).json()
+    assert success["items"] == []
+
+    response = await client.post("/usage/details/export", json={**jan, "format": "csv"})
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    status_index = lines[0].index("Status Code")
+    assert [row[status_index] for row in lines[1:-1]] == ["503", "503"]
+
+    refused = await client.get("/usage/details", params={**jan, "status_code": 600})
+    assert refused.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_the_export_stops_at_the_row_count_it_was_planned_with(
     app_and_engine, monkeypatch
 ):
@@ -723,3 +804,30 @@ async def test_request_method_filter_is_exact_and_folded_to_upper_case(
     assert [item["id"] for item in body["items"]] == expected_ids
     for item in body["items"]:
         assert item["request_method"] == ("POST" if item["id"] == 1 else None)
+
+
+@pytest.mark.asyncio
+async def test_operation_filter_accepts_single_and_multiple_values(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    single = (
+        await client.get(
+            "/usage/details",
+            params={**FULL_RANGE, "operation": "image_generation"},
+        )
+    ).json()
+    assert [item["id"] for item in single["items"]] == [3]
+
+    multi = (
+        await client.get(
+            "/usage/details",
+            params=[
+                ("start_date", FULL_RANGE["start_date"]),
+                ("end_date", FULL_RANGE["end_date"]),
+                ("operation", "chat_completion"),
+                ("operation", "image_generation"),
+            ],
+        )
+    ).json()
+    assert [item["id"] for item in multi["items"]] == [1, 2, 3]

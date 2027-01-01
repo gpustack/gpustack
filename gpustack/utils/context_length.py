@@ -123,18 +123,23 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
 
 def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
     """Read launch flags after the caller has selected the vLLM family."""
+    # SQLAlchemy can hydrate a Model without initializing Pydantic private state.
+    private = getattr(model, "__pydantic_private__", None) or {}
+    # Entrypoint tokens are literal. Only the run command is a template.
+    entrypoint = private.get("_vllm_entrypoint_args") or []
     command = getattr(model, "run_command", None)
     if not command:
-        return combine_vllm_argv(model.backend_parameters)
+        return combine_vllm_argv(model.backend_parameters, entrypoint)
 
+    command_env = private.get("_vllm_command_env")
+    variables = dict(model.env or {}) if command_env is None else dict(command_env)
     # The worker owns these values. Neither a placeholder nor an env entry
     # named gpu_count tells us how many cards will be assigned.
-    variables = dict(model.env or {})
     for name in deployment_variables():
         variables[name] = "{{" + name + "}}"
     rendered = render(command, variables, context="run command")
     return combine_vllm_argv(
-        model.backend_parameters, split_command_arguments(rendered)
+        model.backend_parameters, [*entrypoint, *split_command_arguments(rendered)]
     )
 
 

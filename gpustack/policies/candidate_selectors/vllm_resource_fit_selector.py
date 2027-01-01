@@ -68,6 +68,8 @@ from gpustack.utils.context_length import (
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
+    MultinodeUserParallelism,
     validate_multinode_topology,
     vllm_lb_mode,
     managed_lb_parallelism,
@@ -98,6 +100,8 @@ def parse_model_size_by_name(model_name: str) -> int:
 
 
 class VLLMResourceFitSelector(ScheduleCandidatesSelector):
+    supports_idle_profile_reuse: bool = True
+
     def __init__(
         self,
         cfg: Config,
@@ -147,10 +151,22 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
 
-        world_size, strategies = (
-            VLLMResourceFitSelector.get_world_size_from_backend_parameters(model)
-        )
+        self._placement_parallelism = vllm_placement_parallelism(model)
+        world_size, strategies = self._world_size(self._placement_parallelism)
         self._set_gpu_count(world_size, strategies)
+        self._gpu_count_parallelism = {}
+        if world_size == self._gpu_count:
+            parallelism = self._placement_parallelism
+            self._gpu_count_parallelism = {
+                name: value
+                for name, value in (
+                    ("TP", parallelism.tp),
+                    ("PP", parallelism.pp),
+                    ("DP", parallelism.dp),
+                    ("PCP", parallelism.pcp),
+                )
+                if value is not None
+            }
 
     async def _init_model_parameters(self, workers: List[Worker]):
         await super()._init_model_parameters(workers)
@@ -171,7 +187,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        parallelism = vllm_placement_parallelism(model)
+        return VLLMResourceFitSelector._world_size(vllm_placement_parallelism(model))
+
+    @staticmethod
+    def _world_size(
+        parallelism: MultinodeUserParallelism,
+    ) -> Tuple[Optional[int], Optional[List[str]]]:
         tp = parallelism.tp
         pp = parallelism.pp
         dp = parallelism.dp
@@ -210,7 +231,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         return None, None
 
     def _set_gpu_memory_utilization(self):
-        self._gpu_memory_utilization = 0.9
+        self._gpu_memory_utilization = DEFAULT_GPU_MEMORY_UTILIZATION
         model = self._model
         if self._disable_gpu_memory_utilization():
             # gpu memory utilization is not used for non-LLM models
@@ -317,7 +338,36 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._messages.append(message)
 
     def get_messages(self) -> List[str]:
-        return self._with_blocked_gpus(self._messages)
+        messages = self._with_blocked_gpus(self._messages)
+        gpu_count_messages = self._get_gpu_count_messages(
+            self._gpu_count,
+            self._gpu_count_parallelism,
+            # Explicit GPU selections can span workers independently of automatic placement.
+            allow_distributed=bool(
+                self._selected_gpu_workers
+                or self._model.distributed_inference_across_workers
+            ),
+        )
+        parallelism = self._placement_parallelism
+        if (
+            gpu_count_messages
+            and self._backend_family == BackendEnum.VLLM
+            and not self._selected_gpu_workers
+            and manual_dp_enabled(self._model.env)
+            and (parallelism.dp or 1) > 1
+        ):
+            rank_width = (
+                (parallelism.tp or 1) * (parallelism.pp or 1) * (parallelism.pcp or 1)
+            )
+            gpu_label = "GPU" if rank_width == 1 else "GPUs"
+            hint = ListMessageBuilder(
+                "With GPUSTACK_MANUAL_DP=1, manually select the GPUs for this "
+                f"deployment's DP rank(s) (TP × PP × PCP = {rank_width} {gpu_label} "
+                "per DP rank)."
+            )
+            shortfall = gpu_count_messages[-1].rstrip("\n")
+            gpu_count_messages[-1] = f"{shortfall}\n{hint}\n"
+        return [*messages, *gpu_count_messages]
 
     def get_notes(self) -> List[str]:
         return self._messages
@@ -345,6 +395,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         """
 
         self._evaluated_workers = workers
+        self._record_gpu_count_workers(workers)
 
         # Initialize model parameters.
         await self._init_model_parameters(workers)
@@ -432,6 +483,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 self._set_messages()
 
             if candidates:
+                self._record_gpu_count_result(candidates)
                 return candidates
 
         self._set_messages()

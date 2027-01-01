@@ -20,7 +20,52 @@ Kubernetes ベースの GPUStack は、`helm upgrade` でアップグレード�
 
     外部データベース（`server.externalDatabaseURL`）を使用する場合は、そのデータベースプロバイダーのバックアップ手順に従ってください。
 
+!!! note
+
+    Helm の values と `GPUSTACK_SYSTEM_SETTINGS_KEY` を含む Secret は、データベースとは別にバックアップしてください。
+
+    現在のバージョンが設定画面に対応している場合は、まず現在のチャートバージョンと既存の設定で `helm upgrade` を実行し、[`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) を指定します。すべてのサーバー Pod が読み取り専用モードで再起動してからバージョンを更新してください。
+
+    全レプリカで同じキーとデプロイ設定を維持してください。デプロイ設定が停止されていないオンライン設定グループを上書きする場合、新しいレプリカは準備完了になる前に起動を中止します。競合する設定を元に戻して再試行してください。アップグレード中は読み取り専用を維持します。全サーバーの更新後に UI を更新し、上記のフラグを `false` に設定して、サーバー Pod のローリング更新が完了するまで待ちます。
+
+    Loki のクエリ URL だけに対応するバージョンに戻す場合、書き込み可能な状態で現行バージョンの設定画面からクエリ用の認証情報を削除してください。設定画面に対応しないバージョンに戻す場合は、ロールバック前に必要な連携をデプロイ設定に戻してください。
+
+!!! note "外部の Higress をアップグレードした後にゲートウェイプラグインを確認する"
+
+    外部の Higress ゲートウェイが HTTP 経由で GPUStack サーバーからプラグインモジュールを取得する場合に該当します。ローリングアップグレード中に古いサーバーがまだ動作している状態で取得が失敗すると、新しい `WasmPlugin` spec の更新がプッシュされるまで、ゲートウェイは以前のプラグインを保持します。アップグレード後のサーバーは、ロールアウトが安定すると HTTP エンドポイントを自動的に検証し、管理対象の `WasmPlugin` に `spec.sha256` を書き込みます。
+
+    ゲートウェイ名前空間内で取得できない `WasmPlugin` が 1 つでもあると（サードパーティ製またはカスタムの `WasmPlugin` を含む）、Higress のすべてのプラグインの更新が保留されます。ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してください。
+
+    Envoy に現在読み込まれているプラグインのダイジェスト（`15000/config_dump`、`EcdsConfigDump`）を、アップグレード後のサーバーに同梱されているダイジェストと比較するには、`python3` が利用可能なワークステーションから 1 つ目のコマンドを実行し（ゲートウェイイメージには `python3` が含まれておらず、`127.0.0.1:15000` はゲートウェイ Pod 内でのみ到達可能です）、2 つ目のコマンドをアップグレード後のサーバー Pod に対して実行します。リソース名とマニフェスト名は異なる場合があるため（例：`gpustack-llm-ext-auth` と `gpustack-ext-auth`、`gpustack-model-mapper` と `gpustack-lb`）、SHA-256 ダイジェストを比較してください。
+
+    ```bash
+    kubectl exec -n higress-system <gateway-pod> -- curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    kubectl exec -n gpustack-system <gpustack-server-pod> -- python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    すべての古いサーバーが停止した後もゲートウェイが以前のプラグインを保持している場合は、古いサーバーが動作していないことと、ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してから、対象の `WasmPlugin` の `spec.sha256` をサーバー同梱のダイジェストにパッチする（またはゲートウェイ Pod を再起動する）ことで解消できます。
+
 ## Helm アップグレード時のトレースストレージ { #trace-storage-on-helm-upgrades }
+
+組み込み Tempo を使用する場合は、各サーバー Pod 内で Worker のトレース受信用に TCP ポート `30082` を確保してください。ポートが競合するとサーバーは起動できません。内部ポートを変更するには、アップグレード前に values ファイルで `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` を設定します。トレースを無効にするには `tracing.enabled=false` を設定します。
 
 組み込み Tempo は独立したワークロードで実行されます。サーバー Pod 内で Tempo が稼働していたリリースをアップグレードすると、新しい Tempo ワークロードは独自のボリュームを使用します。Helm は、サーバーのデータボリュームにある既存の `<data_dir>/tempo` ファイルをそのまま残します。過去のトレースを保持する必要がある場合は、そのファイルを別途バックアップしてください。
 

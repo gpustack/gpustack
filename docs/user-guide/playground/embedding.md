@@ -1,10 +1,16 @@
 # Embedding Playground
 
-The Embedding Playground lets you test the model’s ability to convert text into embeddings. It allows you to experiment with multiple text inputs, visualize embeddings, and review code examples for API integration.
+The Embedding Playground lets you test a model’s ability to convert text—or text and images for multimodal models—into embeddings. It allows you to experiment with multiple inputs, visualize embeddings, and review code examples for API integration.
 
 ## Add Text
 
 Add at least two text entries and click the `Submit` button to generate embeddings.
+
+## Image Input
+
+For multimodal embedding models, you can attach up to one image per entry by uploading a file, pasting from the clipboard, or entering an image URL (`PNG`, `JPG`, `JPEG`, or `WEBP`, up to `1 MB`).
+
+When any entry contains an image, the Playground sends the batched `messages` format described in [Multimodal Embeddings](../../integrations/inference-apis.md#multimodal-embeddings) (requires vLLM `>= 0.24.0`, or SGLang through the GPUStack gateway).
 
 ## Batch Input Text
 

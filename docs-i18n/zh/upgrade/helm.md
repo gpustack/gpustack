@@ -16,7 +16,52 @@
 
     如果使用外部数据库（`server.externalDatabaseURL`），请改用数据库提供方的备份流程。
 
+!!! note
+
+    请将 Helm values 和包含 `GPUSTACK_SYSTEM_SETTINGS_KEY` 的 Secret 与数据库分开备份。
+
+    如果当前版本已支持设置页，请先使用当前 Chart 版本和原有配置执行一次 `helm upgrade`，加上 [`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security)。等待所有 Server Pod 重启并进入只读模式后，再升级版本。
+
+    保持各副本使用相同的密钥和部署参数。如果部署参数将覆盖尚未挂起的在线配置组，新副本会在就绪前停止启动。撤销冲突参数后重试。升级期间保持只读。所有 Server 都升级完成后，更新 UI，再将该参数设为 `false`，等待所有 Server Pod 滚动更新完成。
+
+    若要回退到仅支持 Loki 查询 URL 的版本，请先在当前版本允许写入时，通过设置页清除查询凭据。若目标版本不支持设置页，请在回退前通过部署参数恢复必要的集成。
+
+!!! note "升级外部 Higress 后验证网关插件"
+
+    适用于外部 Higress 网关通过 HTTP 从 GPUStack Server 拉取插件模块的情况。滚动升级期间，如果旧 Server 仍在运行时发生拉取失败，网关会继续保留旧版插件，直到推送新的 `WasmPlugin` spec 更新。升级后的 Server 会在滚动稳定后自动校验 HTTP 地址，并在每个受管 `WasmPlugin` 上写入 `spec.sha256`。
+
+    网关命名空间中只要有任意一个 `WasmPlugin` 无法拉取（包括第三方或自定义 `WasmPlugin`），都会阻塞 Higress 中所有插件的更新，因此必须确保网关命名空间内的每个 `WasmPlugin` 均可拉取。
+
+    如需将 Envoy 当前加载的插件摘要（`15000/config_dump`、`EcdsConfigDump`）与升级后 Server 内置的插件摘要进行对比，请在安装了 `python3` 的工作站上运行第一条命令（网关镜像不含 `python3`，且 `127.0.0.1:15000` 仅在网关 Pod 内可访问），并对升级后的 Server Pod 运行第二条命令。资源名称与清单名称有所不同（例如 `gpustack-llm-ext-auth` 与 `gpustack-ext-auth`、`gpustack-model-mapper` 与 `gpustack-lb`），请以 SHA-256 摘要为准进行对比：
+
+    ```bash
+    kubectl exec -n higress-system <gateway-pod> -- curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    kubectl exec -n gpustack-system <gpustack-server-pod> -- python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    如果所有旧 Server 停止后网关仍保留旧版插件，请确认已无旧 Server 运行且网关命名空间中的所有 `WasmPlugin` 均可拉取，然后将对应 `WasmPlugin` 的 `spec.sha256` 更新为 Server 内置插件的摘要（或重启网关 Pod）。
+
 ## Helm 升级中的追踪存储 { #trace-storage-on-helm-upgrades }
+
+使用内置 Tempo 时，请在每个 Server Pod 内为 Worker 的追踪上报预留 TCP 端口 `30082`。端口冲突会导致 Server 启动失败。如需更换内部端口，请在升级前修改 values 文件中的 `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT`。如需关闭追踪，请设置 `tracing.enabled=false`。
 
 内置 Tempo 作为独立工作负载运行。升级原先在 Server Pod 内运行 Tempo 的 release 时，新 Tempo 工作负载会使用自己的存储卷。Helm 将旧的 `<data_dir>/tempo` 文件留在 Server 数据卷上。若需保留历史 Trace，请单独备份这些文件。
 

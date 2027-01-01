@@ -25,7 +25,9 @@ prefix semantics, so the exact string is the whole story.
 
 import json
 import logging
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+import math
+import time
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from kubernetes_asyncio.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,14 +36,17 @@ from gpustack.config.config import Config
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
-from gpustack.gateway.client.networking_istio_io_v1alpha3_api import EnvoyFilter
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    ENVOY_RATELIMITED_HEADER,
+    EnvoyFilter,
     NetworkingIstioIoV1Alpha3Api,
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     DestinationTupleList,
+    gpustack_fallback_path_header,
+    gpustack_original_path_header,
     lb_envoy_filter_prefix,
     scale_weight,
 )
@@ -88,6 +93,7 @@ def _build_candidate(
     max_running_requests: Optional[int],
     fallback: bool = False,
     groups: Optional[List[str]] = None,
+    model_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -95,6 +101,10 @@ def _build_candidate(
         "kind": kind,
         "modelName": model_name,
     }
+    # The deployment the plugin attributes a request's demand to. A target id
+    # cannot serve: one deployment may sit behind several routes.
+    if model_id is not None:
+        candidate["modelId"] = str(model_id)
     # Presence of weight is the mode switch (weighted dice roll vs
     # capability scoring); it is omitted, not zeroed, when unset.
     if weight is not None and weight > 0:
@@ -199,6 +209,14 @@ def _is_fallback_target(target: ModelRouteTarget) -> bool:
     return bool(target.fallback_status_codes)
 
 
+class RenderedRoute(NamedTuple):
+    candidates: List[Dict[str, Any]]
+    model_mappers: Dict[str, Dict[str, str]]
+    # The classes the rendered fallback tier re-enters on; empty when the
+    # route renders no fallback candidate.
+    fallback_status_codes: List[str]
+
+
 async def route_lb_enabled(
     cfg: Config, session: AsyncSession, model_route: ModelRoute
 ) -> bool:
@@ -220,7 +238,7 @@ async def route_lb_enabled(
 
 async def render_route(
     session: AsyncSession, route: ModelRoute
-) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]]:
+) -> Optional[RenderedRoute]:
     """Candidates and modelMappers for one route, or None when the
     configuration is unusable: no usable target, or mixed weights —
     some targets weighted and some not leave the latter's semantics
@@ -231,6 +249,9 @@ async def render_route(
     them out of normal selection and only drains to them once the main tier
     is exhausted. They sit outside the weighted main pool, so the
     mixed-weights check runs over the main tier alone.
+    ``fallback_status_codes`` is the sorted union of the classes the
+    rendered fallback targets declare -- the re-entry trigger the tier is
+    entered on -- and empty when the route renders no fallback candidate.
 
     A target's ``groups`` are membership names in the route's group
     definitions (``meta["lb"]["groups"]``). Only names the route defines
@@ -273,11 +294,17 @@ async def render_route(
     candidates: List[Dict[str, Any]] = []
     model_mappers: Dict[str, Dict[str, str]] = {}
 
+    from gpustack.server.replicas import cold_start
+
+    if await cold_start.withholds_route(session, targets):
+        return None
     rendered_targets: List[Tuple[ModelRouteTarget, DestinationTupleList]] = []
     for target in active_targets:
         registries = await _destinations_for_target(session, target)
         if registries:
             rendered_targets.append((target, registries))
+    main = [item for item in rendered_targets if not _is_fallback_target(item[0])]
+    rendered_targets = cold_start.choose_targets(main) + rendered_targets[len(main) :]
 
     # A target's weight is its models' TOTAL share, so its endpoints split
     # it: handing the raw target weight to every candidate would scale each
@@ -333,6 +360,7 @@ async def render_route(
                     target.max_running_requests,
                     fallback=_is_fallback_target(target),
                     groups=groups,
+                    model_id=target.model_id,
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
@@ -343,7 +371,18 @@ async def render_route(
 
     if not candidates:
         return None
-    return candidates, model_mappers
+    return RenderedRoute(
+        candidates=candidates,
+        model_mappers=model_mappers,
+        fallback_status_codes=sorted(
+            {
+                code
+                for target, _ in rendered_targets
+                if _is_fallback_target(target)
+                for code in (target.fallback_status_codes or [])
+            }
+        ),
+    )
 
 
 def lb_route_envoy_filter(
@@ -355,14 +394,16 @@ def lb_route_envoy_filter(
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
     pool_has_provider: bool = False,
+    redirect_withdraw_after: Optional[str] = None,
 ) -> EnvoyFilter:
     """The one EnvoyFilter an LB route carries, on its route:
 
     - ``cluster_header``: the request header the wasm plugin names the
       chosen cluster in, displacing Envoy's own weighted_clusters choice;
     - the re-selection ``custom_response``, only with ``reselect``: a
-      response matching ``reentry_status_codes`` (a status class or an
-      exact code; None keeps the builder's 4xx/5xx classes) minus the
+      response matching ``reentry_status_codes`` (status classes or exact
+      codes; the LB sync passes a route's configured fallback classes, or
+      None only where the builder's 4xx/5xx default is wanted) minus the
       plugin's own rejections re-enters the route so the plugin picks
       another candidate. A route without a fallback tier triggers on "503"
       alone: the code every connectivity failure is synthesised under
@@ -404,7 +445,10 @@ def lb_route_envoy_filter(
             "match": dict(route_match),
             "patch": {
                 "operation": "MERGE",
-                "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
+                "value": {
+                    "route": {"cluster_header": TARGET_CLUSTERS_HEADER},
+                    "response_headers_to_remove": [ENVOY_RATELIMITED_HEADER],
+                },
             },
         }
     ]
@@ -415,16 +459,22 @@ def lb_route_envoy_filter(
                 "match": dict(route_match),
                 "patch": {
                     "operation": "MERGE",
-                    # The LB re-selection variant: no fallback-path
-                    # header (no fallback ingress to steer) and no
-                    # response-side marker (it leaked internal-redirect
-                    # state to clients). The x-higress-fallback-from
-                    # request header stays: ai-proxy reads its presence
-                    # to tell an internal-redirect re-entry from a first
-                    # hop.
+                    # The LB re-selection variant keeps the path-restore
+                    # header so a re-entry pass after an upstream path
+                    # rewrite (for example ai-proxy adding a provider base
+                    # path) restores the client's original :path before
+                    # route matching and the next target's path transform.
+                    # The response-side marker stays off so internal-redirect
+                    # state is not leaked to clients, while
+                    # x-higress-fallback-from stays on the request side for
+                    # plugins that distinguish a re-entry from a first hop.
                     "value": get_4xx_5xx_fallback_value(
                         ingress_name or route_name,
-                        extra_req_headers=None,
+                        extra_req_headers={
+                            gpustack_fallback_path_header: (
+                                f"%REQ({gpustack_original_path_header.upper()})%"
+                            )
+                        },
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
                         fallback_status_codes=reentry_status_codes,
@@ -432,19 +482,49 @@ def lb_route_envoy_filter(
                 },
             }
         )
+    annotations = {
+        LB_POOL_ANNOTATION: (
+            LB_POOL_PROVIDER if pool_has_provider else LB_POOL_INSTANCES
+        )
+    }
+    if redirect_withdraw_after is not None:
+        annotations[LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION] = redirect_withdraw_after
     return EnvoyFilter(
         metadata={
             "name": name,
             "namespace": namespace,
             "labels": {**managed_labels},
-            "annotations": {
-                LB_POOL_ANNOTATION: (
-                    LB_POOL_PROVIDER if pool_has_provider else LB_POOL_INSTANCES
-                )
-            },
+            "annotations": annotations,
         },
         spec={"configPatches": config_patches},
     )
+
+
+def _managed_annotation_values(
+    metadata: Optional[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    annotations = (metadata or {}).get("annotations") or {}
+    return (
+        annotations.get(LB_POOL_ANNOTATION),
+        annotations.get(LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION),
+    )
+
+
+def _merge_managed_annotations(
+    existing_annotations: Optional[Dict[str, str]],
+    pool_value: Optional[str],
+    withdraw_value: Optional[str],
+) -> Dict[str, str]:
+    merged = dict(existing_annotations or {})
+    if pool_value is not None:
+        merged[LB_POOL_ANNOTATION] = pool_value
+    else:
+        merged.pop(LB_POOL_ANNOTATION, None)
+    if withdraw_value is not None:
+        merged[LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION] = withdraw_value
+    else:
+        merged.pop(LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION, None)
+    return merged
 
 
 async def _ensure_envoy_filter(
@@ -457,6 +537,7 @@ async def _ensure_envoy_filter(
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
     pool_has_provider: bool = False,
+    redirect_withdraw_after: Optional[str] = None,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -479,6 +560,7 @@ async def _ensure_envoy_filter(
         reselect=reselect,
         reentry_status_codes=reentry_status_codes,
         pool_has_provider=pool_has_provider,
+        redirect_withdraw_after=redirect_withdraw_after,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)
@@ -489,26 +571,22 @@ async def _ensure_envoy_filter(
         existing = EnvoyFilter.model_validate(
             await istio_networking_api.get_envoyfilter(namespace=namespace, name=name)
         )
-        # Both parts matter: the spec is what the gateway runs, the pool
-        # annotation is the staging probe's memory of what was published
-        # with it. An unchanged spec with a moved pool (a provider joined
-        # or left while the redirect stayed) must still reconcile the
-        # annotation, or the next transition stages against a stale
-        # composition reading.
-        body_annotation = (
-            (body.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
-        )
-        live_annotation = (
-            (existing.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
-        )
-        if existing.spec != body.spec or live_annotation != body_annotation:
+        # Both parts matter: the spec is what the gateway runs, and the
+        # managed annotations carry the staging probe's memory of the
+        # published pool composition and any deferred withdrawal deadline.
+        # An unchanged spec with a moved annotation must still reconcile,
+        # or a subsequent transition stages against stale metadata.
+        body_annotations = _managed_annotation_values(body.metadata)
+        live_annotations = _managed_annotation_values(existing.metadata)
+        if existing.spec != body.spec or live_annotations != body_annotations:
             existing.spec = body.spec
             if existing.metadata is None:
                 existing.metadata = {}
-            existing.metadata["annotations"] = {
-                **(existing.metadata.get("annotations") or {}),
-                LB_POOL_ANNOTATION: body_annotation,
-            }
+            existing.metadata["annotations"] = _merge_managed_annotations(
+                existing.metadata.get("annotations"),
+                body_annotations[0],
+                body_annotations[1],
+            )
             await istio_networking_api.edit_envoyfilter(
                 name=name, namespace=namespace, body=existing
             )
@@ -518,14 +596,14 @@ async def _ensure_envoy_filter(
 # The staging decision reads the live filter's TRIGGER WIDTH and the pool
 # the last event published under it, so the probe's contract is named, not
 # bare strings. Trigger values (LIVE_*): the exact connectivity code is
-# narrower than the 4xx/5xx classes -- a narrow trigger can never mask an
+# narrower than the status classes -- a narrow trigger can never mask an
 # application error, so it may install before the pool; the wide one may
 # only follow the candidates that answer it. The values are substrings of
 # the predicates the builder emits.
 LIVE_ABSENT = "absent"  # no LB EnvoyFilter, or an unanswerable probe
 LIVE_PLAIN = "plain"  # cluster_header only, no redirect policy
 LIVE_503 = "redirect503"  # redirect, exact-code trigger (narrow)
-LIVE_CLASS = "redirectclass"  # redirect, 4xx/5xx class trigger (wide)
+LIVE_CLASS = "redirectclass"  # redirect, status-class trigger (the tier's codes)
 
 # New-state trigger values for the staging matrix: what THIS event's
 # rendered rule + gate + codes ask the filter to be.
@@ -546,11 +624,34 @@ LB_POOL_ANNOTATION = "gpustack.ai/lb-pool"
 LB_POOL_PROVIDER = "provider"
 LB_POOL_INSTANCES = "instances"
 
+# Wall-clock epoch deadline until which a live narrow 503 redirect stays
+# armed after a managed-instance pool contracts to one cluster. The
+# WasmPlugin candidate update (ECDS) and EnvoyFilter route patch (RDS)
+# propagate to Envoy on independent streams; keeping the redirect armed
+# across that settle window ensures any request still dispatched to a
+# withdrawn instance re-enters and reaches the surviving peer instead of
+# surfacing the withdrawn worker's 503.
+LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION = "gpustack.ai/lb-redirect-withdraw-after"
+LB_REDIRECT_WITHDRAW_DELAY_SECONDS: float = 10.0
+_MIN_DEFERRED_RESCHEDULE_SECONDS: float = 0.05
+
 
 class _LiveFilter(NamedTuple):
     trigger: str  # LIVE_*
     valve: int  # published max_internal_redirects, 0 without a redirect
     provider: bool  # published main tier contained a provider candidate
+    withdraw_after: Optional[float] = None
+
+
+def _parse_withdraw_after(annotations: Dict[str, Any]) -> Optional[float]:
+    raw = annotations.get(LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _find_key(obj: Any, key: str) -> Optional[int]:
@@ -571,10 +672,11 @@ def _find_key(obj: Any, key: str) -> Optional[int]:
 
 
 def _probe_live_filter(obj: Any) -> _LiveFilter:
-    """The redirect shape and published-pool composition a fetched LB
-    EnvoyFilter carries."""
+    """The redirect shape, published-pool composition and any deferred
+    withdrawal deadline a fetched LB EnvoyFilter carries."""
     annotations = ((obj or {}).get("metadata") or {}).get("annotations") or {}
     provider = annotations.get(LB_POOL_ANNOTATION) == LB_POOL_PROVIDER
+    withdraw_after = _parse_withdraw_after(annotations)
     seen_custom_response = False
     saw_class = False
     saw_exact = False
@@ -601,10 +703,10 @@ def _probe_live_filter(obj: Any) -> _LiveFilter:
             if found is not None:
                 valve = max(valve, found)
     if not seen_custom_response:
-        return _LiveFilter(LIVE_PLAIN, 0, provider)
+        return _LiveFilter(LIVE_PLAIN, 0, provider, withdraw_after)
     # The class matcher wins when both inputs appear (the wider reading).
     trigger = LIVE_CLASS if saw_class else (LIVE_503 if saw_exact else LIVE_CLASS)
-    return _LiveFilter(trigger, valve, provider)
+    return _LiveFilter(trigger, valve, provider, withdraw_after)
 
 
 async def _lb_filter_probe(
@@ -637,23 +739,76 @@ async def _lb_filter_probe(
     return _probe_live_filter(obj)
 
 
+def _reentry_status_codes(
+    rule_config: Optional[Dict[str, Any]],
+    has_fallback: bool,
+    fallback_codes: List[str],
+) -> Optional[List[str]]:
+    if rule_config is None:
+        return None
+    return fallback_codes if has_fallback else ["503"]
+
+
 def _new_trigger(
     rule: Optional[Dict[str, Any]], reselect: bool, codes: Optional[List[str]]
 ) -> str:
     """What this event asks the redirect to be: no coverage, the narrow
-    exact-code trigger, or the wide class trigger."""
+    exact-code trigger, or the wide class trigger (the fallback tier's
+    configured codes -- one class or both)."""
     if rule is None or not reselect:
         return NEW_NONE
     return NEW_503 if codes == ["503"] else NEW_CLASS
 
 
 # Staging outcomes: write nothing early, write THIS event's filter first,
-# or (only for a class install over a live 503 matcher with a growing
-# ceiling) prewrite the valve under the live narrow predicate and install
-# the target only after the flush.
+# prewrite the valve under the live narrow predicate (for a class install
+# over a live 503 matcher with a growing ceiling) and install the target
+# after the flush, or defer withdrawing a live 503 redirect after flushing
+# a contracted managed-instance pool while Envoy converges.
 STAGE_NONE = "none"
 STAGE_TARGET = "target"
 STAGE_CEILING = "ceiling"
+STAGE_DEFER = "defer"
+
+
+def _deferred_withdrawal_deadline(
+    live: _LiveFilter,
+    now: float,
+    delay: float,
+    explicit_disable: bool,
+) -> Optional[float]:
+    """Wall-clock deadline to keep a live narrow 503 redirect armed, or
+    None when the withdrawal should finish on this pass.
+
+    A fresh contraction stamps ``now + delay``; repeat reconciles inside
+    the window keep the recorded deadline (clamped to ``now + delay`` so a
+    backward clock jump cannot stall convergence) rather than extending it;
+    once ``now`` reaches the deadline — or when re-selection is explicitly
+    disabled with ``max_reselections: 0`` or the delay is zero — the
+    redirect is withdrawn immediately after the rule flush.
+    """
+    if explicit_disable or delay <= 0:
+        return None
+    horizon = round(now + delay, 3)
+    if live.withdraw_after is None:
+        return horizon
+    clamped = min(live.withdraw_after, horizon)
+    return clamped if now < clamped else None
+
+
+def _deferred_filter_kwargs(
+    filter_kwargs: Dict[str, Any],
+    live: _LiveFilter,
+    deadline: float,
+) -> Dict[str, Any]:
+    """Filter kwargs that keep the live narrow 503 redirect armed with its
+    withdrawal deadline recorded on the CR metadata."""
+    deferred = dict(filter_kwargs)
+    deferred["reselect"] = True
+    deferred["reentry_status_codes"] = ["503"]
+    deferred["max_internal_redirects"] = live.valve if live.valve > 0 else 3
+    deferred["redirect_withdraw_after"] = f"{deadline:.3f}"
+    return deferred
 
 
 def _staging_decision(
@@ -661,6 +816,8 @@ def _staging_decision(
     new_trigger: str,
     new_valve: int,
     new_has_provider: bool,
+    *,
+    defer_withdrawal: bool = False,
 ) -> str:
     """How to order the filter write against the matchRule flush.
 
@@ -674,10 +831,13 @@ def _staging_decision(
       deterministic 400 drains into no_candidate. Two relaxations still
       go first: the predicate is ALREADY class and the ceiling grows (the
       live matcher must accommodate the new budgets before they take
-      effect, or chains truncate into visible 503s); and the predicate
-      is 503 with a growing ceiling (prewrite the ceiling under the
-      NARROW code -- inert against the old rule -- then widen only after
-      the pool that answers classes is published).
+      effect, or chains truncate into visible 503s) -- a class-over-class
+      change is the tier's configured codes moving on a rule that already
+      carries the tier, so a narrowed or widened predicate over it is
+      safe either way; and the predicate is 503 with a growing ceiling
+      (prewrite the ceiling under the NARROW code -- inert against the
+      old rule -- then widen only after the pool that answers classes is
+      published).
     - NEW_503 (narrow): installable ahead of the rule, it can never mask
       an application error -- except over a published provider pool,
       whose zero budget would drain a provider's genuine load-shed into
@@ -690,7 +850,10 @@ def _staging_decision(
       annotation are both conservative: publishing a provider rule under
       a live 503 masks its load-sheds, and recording the provider ahead
       means a failed flush can only over-announce (suppressing staging),
-      never under-report it (authorizing an unsafe one).
+      never under-report it (authorizing an unsafe one). When a
+      managed-instance pool contracts to one cluster (``defer_withdrawal``),
+      the live 503 redirect stays armed past the rule flush until the
+      propagation window elapses so RDS never outruns ECDS.
     - LIVE_ABSENT (confirmed 404, the initial switch) never stages: a
       candidate-less cluster_header is permanent, a transient window is
       not. An unanswerable probe never reaches here -- it propagates and
@@ -714,10 +877,11 @@ def _staging_decision(
     # NEW_NONE: coverage is withdrawn or never wanted.
     if live.trigger == LIVE_CLASS:
         return STAGE_TARGET
-    # Live 503 or plain: provider-bearing new rules stage (the trigger
-    # comes down / the annotation goes up conservatively); instance
-    # scale-downs keep the live re-entry until the pool has contracted.
-    return STAGE_TARGET if new_has_provider else STAGE_NONE
+    if new_has_provider:
+        return STAGE_TARGET
+    if live.trigger == LIVE_503 and defer_withdrawal:
+        return STAGE_DEFER
+    return STAGE_NONE
 
 
 async def sync_model_route_lb(
@@ -729,6 +893,7 @@ async def sync_model_route_lb(
     ingress_name: str,
     event_is_delete: bool,
     extensions_api: Optional[Any] = None,
+    schedule_reconcile: Optional[Callable[[int, float], None]] = None,
 ) -> None:
     """Reconcile one route's LB gateway artifacts. ``ingress_name`` is
     the bare mcp-handler style name (``ai-route-route-<id>.internal``);
@@ -753,6 +918,7 @@ async def sync_model_route_lb(
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
     candidates: List[Dict[str, Any]] = []
+    fallback_codes: List[str] = []
     main_clusters = 0
     has_fallback = False
     has_provider = False
@@ -783,7 +949,7 @@ async def sync_model_route_lb(
                 else None
             )
             if rendered is not None:
-                candidates, model_mappers = rendered
+                candidates, model_mappers, fallback_codes = rendered
                 rule_config = {
                     "candidates": candidates,
                     "modelMappers": model_mappers,
@@ -929,10 +1095,11 @@ async def sync_model_route_lb(
     # attempt, undrained and unmasked. An upstream 503 shares the code;
     # the drain default is kept off provider pools precisely because
     # their 503s are load-sheds (see the has_provider note). With a
-    # fallback tier the classes stay: entering the tier is the response
-    # to those failures too. No rule at all (a stripped route) has no
+    # fallback tier the trigger is the tier's configured codes (the
+    # classes the fallback target declares): the tier is entered on
+    # exactly those responses. No rule at all (a stripped route) has no
     # redirect to trigger either.
-    reentry_codes = ["503"] if rule_config is not None and not has_fallback else None
+    reentry_codes = _reentry_status_codes(rule_config, has_fallback, fallback_codes)
     new_valve = 2 + effective_max + effective_fallback if reselect else 0
     new_trigger = _new_trigger(rule_config, reselect, reentry_codes)
     live = (
@@ -945,8 +1112,26 @@ async def sync_model_route_lb(
     # The strip path (no rule at all) never stages: the flush below
     # strips the rule before the filter delete, so the rewrite coverage
     # comes down while the cluster_header patch is still in force.
+    now = time.time()
+    explicit_disable = policy_config is not None and policy_config.max_reselections == 0
+    withdraw_deadline = (
+        _deferred_withdrawal_deadline(
+            live,
+            now,
+            LB_REDIRECT_WITHDRAW_DELAY_SECONDS,
+            explicit_disable,
+        )
+        if rule_config is not None and schedule_reconcile is not None
+        else None
+    )
     staging = (
-        _staging_decision(live, new_trigger, new_valve, has_provider)
+        _staging_decision(
+            live,
+            new_trigger,
+            new_valve,
+            has_provider,
+            defer_withdrawal=withdraw_deadline is not None,
+        )
         if rule_config is not None
         else STAGE_NONE
     )
@@ -990,5 +1175,17 @@ async def sync_model_route_lb(
     # the filter installs cluster_header; strip withdraws them before the
     # filter delete restores weighted_clusters.
     await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
-    if staging != STAGE_TARGET:
+    if staging == STAGE_DEFER and withdraw_deadline is not None:
+        # Keep the live narrow 503 redirect armed while Envoy loads the
+        # contracted Wasm candidate rule, and schedule a follow-up reconcile
+        # once the settle window elapses.
+        await _ensure_envoy_filter(
+            **_deferred_filter_kwargs(filter_kwargs, live, withdraw_deadline)
+        )
+        remaining = max(
+            _MIN_DEFERRED_RESCHEDULE_SECONDS,
+            withdraw_deadline - time.time(),
+        )
+        schedule_reconcile(model_route.id, remaining)
+    elif staging != STAGE_TARGET:
         await _ensure_envoy_filter(**filter_kwargs)

@@ -47,6 +47,7 @@ def test_map_changed_to_test_targets_maps_packages_and_prunes_redundant_children
         "tests/routers",
         "tests/routes",
         "tests/scheduler",
+        "tests/server/test_scale_perf_invariants.py",
         "tests/test_logging.py",
     ]
 
@@ -152,4 +153,23 @@ def test_map_changed_to_test_targets_runs_tenant_isolation_tests():
         "tests/routes/test_tenant_isolation_invariants.py",
         "tests/routes/test_tenant_isolation_matrix.py",
         "tests/schemas",
+    ]
+
+
+def test_map_changed_to_test_targets_runs_scale_perf_invariants():
+    assert map_changed_to_test_targets(
+        ROOT, ["gpustack/server/worker_derived_cache.py"]
+    ) == ["tests/server"]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/routes/clusters.py"]) == [
+        "tests/routers",
+        "tests/routes",
+        "tests/server/test_scale_perf_invariants.py",
+    ]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/scheduler/evaluator.py"]) == [
+        "tests/scheduler",
+        "tests/server/test_scale_perf_invariants.py",
+    ]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/exporter/exporter.py"]) == [
+        "tests/exporter",
+        "tests/server/test_scale_perf_invariants.py",
     ]

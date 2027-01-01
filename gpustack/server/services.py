@@ -1,14 +1,24 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from typing import (
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from cachetools import LRUCache
-from sqlalchemy import delete, func, or_, inspect
+from sqlalchemy import delete, event as sa_event, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
-from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.attributes import get_history, set_committed_value
 
 from gpustack.api.exceptions import (
     ConflictException,
@@ -18,6 +28,7 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DELETED_API_KEY_RETENTION, DeletedApiKey
 from gpustack.schemas.benchmark import (
     Benchmark,
     BenchmarkStateEnum,
@@ -83,13 +94,14 @@ from gpustack.server.cache import (
     locked_cached,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType, changed_scalar, event_bus
 from gpustack.server.db import async_session
 from gpustack.server.cache_services import (
     report_cache_warnings,
     resolve_instance_cache_config_safe,
 )
 from gpustack.server.cache_service_resources import cache_ram_by_worker
+from gpustack.server.coordinator.leadership import leader_epoch
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
     invalidate_worker_gpu_configs,
@@ -137,6 +149,46 @@ class RouteTargetResolution(NamedTuple):
     weight: int
 
 
+class _AccessibleModelScopes(NamedTuple):
+    """Cached per-user accessible route names partitioned by tenant context."""
+
+    is_admin: bool
+    all_names: FrozenSet[str]
+    unscoped: FrozenSet[str]
+    personal: FrozenSet[str]
+    by_principal: Dict[int, FrozenSet[str]]
+
+
+_EMPTY_ACCESSIBLE_MODEL_SCOPES = _AccessibleModelScopes(
+    is_admin=False,
+    all_names=frozenset(),
+    unscoped=frozenset(),
+    personal=frozenset(),
+    by_principal={},
+)
+
+
+def _route_effective_name(route, principal_by_id: Dict[int, Principal]) -> str:
+    owner = (
+        principal_by_id.get(route.owner_principal_id)
+        if route.owner_principal_id
+        else None
+    )
+    return effective_route_name(
+        route.name,
+        getattr(owner, "name", None),
+        getattr(owner, "id", None) == platform_principal_id(),
+    )
+
+
+def _auth_cache_ttl() -> int:
+    """Use a longer TTL for post-commit-invalidated auth caches on single-node
+    servers so thousands of worker credentials do not churn the DB every 10m."""
+    if is_distributed_cache_enabled():
+        return envs.SERVER_CACHE_TTL_SECONDS
+    return envs.AUTH_CACHE_TTL_SECONDS
+
+
 class UserService:
 
     def __init__(self, session: Optional[AsyncSession] = None):
@@ -144,9 +196,12 @@ class UserService:
         lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=_auth_cache_ttl)
     async def get_by_id(self, user_id: int) -> Optional[User]:
-        options = [selectinload(User.worker), selectinload(User.cluster)]
+        options = [
+            selectinload(User.worker).defer(Worker.status),
+            selectinload(User.cluster),
+        ]
         if self.session is not None:
             result = await User.one_by_id(self.session, user_id, options=options)
             if result is None:
@@ -238,7 +293,7 @@ class UserService:
         by the previous username too.
         """
         await delete_cache_by_key(self.get_by_id, user.id)
-        await delete_cache_by_key(self.get_user_accessible_model_names, user.id)
+        await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
         await delete_cache_by_key(self.get_by_username, user.name)
         if old_name and old_name != user.name:
             await delete_cache_by_key(self.get_by_username, old_name)
@@ -254,10 +309,18 @@ class UserService:
         # table from the model. That is exactly why the cache is what's left:
         # losing this loop leaves every key of a deleted user authenticating
         # from its cached entry for the rest of the TTL.
-        apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
+        #
+        # The same rows are what a usage report still in flight resolves by,
+        # so each gets its tombstone first, in this transaction: the delete's
+        # commit takes the rows and keeps the copies. The tombstone table has
+        # no foreign keys, so the cascade cannot reach them. The read covers
+        # both foreign keys the cascade follows -- the key's user, and the
+        # principal it acts as (an Org is a principal too).
+        apikeys = await APIKeyService(self.session).get_by_principal_id(user.id)
+        await DeletedApiKeyService(self.session).record(apikeys)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
-        await delete_cache_by_key(self.get_user_accessible_model_names, user.id)
+        await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
         await delete_cache_by_key(self.get_by_username, user.name)
         for apikey in apikeys:
             await delete_cache_by_key(
@@ -275,9 +338,16 @@ class UserService:
             and len(api_key.allowed_model_names) > 0
             else None
         )
+        principal_id: Optional[int] = (
+            getattr(api_key, "owner_principal_id", None)
+            if api_key is not None
+            else None
+        )
         # The in-memory server-token principal has no id, and no model grants.
         accessible_model_names: Set[str] = (
-            await self.get_user_accessible_model_names(user_id)
+            await self.get_user_accessible_model_names(
+                user_id, principal_id=principal_id
+            )
             if user_id is not None
             else set()
         )
@@ -294,9 +364,11 @@ class UserService:
         )
         if not allowed:
             logger.info(
-                "Access denied: model_name=%r user_id=%s " "accessible=%s limited=%s",
+                "Access denied: model_name=%r user_id=%s principal_id=%s "
+                "accessible=%s limited=%s",
                 model_name,
                 user_id,
+                principal_id,
                 sorted(accessible_model_names),
                 sorted(limited_model_names) if limited_model_names else None,
             )
@@ -351,8 +423,88 @@ class UserService:
             names.add(route_name)
         return names
 
+    async def _resolve_route_owner_principals(self, routes) -> Dict[int, Principal]:
+        principal_ids = {
+            r.owner_principal_id for r in routes if r.owner_principal_id is not None
+        }
+        if not principal_ids:
+            return {}
+        rows = (
+            await self.session.exec(
+                select(Principal).where(Principal.id.in_(principal_ids))
+            )
+        ).all()
+        return {p.id: p for p in rows}
+
+    async def _build_admin_accessible_model_scopes(self) -> _AccessibleModelScopes:
+        routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
+        principal_by_id = await self._resolve_route_owner_principals(routes)
+        all_names: Set[str] = set()
+        unscoped: Set[str] = set()
+        by_principal: Dict[int, Set[str]] = {}
+        route_name_by_id: Dict[int, str] = {}
+        for r in routes:
+            name = _route_effective_name(r, principal_by_id)
+            all_names.add(name)
+            if r.id is not None:
+                route_name_by_id[r.id] = name
+            if r.access_policy in (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.AUTHED):
+                unscoped.add(name)
+            if r.owner_principal_id is not None:
+                by_principal.setdefault(r.owner_principal_id, set()).add(name)
+        if route_name_by_id:
+            grant_rows = (
+                await self.session.exec(
+                    select(
+                        ModelRoutePrincipalLink.route_id,
+                        ModelRoutePrincipalLink.principal_id,
+                    ).where(ModelRoutePrincipalLink.deleted_at.is_(None))
+                )
+            ).all()
+            for route_id, granted_principal_id in grant_rows:
+                name = route_name_by_id.get(route_id)
+                if name is not None:
+                    by_principal.setdefault(granted_principal_id, set()).add(name)
+        return _AccessibleModelScopes(
+            is_admin=True,
+            all_names=frozenset(all_names),
+            unscoped=frozenset(unscoped),
+            personal=frozenset(),
+            by_principal={k: frozenset(v) for k, v in by_principal.items()},
+        )
+
+    async def _build_non_admin_accessible_model_scopes(
+        self, user_id: int
+    ) -> _AccessibleModelScopes:
+        routes = await MyModel.all_by_fields(
+            self.session, {"user_id": user_id, "deleted_at": None}
+        )
+        principal_by_id = await self._resolve_route_owner_principals(routes)
+        all_names: Set[str] = set()
+        unscoped: Set[str] = set()
+        personal: Set[str] = set()
+        by_principal: Dict[int, Set[str]] = {}
+        for r in routes:
+            name = _route_effective_name(r, principal_by_id)
+            all_names.add(name)
+            if r.via_principal_id is None:
+                unscoped.add(name)
+            elif r.via_principal_kind in ("USER", "GROUP"):
+                personal.add(name)
+            else:
+                by_principal.setdefault(r.via_principal_id, set()).add(name)
+        return _AccessibleModelScopes(
+            is_admin=False,
+            all_names=frozenset(all_names),
+            unscoped=frozenset(unscoped),
+            personal=frozenset(personal),
+            by_principal={k: frozenset(v) for k, v in by_principal.items()},
+        )
+
     @locked_cached()
-    async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
+    async def _get_user_accessible_model_scopes(
+        self, user_id: int
+    ) -> _AccessibleModelScopes:
         # Each accessible route contributes only its Org-effective name
         # (`<owner-name>/<route>` for non-platform Orgs, the raw name for
         # the platform Org). That is the name `/v1/models` publishes and the
@@ -360,45 +512,40 @@ class UserService:
         # addresses the platform Org's route of that name, so granting it
         # for another Org's route would authorize a different route.
         user: User = await self.get_by_id(user_id)
-        if user is None:
-            return set()
-        if user.kind == PrincipalType.SYSTEM:
+        if user is None or user.kind == PrincipalType.SYSTEM:
             # SYSTEM principals hold no standing model grants. Their benchmark
             # access is resolved per request by
             # `get_system_principal_model_names`.
-            return set()
+            return _EMPTY_ACCESSIBLE_MODEL_SCOPES
         if user.is_admin:
-            routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
-        else:
-            routes = await MyModel.all_by_fields(
-                self.session, {"user_id": user.id, "deleted_at": None}
+            return await self._build_admin_accessible_model_scopes()
+        return await self._build_non_admin_accessible_model_scopes(user.id)
+
+    async def get_user_accessible_model_names(
+        self, user_id: int, principal_id: Optional[int] = None
+    ) -> Set[str]:
+        """Return Org-effective model route names accessible to ``user_id``.
+
+        Args:
+            user_id: The caller's principal id.
+            principal_id: Optional acting principal id (for example, an API
+                key's ``owner_principal_id``). When set, results are restricted
+                to routes visible in that principal's context, matching
+                ``/v1/models`` and ``/v2/my-models``.
+
+        Returns:
+            The set of Org-effective route names the caller may access.
+        """
+        scopes = await self._get_user_accessible_model_scopes(user_id)
+        if principal_id is None:
+            return set(scopes.all_names)
+        if scopes.is_admin:
+            return set(
+                scopes.unscoped | scopes.by_principal.get(principal_id, frozenset())
             )
-        principal_ids = {
-            r.owner_principal_id for r in routes if r.owner_principal_id is not None
-        }
-        principal_by_id = {}
-        if principal_ids:
-            rows = (
-                await self.session.exec(
-                    select(Principal).where(Principal.id.in_(principal_ids))
-                )
-            ).all()
-            principal_by_id = {p.id: p for p in rows}
-        names: Set[str] = set()
-        for r in routes:
-            owner = (
-                principal_by_id.get(r.owner_principal_id)
-                if r.owner_principal_id
-                else None
-            )
-            names.add(
-                effective_route_name(
-                    r.name,
-                    getattr(owner, "name", None),
-                    getattr(owner, "id", None) == platform_principal_id(),
-                )
-            )
-        return names
+        if principal_id == user_id:
+            return set(scopes.unscoped | scopes.personal)
+        return set(scopes.unscoped | scopes.by_principal.get(principal_id, frozenset()))
 
 
 async def provision_bootstrap_admin_orgs(session: AsyncSession, user: User) -> None:
@@ -614,7 +761,7 @@ class APIKeyService:
         lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=_auth_cache_ttl)
     async def get_by_access_key(self, access_key: str) -> Optional[ApiKey]:
         """Look up a live key by its access key, for authentication.
 
@@ -656,6 +803,31 @@ class APIKeyService:
             self.session.expunge(result)
         return results
 
+    async def get_by_principal_id(self, principal_id: int) -> List[ApiKey]:
+        """The keys deleting ``principal_id`` cascades away from ``api_keys``.
+
+        Both foreign keys into ``principals`` carry ``ON DELETE CASCADE``:
+        the key's user, and the principal it acts as -- an Org is a
+        principal too, and its keys name it as owner. Detached like
+        ``get_by_user_id``, for callers that read the rows after the cascade
+        has taken them.
+        """
+        results = await ApiKey.all_by_fields(
+            self.session,
+            fields={},
+            extra_conditions=[
+                or_(
+                    ApiKey.user_id == principal_id,
+                    ApiKey.owner_principal_id == principal_id,
+                )
+            ],
+        )
+        if results is None:
+            return []
+        for result in results:
+            self.session.expunge(result)
+        return results
+
     async def update(self, api_key: ApiKey, source: Union[dict, SQLModel, None] = None):
         result = await api_key.update(self.session, source)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
@@ -665,6 +837,92 @@ class APIKeyService:
         result = await api_key.delete(self.session)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
         return result
+
+
+class DeletedApiKeyService:
+    """Writes and purges the tombstones of deleted API keys.
+
+    ``record`` runs in the caller's transaction and does not commit: the
+    hard delete that follows commits both, so a key is never removed without
+    its identity being kept for the usage reports still in flight, nor left
+    with a tombstone while it is still there.
+
+    Every ``DELETE`` names one row a plain read has just found, by primary
+    key, and the ids go in ascending order. Under InnoDB's REPEATABLE READ a
+    ``DELETE`` that matches nothing takes a gap lock, and a multi-row
+    ``IN (...)`` over a large share of the table is planned as a scan that
+    locks every row it passes, tombstones other transactions have not
+    committed yet included; the tombstone ``INSERT`` of a concurrent delete
+    then waits on those locks. The UI's batch delete sends one request per
+    key in parallel, so either could deadlock it, and MySQL would abort the
+    request with the key still live. A plain read takes no lock, a single-id
+    equality is an index lookup that locks that row alone, and one order
+    keeps two deletes of overlapping rows from waiting on each other.
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def record(self, api_keys: Iterable[ApiKey]) -> int:
+        """Copy each key's identity into ``deleted_api_keys``; return the count.
+
+        A tombstone already under the same id is replaced. Ids are the keys'
+        own, and a database that reuses one (SQLite without AUTOINCREMENT,
+        MySQL before 8.0 after a restart) means the newer key is the one
+        in-flight reports name. Every write also purges the tombstones past
+        ``DELETED_API_KEY_RETENTION``.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        api_keys = list(api_keys)
+        await self._drop_tombstones_under([api_key.id for api_key in api_keys])
+        for api_key in api_keys:
+            self.session.add(
+                DeletedApiKey(
+                    id=api_key.id,
+                    access_key=api_key.access_key,
+                    name=api_key.name,
+                    is_custom=api_key.is_custom,
+                    user_id=api_key.user_id,
+                    owner_principal_id=api_key.owner_principal_id,
+                    deleted_at=now,
+                )
+            )
+        await self.purge(now)
+        return len(api_keys)
+
+    async def _drop_tombstones_under(self, ids: List[int]) -> int:
+        """Delete the tombstones under ``ids`` that exist; none when none do."""
+        if not ids:
+            return 0
+        existing = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(DeletedApiKey.id.in_(ids))
+            )
+        ).all()
+        return await self._delete(existing)
+
+    async def purge(self, now: Optional[datetime] = None) -> int:
+        """Delete the tombstones past their retention; return how many went."""
+        if now is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        expired = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(
+                    DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+                )
+            )
+        ).all()
+        return await self._delete(expired)
+
+    async def _delete(self, ids: List[int]) -> int:
+        """``DELETE`` one id per statement, in ascending order; nothing when empty."""
+        deleted = 0
+        for id in sorted(ids):
+            result = await self.session.exec(
+                delete(DeletedApiKey).where(DeletedApiKey.id == id)
+            )
+            deleted += int(result.rowcount or 0)
+        return deleted
 
 
 class ClusterService:
@@ -720,11 +978,29 @@ class PrincipalService:
         return result
 
 
-def _gpu_configs_history_changed(history) -> bool:
-    attr_history = history.gpu_device_configs.history
+def _gpu_configs_history_changed(worker: Worker, state_dict: dict) -> bool:
+    if "gpu_device_configs" not in state_dict:
+        return False
+    attr_history = get_history(worker, "gpu_device_configs")
     return bool(attr_history.deleted) or any(
         val is not None for val in attr_history.added
     )
+
+
+def _worker_old_cluster_name_key(
+    worker: Worker, committed: dict
+) -> Tuple[Optional[int], str]:
+    old_cluster_id = worker.cluster_id
+    if "cluster_id" in committed:
+        hist = get_history(worker, "cluster_id")
+        if hist.deleted:
+            old_cluster_id = hist.deleted[0]
+    old_name = worker.name
+    if "name" in committed:
+        hist = get_history(worker, "name")
+        if hist.deleted:
+            old_name = hist.deleted[0]
+    return (old_cluster_id, old_name)
 
 
 class WorkerService:
@@ -801,7 +1077,7 @@ class WorkerService:
     async def update(
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
-        history = inspect(worker).attrs
+        state = inspect(worker)
         gpu_configs_changed = (
             (isinstance(source, dict) and "gpu_device_configs" in source)
             or (
@@ -809,20 +1085,9 @@ class WorkerService:
                 and not isinstance(source, dict)
                 and hasattr(source, "gpu_device_configs")
             )
-            or _gpu_configs_history_changed(history)
+            or _gpu_configs_history_changed(worker, state.dict)
         )
-        old_key = (
-            (
-                history.cluster_id.history.deleted[0]
-                if history.cluster_id.history.deleted
-                else worker.cluster_id
-            ),
-            (
-                history.name.history.deleted[0]
-                if history.name.history.deleted
-                else worker.name
-            ),
-        )
+        old_key = _worker_old_cluster_name_key(worker, state.committed_state)
         result = await worker.update(self.session, source, **kwargs)
         await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker.name, sync_coordinator=False)
@@ -840,6 +1105,8 @@ class WorkerService:
         source: Union[dict, SQLModel, None] = None,
         *,
         sync_coordinator: bool = True,
+        publish_event_ids: Optional[Set[int]] = None,
+        evict_by_id_cache: bool = True,
         **kwargs,
     ) -> int:
         if not workers:
@@ -848,29 +1115,22 @@ class WorkerService:
         old_keys = []
         gpu_configs_changed_ids = []
         for worker in workers:
-            history = inspect(worker).attrs
-            if _gpu_configs_history_changed(history):
+            state = inspect(worker)
+            if _gpu_configs_history_changed(worker, state.dict):
                 gpu_configs_changed_ids.append(worker.id)
-            old_keys.append(
-                (
-                    (
-                        history.cluster_id.history.deleted[0]
-                        if history.cluster_id.history.deleted
-                        else worker.cluster_id
-                    ),
-                    (
-                        history.name.history.deleted[0]
-                        if history.name.history.deleted
-                        else worker.name
-                    ),
-                )
+            old_keys.append(_worker_old_cluster_name_key(worker, state.committed_state))
+        if publish_event_ids is None:
+            updated = await Worker.batch_update(self.session, workers)
+        else:
+            updated = await Worker.batch_update(
+                self.session, workers, publish_event_ids=publish_event_ids
             )
-        updated = await Worker.batch_update(self.session, workers)
 
         for w, old_key in zip(workers, old_keys):
-            await delete_cache_by_key(
-                self.get_by_id, w.id, sync_coordinator=sync_coordinator
-            )
+            if evict_by_id_cache:
+                await delete_cache_by_key(
+                    self.get_by_id, w.id, sync_coordinator=sync_coordinator
+                )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -953,16 +1213,78 @@ def get_worker_commit_gen(worker_id: int) -> int:
     return _worker_commit_gen.get(worker_id, 0)
 
 
+def _invalidate_user_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            UserService.get_by_id, event.id, sync_coordinator=False
+        )
+    data = getattr(event, "data", None)
+    username = getattr(data, "username", None) or getattr(data, "name", None)
+    if username:
+        invalidate_cache_by_key_sync(
+            UserService.get_by_username, username, sync_coordinator=False
+        )
+    changed = getattr(event, "changed_fields", None)
+    if isinstance(changed, dict):
+        for field in ("username", "name"):
+            raw = changed.get(field)
+            if isinstance(raw, tuple) and len(raw) == 2:
+                old_name = changed_scalar(raw[0])
+                if old_name and old_name != username:
+                    invalidate_cache_by_key_sync(
+                        UserService.get_by_username,
+                        old_name,
+                        sync_coordinator=False,
+                    )
+
+
+def _invalidate_api_key_cache_on_commit(event: Event) -> None:
+    data = getattr(event, "data", None)
+    access_key = getattr(data, "access_key", None)
+    if access_key:
+        invalidate_cache_by_key_sync(
+            APIKeyService.get_by_access_key, access_key, sync_coordinator=False
+        )
+
+
+register_post_commit_hook("principal", _invalidate_user_cache_on_commit)
+register_post_commit_hook("apikey", _invalidate_api_key_cache_on_commit)
+
+
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
     if event.id is None:
         return
+    from gpustack.server.cluster_load import invalidate_worker_status_snapshot
+
     _worker_commit_gen[event.id] = _worker_commit_gen.get(event.id, 0) + 1
     invalidate_cache_by_key_sync(
         WorkerService.get_by_id, event.id, sync_coordinator=False
     )
+    invalidate_worker_status_snapshot(event.id)
+    data = getattr(event, "data", None)
+    changed = getattr(event, "changed_fields", None)
+    principal_id = getattr(data, "system_principal_id", None)
+    should_evict_principal = event.type in (EventType.CREATED, EventType.DELETED) or (
+        isinstance(changed, dict)
+        and ("deleted_at" in changed or "system_principal_id" in changed)
+    )
+    if should_evict_principal:
+        if principal_id is not None:
+            invalidate_cache_by_key_sync(
+                UserService.get_by_id, principal_id, sync_coordinator=False
+            )
+        if isinstance(changed, dict):
+            raw = changed.get("system_principal_id")
+            if isinstance(raw, tuple) and len(raw) == 2:
+                old_pid = changed_scalar(raw[0])
+                if old_pid is not None and old_pid != principal_id:
+                    invalidate_cache_by_key_sync(
+                        UserService.get_by_id, old_pid, sync_coordinator=False
+                    )
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
+event_bus.add_remote_event_listener("worker", _invalidate_worker_cache_on_commit)
 
 
 async def collect_route_cache_names(
@@ -970,22 +1292,15 @@ async def collect_route_cache_names(
 ) -> Set[str]:
     """Names to invalidate when a route's resolution may change.
 
-    Callers in routes/openai.py and gateway/auth callbacks key the
-    @locked_cached entries by whatever string they receive — that is
-    the raw route_name for the platform Org and the
-    ``<owner-name>/<route-name>`` effective name for any other Org.
-    Both must be cleared.
+    Caches are keyed by the request string. The resolver accepts an explicit
+    Org prefix even for a platform route advertised under its raw name.
     """
     names = {route_name}
     route = await ModelRoute.one_by_id(session, route_id)
     if route:
         owner = await Principal.one_by_id(session, route.owner_principal_id)
-        if owner:
-            names.add(
-                effective_route_name(
-                    route_name, owner.name, owner.id == platform_principal_id()
-                )
-            )
+        if owner and owner.name:
+            names.add(f"{owner.name}/{route_name}")
     return names
 
 
@@ -1171,11 +1486,15 @@ class ModelRouteService:
         await self.evict_route_caches(model_route, old_name)
         return result
 
-    async def evict_route_caches(self, model_route: ModelRoute, *old_names: str):
-        """Clear the route caches under the route's name and any former names,
-        raw and Org-prefixed. A caller that commits later (``auto_commit=False``)
-        calls this again after its commit, so a lookup made before the commit
-        cannot leave a stale entry behind."""
+    async def evict_route_caches(
+        self, model_route: ModelRoute, *old_names: str, defer: bool = False
+    ) -> None:
+        """Evict raw and Org-prefixed lookups under current and former names.
+
+        Inside a larger write, defer eviction until the outer transaction
+        ends. Releasing a savepoint still leaves concurrent readers able to
+        repopulate the caches with the old committed state.
+        """
         names = await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
@@ -1184,11 +1503,41 @@ class ModelRouteService:
                 names |= await collect_route_cache_names(
                     self.session, model_route.id, old_name
                 )
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        await self._evict_route_lookups(model_route.id, names, defer=defer)
+
+    async def _evict_route_lookups(
+        self, route_id: int, names: Set[str], *, defer: bool
+    ) -> None:
+        lookups = [
+            (method, name)
+            for name in names
+            for method in (
+                ModelRouteService.get_model_auth_info_by_name,
+                ModelRouteService.resolve_route_targets,
+                ModelRouteService.get_by_name,
+            )
+        ]
+        lookups.append((ModelRouteService.get_live_target_model_ids, route_id))
+        if defer:
+            self._defer_route_evictions(lookups)
+            return
+        for method, key in lookups:
+            await delete_cache_by_key(method, key)
+
+    def _defer_route_evictions(self, lookups) -> None:
+        pending = self.session.info.get("pending_route_evictions")
+        if pending is None:
+            pending = self.session.info["pending_route_evictions"] = set()
+
+            @sa_event.listens_for(self.session.sync_session, "after_transaction_end")
+            def invalidate(_session, transaction):
+                if transaction.parent is not None:
+                    return
+                for method, key in pending:
+                    invalidate_cache_by_key_sync(method, key)
+                pending.clear()
+
+        pending.update(lookups)
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.
@@ -1196,11 +1545,7 @@ class ModelRouteService:
             self.session, model_route.id, model_route.name
         )
         result = await model_route.delete(self.session, auto_commit=auto_commit)
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        await self._evict_route_lookups(model_route.id, names, defer=not auto_commit)
         return result
 
 
@@ -1283,7 +1628,7 @@ class ModelService:
         except Exception:
             await self.session.rollback()
             raise
-        await service._invalidate_instances(locked)
+        await service.invalidate_instances(locked)
         if source:
             await Model._invalidate_cached_all()
             await delete_cache_by_key(self.get_by_id, model.id)
@@ -1715,6 +2060,7 @@ class ModelInstanceService:
             servers.group_recovery = None
             servers.recovery_backend = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             servers.maintenance_pending_worker_ids = []
             fields['model_config_snapshot'] = None
             candidate.model_config_snapshot = None
@@ -2217,6 +2563,7 @@ class ModelInstanceService:
         )
         replacement.state = ModelInstanceWorkloadStateEnum.PENDING
         replacement.component.attempt = count + 1
+        servers.smg_create_attempt = None
         replacement.component.stop_requested = False
         replacement.component.last_restart_time = now
         source["state_message"] = ""
@@ -2322,6 +2669,7 @@ class ModelInstanceService:
         # running; late reports for this generation fail after the locked bump.
         servers = instance.distributed_servers.model_copy(deep=True)
         servers.workloads = []
+        servers.smg_create_attempt = None
         servers.maintenance_pending_worker_ids = []
         source = {
             "restart_count": count + 1,
@@ -2333,6 +2681,7 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
@@ -2362,18 +2711,31 @@ class ModelInstanceService:
                     computed_resource_claim=None,
                 )
             return source, None
-        family = get_backend(model)
+        from gpustack.scheduler.evaluator import ordinary_replica_launch
+        from gpustack.utils.vllm_topology import vllm_lb_mode
+
+        family, plan = get_backend(model), None
         if instance.role is None:
-            family = await resolve_backend_family_name(
-                self.session, family, model.owner_principal_id, cached=False
-            )
+            launch = await ordinary_replica_launch(self.session, model, cached=False)
+            if launch.error:
+                # Keep the stopped generation and its reservations intact until
+                # a valid launch can take ownership of them.
+                return {"state_message": launch.error}, None
+            family, plan = launch.family, launch.plan
+            if servers.sglang_routing_plan and servers.sglang_routing_plan != plan:
+                source.update(port=None, ports=None, named_ports=None)
+            servers.sglang_routing_plan = plan
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
-            from gpustack.server.controllers import model_spec_digest
+            from gpustack.server.controllers import (
+                matches_model_spec,
+                model_spec_digest,
+            )
 
-            target = await model_spec_digest(self.session, model)
-            source['spec_digest'] = target
-            configuration_changed = instance.spec_digest != target
+            source['spec_digest'] = await model_spec_digest(self.session, model)
+            configuration_changed = not await matches_model_spec(
+                self.session, model, instance.spec_digest
+            ) or await self._draft_model_changed(instance, model)
             if configuration_changed:
                 # Every old task has stopped; preparation can reserve a new layout.
                 source.update(
@@ -2389,9 +2751,6 @@ class ModelInstanceService:
                     backend_version=model.backend_version,
                     api_detected_backend_version=None,
                 )
-        from gpustack.utils.model_instance_workers import sglang_smg_mode
-        from gpustack.utils.vllm_topology import vllm_lb_mode
-
         sglang_engines = any(
             item.component is not None and item.component.kind == "sglang_engine"
             for item in workloads
@@ -2408,7 +2767,7 @@ class ModelInstanceService:
         single_entry = (
             vllm_lb_mode(model.backend_parameters) == 'internal'
             if family == BackendEnum.VLLM
-            else not sglang_smg_mode(model, backend_family=family)
+            else plan is None or plan.router is None
         )
         if (
             instance.role is None
@@ -2427,6 +2786,20 @@ class ModelInstanceService:
                     update={"ram": max(0, (claim.ram or 0) - ROUTER_DEFAULT_MEMORY)}
                 )
         return source, None
+
+    async def _draft_model_changed(self, instance: ModelInstance, model: Model) -> bool:
+        """Whether other draft weights are to be fetched than the instance has.
+
+        They are fetched even while speculative decoding is off, when they are
+        no part of what the engine is started with.
+        """
+        from gpustack.utils.model_source import get_draft_model_source
+
+        wanted = await get_draft_model_source(self.session, model)
+        own = instance.draft_model_source
+        return (own and own.model_source_index) != (
+            wanted and wanted.model_source_index
+        )
 
     async def _managed_restart_configuration(
         self,
@@ -2652,16 +3025,128 @@ class ModelInstanceService:
             ):
                 servers = instance.distributed_servers.model_copy(deep=True)
                 servers.stop_requested = True
+                servers.stop_epoch = None
                 source["distributed_servers"] = servers
+            elif (
+                "distributed_servers" not in source
+                and instance.distributed_servers is not None
+                and instance.distributed_servers.stop_epoch is not None
+            ):
+                # As above: a teardown does not wait for what a drain waits for.
+                source["distributed_servers"] = instance.distributed_servers.model_copy(
+                    update={"stop_epoch": None}
+                )
             if instance.draining_since is None:
                 source["draining_since"] = now
             if source:
                 await instance.update(self.session, source, auto_commit=False)
         if auto_commit:
             await self.session.commit()
-            await self._invalidate_instances(instances)
+            await self.invalidate_instances(instances)
 
-    async def _invalidate_instances(self, instances: List[ModelInstance]) -> None:
+    async def stop_drained(self, instance_ids: Iterable[int]) -> List[int]:
+        """Stop replicas whose drain is over, keeping each row until it is gone.
+
+        The row holds the devices and ports, so it goes only after the owning
+        Workers report the runtime absent. A Worker that is lost, or that
+        cannot report, is retired the way an explicit teardown retires it.
+
+        Only the leader decides this, and each replica is told once: the order
+        stays as it is, with the epoch it was given in, until the replica is gone.
+
+        Args:
+            instance_ids: Draining instances to stop.
+
+        Returns:
+            The ids whose rows no longer exist.
+        """
+        absent, locked = [], []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if instance is None:
+                absent.append(instance_id)
+            elif instance.draining_since is not None:
+                locked.append(instance)
+        epoch = await leader_epoch(self.session) if locked else None
+        if locked and epoch is None:
+            logger.warning(
+                "Not stopping replicas %s: this server no longer leads",
+                [row.name for row in locked],
+            )
+            await self.session.rollback()
+            return absent
+        for row in locked:
+            servers = None
+            if get_model_instance_workloads(row) is not None:
+                if not row.distributed_servers.stop_requested:
+                    servers = row.distributed_servers.model_copy(deep=True)
+                    servers.stop_requested = True
+            elif model_instance_legacy_stop(row) is None:
+                members = member_worker_ids(row)
+                workers = await Worker.all_by_ids(self.session, members, refresh=True)
+                if members and len(workers) == len(set(members)):
+                    if all(worker.system_principal_id for worker in workers):
+                        servers = await self._legacy_stop_servers(row)
+            if servers is not None:
+                servers.stop_epoch = epoch
+                await row.update(
+                    self.session, {"distributed_servers": servers}, auto_commit=False
+                )
+        pending = await self.pending_stop_instances(locked, retire_unreachable=True)
+        await self.session.commit()
+        await self.invalidate_instances(locked)
+        pending_ids = {instance.id for instance in pending}
+        stopped = [i for i in locked if i.id not in pending_ids]
+        ids = {instance.name: instance.id for instance in stopped}
+        deleted = await self.batch_delete(stopped, retire_unreachable=True)
+        return absent + [ids[name] for name in deleted]
+
+    async def resume_drained(
+        self, instance_ids: Iterable[int], *, auto_commit: bool = True
+    ) -> List[ModelInstance]:
+        """Return draining replicas to service that nobody asked to stop yet.
+
+        The deployment then has more replicas than it needs if a replacement was
+        created meanwhile, and its next reconcile removes the one that serves
+        least.
+
+        Args:
+            instance_ids: Draining instances to keep.
+            auto_commit: Leave the commit, and ``invalidate_instances`` after
+                it, to the caller when False.
+
+        Returns:
+            The instances that serve again.
+        """
+        resumed = []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if (
+                instance is None
+                or instance.draining_since is None
+                # A sleeping engine that drains is being removed for its devices.
+                or instance.sleep_status is not None
+                or model_instance_legacy_stop(instance) is not None
+                or (
+                    get_model_instance_workloads(instance) is not None
+                    and instance.distributed_servers.stop_requested
+                )
+            ):
+                continue
+            await instance.update(
+                self.session, {"draining_since": None}, auto_commit=False
+            )
+            resumed.append(instance)
+        if auto_commit:
+            await self.session.commit()
+            await self.invalidate_instances(resumed)
+        return resumed
+
+    async def invalidate_instances(self, instances: List[ModelInstance]) -> None:
         await ModelInstance._invalidate_cached_all()
         for model_id in {instance.model_id for instance in instances}:
             await delete_cache_by_key(self.get_running_instances, model_id)
@@ -2849,7 +3334,9 @@ async def delete_accessible_model_cache(
     *user_ids: int,
 ):
     for user_id in user_ids:
-        await delete_cache_by_key(UserService.get_user_accessible_model_names, user_id)
+        await delete_cache_by_key(
+            UserService._get_user_accessible_model_scopes, user_id
+        )
 
 
 async def revoke_model_access_cache(

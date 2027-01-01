@@ -2,7 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
 from threading import Lock
 import time
-from typing import Callable
+from typing import Callable, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from prometheus_client.registry import Collector
@@ -38,6 +39,60 @@ from fastapi import FastAPI, Response
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
 MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS = 60.0
+CACHE_SERVICE_METRICS_TIMEOUT_SECONDS = 5.0
+MAX_CACHE_SERVICE_METRICS_BYTES = 16 * 1024 * 1024
+
+
+def normalize_local_metrics_path(
+    path: Optional[str], *, default: Optional[str] = None
+) -> Optional[str]:
+    """Validate and normalize a catalog-declared local metrics HTTP path.
+
+    Rejects schemes, netlocs, queries, fragments, percent-encoding,
+    backslashes, whitespace/control characters (<= 0x20, 0x7F), double
+    leading slashes, and dot segments ('.', '..').
+    """
+    raw = default if path is None or path == "" else path
+    if not isinstance(raw, str) or not raw:
+        return None
+    for candidate in (raw, unquote(raw)):
+        if any(c in candidate for c in "%\\?#") or any(
+            ord(c) <= 0x20 or ord(c) == 0x7F for c in candidate
+        ):
+            return None
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme
+        or parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path
+    ):
+        return None
+    normalized = parsed.path if parsed.path.startswith("/") else "/" + parsed.path
+    if normalized.startswith("//") or any(
+        seg in (".", "..") for seg in normalized.split("/")
+    ):
+        return None
+    return normalized
+
+
+def validate_local_metrics_target(
+    target: Optional[Tuple[int, str]],
+) -> Optional[Tuple[int, str]]:
+    """Validate a loopback ``(port, path)`` pair for local metrics scraping."""
+    if not target:
+        return None
+    port, path = target
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    normalized = normalize_local_metrics_path(path)
+    if normalized is None:
+        return None
+    return port, normalized
+
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -285,6 +340,9 @@ class MetricExporter(Collector):
         clientset_getter: Callable[[], ClientSet] = None,
         cache: dict = None,
         worker_uuid_getter: Callable[[], str] = None,
+        cache_service_metrics_target_getter: Optional[
+            Callable[[int], Optional[Tuple[int, str]]]
+        ] = None,
     ):
         self._config = cfg
         self._collector = collector
@@ -295,6 +353,7 @@ class MetricExporter(Collector):
         self._cache = cache
         self._clientset_getter = clientset_getter
         self._worker_uuid_getter = worker_uuid_getter
+        self._cache_service_metrics_target_getter = cache_service_metrics_target_getter
         self._hardware_identity = None
         self._hardware_identity_version = 0
         self._hardware_identity_lock = Lock()
@@ -857,6 +916,75 @@ class MetricExporter(Collector):
         unified_registry.register(self)
         self._collectors_registered = True
 
+    def _scrape_cache_service_metrics(self, instance_id: int) -> Response:
+        """Relay only the declared Prometheus metrics path from a local cache
+        service instance bound to loopback."""
+        if self._cache_service_metrics_target_getter is None:
+            return Response(status_code=404)
+        target = validate_local_metrics_target(
+            self._cache_service_metrics_target_getter(instance_id)
+        )
+        if target is None:
+            return Response(status_code=404)
+        port, path = target
+        url = f"http://127.0.0.1:{port}{path}"
+        deadline = time.monotonic() + CACHE_SERVICE_METRICS_TIMEOUT_SECONDS
+        try:
+            with httpx.Client(
+                follow_redirects=False,
+                trust_env=False,
+                timeout=CACHE_SERVICE_METRICS_TIMEOUT_SECONDS,
+            ) as client:
+                with client.stream("GET", url) as resp:
+                    if resp.status_code != 200:
+                        return Response(status_code=502)
+                    chunks = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        if time.monotonic() > deadline:
+                            return Response(status_code=503)
+                        total += len(chunk)
+                        if total > MAX_CACHE_SERVICE_METRICS_BYTES:
+                            return Response(status_code=502)
+                        chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        return Response(status_code=503)
+                    media_type = resp.headers.get("content-type") or CONTENT_TYPE_LATEST
+                    return Response(content=b"".join(chunks), media_type=media_type)
+        except Exception as e:
+            logger.debug(
+                f"Failed to scrape local cache service instance {instance_id} "
+                f"metrics: {e}"
+            )
+            return Response(status_code=503)
+
+    def _build_app(self) -> FastAPI:
+        app = FastAPI(
+            title="GPUStack Worker Metrics Exporter",
+            response_model_exclude_unset=True,
+            docs_url=None if self._config.disable_openapi_docs else "/docs",
+            redoc_url=None if self._config.disable_openapi_docs else "/redoc",
+            openapi_url=(
+                None if self._config.disable_openapi_docs else "/openapi.json"
+            ),
+        )
+
+        @app.get("/metrics")
+        def metrics():
+            data = generate_latest(unified_registry)
+            return Response(content=data, media_type=CONTENT_TYPE_LATEST)
+
+        @app.get("/metrics/raw")
+        def metrics_raw():
+            data = generate_latest(raw_registry)
+            return Response(content=data, media_type=CONTENT_TYPE_LATEST)
+
+        @app.get("/cache-service-metrics/{instance_id}")
+        def cache_service_metrics(instance_id: int):
+            return self._scrape_cache_service_metrics(instance_id)
+
+        return app
+
     def start(self):
         """Serve the metrics endpoints, blocking until the server stops.
 
@@ -866,26 +994,7 @@ class MetricExporter(Collector):
         try:
             self._register_collectors()
 
-            # Start FastAPI server
-            app = FastAPI(
-                title="GPUStack Worker Metrics Exporter",
-                response_model_exclude_unset=True,
-                docs_url=None if self._config.disable_openapi_docs else "/docs",
-                redoc_url=None if self._config.disable_openapi_docs else "/redoc",
-                openapi_url=(
-                    None if self._config.disable_openapi_docs else "/openapi.json"
-                ),
-            )
-
-            @app.get("/metrics")
-            def metrics():
-                data = generate_latest(unified_registry)
-                return Response(content=data, media_type=CONTENT_TYPE_LATEST)
-
-            @app.get("/metrics/raw")
-            def metrics_raw():
-                data = generate_latest(raw_registry)
-                return Response(content=data, media_type=CONTENT_TYPE_LATEST)
+            app = self._build_app()
 
             config = uvicorn.Config(
                 app,

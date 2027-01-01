@@ -122,6 +122,13 @@ def api(monkeypatch, resource_type, endpoint, payload):
     monkeypatch.setattr(
         models.ModelRoute, "one_by_fields", AsyncMock(return_value=None)
     )
+    monkeypatch.setattr(
+        models.ModelInstance,
+        "all_by_fields",
+        AsyncMock(
+            return_value=[SimpleNamespace(worker_id=7, distributed_servers=None)]
+        ),
+    )
     monkeypatch.setattr(models, "revoke_model_access_cache", AsyncMock())
     monkeypatch.setattr(services, "delete_cache_by_key", AsyncMock())
     monkeypatch.setattr(services, "invalidate_workers_allocated", AsyncMock())

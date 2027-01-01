@@ -352,8 +352,42 @@ def migrated_token_key_pair(token: str) -> Tuple[str, str]:
 AUTH_CACHE_HEADER = "x-gpustack-auth-cache"
 DEFAULT_JWT_TOKEN_EXPIRE_MINUTES = 120
 SESSION_ID_MAX_LENGTH = 64
+LOCAL_ADMIN_JWT_PURPOSE = "local_admin"
 _LEGACY_SESSION_PREFIX = "legacy:"
 _LEGACY_SESSION_HASH_LENGTH = 48
+
+
+def extract_jwt_user_id(payload: dict) -> Optional[int]:
+    """Return a validated positive integer ``uid`` claim from a JWT payload."""
+    uid = payload.get("uid")
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+        return None
+    return uid
+
+
+def parse_session_jwt_claims(
+    payload: object,
+) -> Optional[Tuple[str, Optional[int], Optional[str]]]:
+    """Validate and extract ``(username, uid, purpose)`` from a decoded session JWT.
+
+    Standard session tokens must carry a positive integer ``uid``. Offline local
+    CLI admin tokens carry ``purpose == LOCAL_ADMIN_JWT_PURPOSE`` and may omit
+    ``uid``. Any malformed claim or unrecognized ``purpose`` is rejected.
+    """
+    if not isinstance(payload, dict):
+        return None
+    username = payload.get("sub")
+    if not isinstance(username, str) or not username:
+        return None
+    purpose = payload.get("purpose")
+    if purpose is not None and purpose != LOCAL_ADMIN_JWT_PURPOSE:
+        return None
+    uid = extract_jwt_user_id(payload)
+    if "uid" in payload and uid is None:
+        return None
+    if purpose != LOCAL_ADMIN_JWT_PURPOSE and uid is None:
+        return None
+    return username, uid, purpose
 
 
 def session_revocation_key(payload: dict, raw_token: str) -> str:
@@ -394,13 +428,27 @@ class JWTManager:
         username: str,
         expires_delta: Optional[timedelta] = None,
         sid: Optional[str] = None,
+        user_id: Optional[int] = None,
+        purpose: Optional[str] = None,
     ):
+        if purpose is not None and purpose != LOCAL_ADMIN_JWT_PURPOSE:
+            raise ValueError(f"Unsupported JWT purpose: {purpose!r}")
+        if user_id is None:
+            if purpose != LOCAL_ADMIN_JWT_PURPOSE:
+                raise ValueError("user_id is required for session JWTs")
+        elif isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+            raise ValueError("user_id must be a positive integer")
+
         delta = expires_delta if expires_delta is not None else self.expires_delta
         to_encode = {
             "sub": username,
             "sid": sid or uuid.uuid4().hex,
             "exp": datetime.now(timezone.utc) + delta,
         }
+        if user_id is not None:
+            to_encode["uid"] = user_id
+        if purpose is not None:
+            to_encode["purpose"] = purpose
         encoded_jwt = jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
         return encoded_jwt
 

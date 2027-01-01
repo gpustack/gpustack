@@ -42,7 +42,15 @@ def index_exists(table_name, index_name) -> bool:
     Returns:
         bool: True if the index exists, False otherwise.
     """
-    inspector = sa.inspect(op.get_bind())
+    conn = op.get_bind()
+    if conn.dialect.name == 'mysql':
+        # SQLAlchemy reads the indexes out of SHOW CREATE TABLE. OceanBase adds
+        # options to them that it cannot parse, and it then leaves the index out
+        # with no more than a warning. MySQL's expression indexes go the same way.
+        table = conn.dialect.identifier_preparer.quote_identifier(table_name)
+        rows = conn.execute(sa.text(f"SHOW INDEX FROM {table}")).mappings()
+        return any(row["Key_name"] == index_name for row in rows)
+    inspector = sa.inspect(conn)
     return any(ix["name"] == index_name for ix in inspector.get_indexes(table_name))
 
 

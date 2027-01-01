@@ -3,11 +3,47 @@ Tests for proxy_server module (HTTPSProxyServer).
 """
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
-import pytest
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 import uuid
-from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
+
+import aiohttp
+from aiohttp import web
+from fastapi import HTTPException
+import httpx
+import pytest
+
+from gpustack.api.auth import ProxyAuthContext, resolve_proxy_request_auth
+from gpustack.gateway import utils as gateway_utils
+from gpustack.gateway.utils import (
+    authorize_proxy_request_target,
+    resolve_instance_address_from_model_header,
+)
+from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.models import PortBand
+from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.workers import Worker
+from gpustack.server import server as server_module
+from gpustack.utils.network import format_url_host
+from gpustack.websocket_proxy import proxy_server as proxy_server_module
+from gpustack.websocket_proxy.connection import AsyncIOConnection
+from gpustack.websocket_proxy.connection_manager import (
+    ConnectionManager,
+    RemoteConnectionManager,
+)
+from gpustack.websocket_proxy.message_client import MessageClient
 from gpustack.websocket_proxy.message_server import MessageServerHandler
+from gpustack.websocket_proxy.proxy_server import (
+    HTTPSProxyServer,
+    ProxyTarget,
+    _handle_connect,
+    _url_host,
+)
+from tests.routes.test_worker_proxy import _fake_inference_server
 from tests.websocket_proxy.server_helper import (
     start_websocket_server,
     stop_websocket_server,
@@ -54,8 +90,6 @@ class TestProxyAuthenticator:
         test_port = test_server.sockets[0].getsockname()[1]
 
         # Connect client
-        from gpustack.websocket_proxy.message_client import MessageClient
-
         client = MessageClient(
             server_endpoint=f"ws://127.0.0.1:{ws_port}",
             client_id=uuid.uuid4(),
@@ -144,8 +178,6 @@ class TestProxyAuthenticator:
         test_port = test_server.sockets[0].getsockname()[1]
 
         # Connect client
-        from gpustack.websocket_proxy.message_client import MessageClient
-
         client = MessageClient(
             server_endpoint=f"ws://127.0.0.1:{ws_port}",
             client_id=uuid.uuid4(),
@@ -227,8 +259,6 @@ class TestProxyAuthenticator:
         proxy_host, proxy_port = proxy_addr[0], proxy_addr[1]
 
         # Connect client
-        from gpustack.websocket_proxy.message_client import MessageClient
-
         client = MessageClient(
             server_endpoint=f"ws://127.0.0.1:{ws_port}",
             client_id=uuid.uuid4(),
@@ -277,8 +307,6 @@ class TestProxyAuthenticator:
             message_handler, "127.0.0.1", 0
         )
 
-        import base64
-
         async def auth_check(headers: dict) -> bool:
             auth = headers.get("authorization", "")
             if auth.lower().startswith("basic "):
@@ -313,8 +341,6 @@ class TestProxyAuthenticator:
         test_port = test_server.sockets[0].getsockname()[1]
 
         # Connect client
-        from gpustack.websocket_proxy.message_client import MessageClient
-
         client = MessageClient(
             server_endpoint=f"ws://127.0.0.1:{ws_port}",
             client_id=uuid.uuid4(),
@@ -378,8 +404,6 @@ class TestHTTPProxy:
 
         # Direct connection manager - creates direct TCP connections without WebSocket tunnel
         def direct_connection_manager_getter(_target_ip: str):
-            from gpustack.websocket_proxy.connection_manager import ConnectionManager
-
             return ConnectionManager(websocket=None)
 
         # HTTP proxy with direct TCP connection
@@ -489,8 +513,6 @@ class TestHTTPProxy:
 
         # Direct connection manager - creates direct TCP connections without WebSocket tunnel
         def direct_connection_manager_getter(_target_ip: str):
-            from gpustack.websocket_proxy.connection_manager import ConnectionManager
-
             return ConnectionManager(websocket=None)
 
         # HTTP proxy with direct TCP connection
@@ -511,8 +533,6 @@ class TestHTTPProxy:
         # Start test HTTP server that handles chunked body
         async def handle_chunked_request(reader, writer):
             nonlocal received_body
-            import logging
-
             logger = logging.getLogger("test_server")
             try:
                 logger.debug("[Test Server] Starting to read headers")
@@ -689,8 +709,6 @@ class TestMetricsAuthentication:
     """
 
     def _direct_connection_manager_getter(self, _target_ip: str):
-        from gpustack.websocket_proxy.connection_manager import ConnectionManager
-
         return ConnectionManager(websocket=None)
 
     async def _start_proxy(self, authenticator):
@@ -830,33 +848,50 @@ class TestMetricsAuthentication:
 
 
 class TestHeaderRedaction:
-    """The trace-level header log must not record credentials."""
+    """Verbose proxy logs must not record request credentials."""
 
-    @pytest.mark.parametrize(
-        "header",
-        [
-            "authorization",
-            "proxy-authorization",
-            "Authorization",
-            "Proxy-Authorization",
-        ],
-    )
-    def test_credential_headers_are_masked(self, header):
-        from gpustack.websocket_proxy.proxy_server import _redact_headers
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("allowed", [True, False])
+    async def test_request_metadata_only(self, caplog, allowed):
+        from unittest.mock import AsyncMock, MagicMock
+        from gpustack.logging import TRACE_LEVEL
 
-        headers = {header: "Bearer gpustack_secret_value"}
-        redacted = _redact_headers(headers)
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"GET http://worker:8080/logs?token=private-query HTTP/1.1\r\n"
+            b"Authorization: Bearer private-token\r\n"
+            b"Proxy-Authorization: Bearer private-proxy\r\n"
+            b"Cookie: private-cookie\r\n"
+            b"X-Custom-Key: private-key\r\n"
+            b"Accept: text/plain\r\n\r\n"
+        )
+        reader.feed_eof()
+        writer = MagicMock(wait_closed=AsyncMock(), drain=AsyncMock())
+        remote = AsyncMock()
+        remote.read.return_value = b""
+        manager = MagicMock(connect=AsyncMock(return_value=remote))
+        authenticate = AsyncMock(return_value=allowed)
+        proxy = HTTPSProxyServer(
+            "127.0.0.1", 0, lambda host: manager, authenticator=authenticate
+        )
+        with caplog.at_level(TRACE_LEVEL, logger="gpustack.websocket_proxy"):
+            await proxy._handle_client(reader, writer)
 
-        assert redacted[header] == "<redacted>"
-        # The caller's dict is left untouched: the real headers still
-        # travel with the request.
-        assert headers[header] == "Bearer gpustack_secret_value"
-
-    def test_other_headers_pass_through(self):
-        from gpustack.websocket_proxy.proxy_server import _redact_headers
-
-        headers = {"host": "127.0.0.1:8080", "accept": "text/plain"}
-        assert _redact_headers(headers) == headers
+        headers = authenticate.await_args.args[0]
+        assert headers["proxy-authorization"] == "Bearer private-proxy"
+        assert "private-" not in caplog.text
+        assert "x-custom-key" in caplog.text
+        assert "GET" in caplog.text
+        if allowed:
+            assert "worker:8080" in caplog.text
+            forwarded = remote.write.await_args.args[0]
+            assert b"/logs?token=private-query" in forwarded
+            assert b"authorization: Bearer private-token" in forwarded
+            assert b"x-custom-key: private-key" in forwarded
+            assert b"accept: text/plain" in forwarded
+            assert b"private-proxy" not in forwarded
+        else:
+            manager.connect.assert_not_awaited()
 
 
 if __name__ == "__main__":
@@ -866,10 +901,6 @@ if __name__ == "__main__":
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['rank', 'invalid', 'connect'])
 async def test_model_target_is_resolved_once_without_uri_fallback(monkeypatch, case):
-    from unittest.mock import AsyncMock, MagicMock
-    from fastapi import HTTPException
-    from gpustack.websocket_proxy import proxy_server as module
-
     reader = asyncio.StreamReader()
     method = 'CONNECT' if case == 'connect' else 'GET'
     reader.feed_data(
@@ -877,13 +908,15 @@ async def test_model_target_is_resolved_once_without_uri_fallback(monkeypatch, c
     )
     reader.feed_eof()
     connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
-    monkeypatch.setattr(module, 'AsyncIOConnection', lambda **kwargs: connection)
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
     route = AsyncMock(return_value=('10.0.0.2', 41001))
     if case == 'invalid':
         route.side_effect = HTTPException(status_code=404, detail='Unavailable rank')
     getter = MagicMock(return_value=object())
     forward = AsyncMock()
-    monkeypatch.setattr(module, '_handle_http', forward)
+    monkeypatch.setattr(proxy_server_module, '_handle_http', forward)
     proxy = HTTPSProxyServer('127.0.0.1', 0, getter, header_router=route)
     await proxy._handle_client(reader, MagicMock())
     route.assert_awaited_once()
@@ -901,11 +934,6 @@ async def test_model_target_is_resolved_once_without_uri_fallback(monkeypatch, c
 
 @asynccontextmanager
 async def _component_tunnel_client(port):
-    import httpx
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from gpustack.websocket_proxy.connection import AsyncIOConnection
-
     class ChunkConnection(AsyncIOConnection):
         async def read(self, n=-1, timeout=None):
             return await super().read(65536 if n < 0 else n, timeout)
@@ -934,10 +962,6 @@ async def _component_tunnel_client(port):
 @pytest.mark.parametrize('path', ['v1/chat/completions', 'generate'])
 @pytest.mark.parametrize('chunked', [False, True])
 async def test_tunnel_preserves_native_rank_payload(path, chunked):
-    import json
-    from aiohttp import web
-    from tests.routes.test_worker_proxy import _fake_inference_server
-
     received = []
 
     async def handler(request):
@@ -969,11 +993,15 @@ async def test_tunnel_preserves_native_rank_payload(path, chunked):
                     'Content-Type': 'application/json; charset=utf-8',
                     'X-Data-Parallel-Rank': '9',
                     'X-SMG-Routing-Key': 'conversation-123',
+                    'X-Session-Id': 'router-session',
+                    'Session-Id': 'gateway-session',
                 },
             )
     assert response.status_code == 200
     data, headers, sent = received[0]
     assert headers['x-smg-routing-key'] == 'conversation-123'
+    assert headers['x-session-id'] == 'router-session'
+    assert headers['session-id'] == 'gateway-session'
     assert data == {'prompt': '你好', 'routed_dp_rank': 9, 'data_parallel_rank': 8}
     assert sent == raw
     assert headers['x-data-parallel-rank'] == '9'
@@ -988,9 +1016,6 @@ async def test_tunnel_preserves_native_rank_payload(path, chunked):
 @pytest.mark.parametrize('chunked', [False, True])
 @pytest.mark.parametrize('body', [b'not-json', b'x' * 33])
 async def test_tunnel_preserves_body_and_backend_error(chunked, body):
-    from aiohttp import web
-    from tests.routes.test_worker_proxy import _fake_inference_server
-
     received = []
     error = {'error': {'message': 'native backend validation error'}}
 
@@ -1017,9 +1042,6 @@ async def test_tunnel_preserves_body_and_backend_error(chunked, body):
 
 @pytest.mark.asyncio
 async def test_component_tunnel_disconnect_releases_upstream_stream():
-    from aiohttp import web
-    from tests.routes.test_worker_proxy import _fake_inference_server
-
     closed = asyncio.Event()
 
     async def handler(request):
@@ -1057,8 +1079,6 @@ async def _proxy_to_local_target(target_port):
     listening on that address accepts the connection. The proxy has no
     authenticator.
     """
-    from types import SimpleNamespace
-    from gpustack.websocket_proxy.connection import AsyncIOConnection
 
     class ChunkConnection(AsyncIOConnection):
         async def read(self, n=-1, timeout=None):
@@ -1089,10 +1109,6 @@ _WORKER_ADDRESSES = [('10.0.0.5', '10.0.0.5'), ('fd00::10', '[fd00::10]')]
 @pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
 async def test_http_request_reaches_worker_address_through_tunnel(address, url_host):
     # aiohttp is the client the server dials workers with.
-    import aiohttp
-    from aiohttp import web
-    from tests.routes.test_worker_proxy import _fake_inference_server
-
     hosts = []
 
     async def handler(request):
@@ -1124,7 +1140,6 @@ async def test_peer_forwarding_reaches_worker_address(address, url_host):
     disabled. ``RemoteConnectionManager.connect`` sends no proxy credential,
     so a peer proxy that requires one answers 401 before the route lookup.
     """
-    from gpustack.websocket_proxy.connection_manager import RemoteConnectionManager
 
     async def echo(reader, writer):
         writer.write(await reader.read(4))
@@ -1167,14 +1182,13 @@ _MALFORMED_CONNECT_TARGETS = [
 async def test_malformed_connect_target_is_rejected_before_route_lookup(
     monkeypatch, target
 ):
-    from unittest.mock import AsyncMock, MagicMock
-    from gpustack.websocket_proxy import proxy_server as module
-
     reader = asyncio.StreamReader()
     reader.feed_data(f'CONNECT {target} HTTP/1.1\r\n\r\n'.encode())
     reader.feed_eof()
     connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
-    monkeypatch.setattr(module, 'AsyncIOConnection', lambda **kwargs: connection)
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
     getter = MagicMock()
     proxy = HTTPSProxyServer('127.0.0.1', 0, getter)
     await proxy._handle_client(reader, MagicMock())
@@ -1195,9 +1209,6 @@ async def test_malformed_connect_target_is_rejected_before_route_lookup(
     + [(target, None) for target in _MALFORMED_CONNECT_TARGETS],
 )
 async def test_connect_tunnels_only_to_a_host_and_port(target, tunnel_target):
-    from unittest.mock import AsyncMock, MagicMock
-    from gpustack.websocket_proxy.proxy_server import _handle_connect
-
     client = MagicMock(send_error=AsyncMock())
     manager = MagicMock(connect=AsyncMock(side_effect=OSError('unreachable')))
     await _handle_connect(client, target, manager)
@@ -1214,7 +1225,894 @@ async def test_connect_tunnels_only_to_a_host_and_port(target, tunnel_target):
     ['10.0.0.5', 'fd00::10', 'fe80::1%eth0', '[fd00::10]', 'worker-1', 'not:an:ip'],
 )
 def test_tunnel_url_host_follows_format_url_host(host):
-    from gpustack.utils.network import format_url_host
-    from gpustack.websocket_proxy.proxy_server import _url_host
-
     assert _url_host(host) == format_url_host(host)
+
+
+@pytest.mark.asyncio
+async def test_connect_disabled_returns_405_after_authentication(monkeypatch):
+    async def _run(auth_result):
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b'CONNECT 10.0.0.2:18080 HTTP/1.1\r\n'
+            b'Host: 10.0.0.2:18080\r\n'
+            b'Proxy-Authorization: Bearer tok\r\n\r\n'
+        )
+        reader.feed_eof()
+        connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+        monkeypatch.setattr(
+            proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+        )
+        resolver = MagicMock(return_value=(uuid.uuid4(), object()))
+        authorizer = AsyncMock()
+        proxy = HTTPSProxyServer(
+            '127.0.0.1',
+            0,
+            connection_manager_resolver=resolver,
+            authenticator=AsyncMock(return_value=auth_result),
+            target_authorizer=authorizer,
+            allow_connect=False,
+        )
+        await proxy._handle_client(reader, MagicMock())
+        return connection.send_error.call_args.args[0], resolver, authorizer
+
+    unauth_status, unauth_resolver, unauth_authorizer = await _run(None)
+    assert unauth_status == 401
+    unauth_resolver.assert_not_called()
+    unauth_authorizer.assert_not_awaited()
+
+    auth_status, auth_resolver, auth_authorizer = await _run(object())
+    assert auth_status == 405
+    auth_resolver.assert_not_called()
+    auth_authorizer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_target_authorizer_runs_before_missing_tunnel_502(monkeypatch):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b'GET http://10.0.0.99:18080/ HTTP/1.1\r\n'
+        b'Host: 10.0.0.99:18080\r\n'
+        b'Proxy-Authorization: Bearer tok\r\n\r\n'
+    )
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
+    authorizer = AsyncMock(side_effect=HTTPException(status_code=403, detail='Denied'))
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_resolver=MagicMock(return_value=(None, None)),
+        authenticator=AsyncMock(return_value=object()),
+        target_authorizer=authorizer,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    authorizer.assert_awaited_once()
+    assert connection.send_error.call_args.args[0] == 403
+
+
+class _FakeExecResult:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def all(self):
+        return list(self._rows)
+
+
+class _FakeProxyAuthSession:
+    def __init__(self, workers, clusters, instances=()):
+        self._workers = list(workers)
+        self._clusters = {c.id: c for c in clusters}
+        self._instances = list(instances)
+
+    async def exec(self, stmt):
+        sql = str(stmt)
+        if 'FROM model_instances' in sql:
+            params = stmt.compile().params
+            cluster_values = [
+                v for k, v in params.items() if 'cluster_id' in k and v is not None
+            ]
+            matched = [
+                inst
+                for inst in self._instances
+                if inst.deleted_at is None
+                and (not cluster_values or inst.cluster_id in cluster_values)
+            ]
+            return _FakeExecResult(matched)
+        if 'FROM workers' in sql:
+            # Match by worker_uuid parameter when present in the compiled statement.
+            params = stmt.compile().params
+            uuid_values = [
+                v for k, v in params.items() if 'worker_uuid' in k and v is not None
+            ]
+            matched = [
+                w
+                for w in self._workers
+                if w.deleted_at is None
+                and (not uuid_values or w.worker_uuid in uuid_values)
+            ]
+            return _FakeExecResult(matched)
+        raise AssertionError(f'Unexpected query: {sql}')
+
+
+@pytest.mark.asyncio
+async def test_authorize_proxy_request_target_enforces_principal_and_port_binding(
+    monkeypatch,
+):
+    worker_a_uuid = str(uuid.uuid4())
+    worker_b_uuid = str(uuid.uuid4())
+
+    cluster_a = SimpleNamespace(id=1, system_principal_id=101)
+    cluster_b = SimpleNamespace(id=2, system_principal_id=102)
+    worker_a = SimpleNamespace(
+        id=11,
+        cluster_id=1,
+        system_principal_id=201,
+        worker_uuid=worker_a_uuid,
+        ip='10.0.1.10',
+        advertise_address=None,
+        port=10150,
+        deleted_at=None,
+    )
+    worker_b = SimpleNamespace(
+        id=12,
+        cluster_id=2,
+        system_principal_id=202,
+        worker_uuid=worker_b_uuid,
+        ip='fd00::20',
+        advertise_address=None,
+        port=10150,
+        deleted_at=None,
+    )
+    deleted_worker = SimpleNamespace(
+        id=13,
+        cluster_id=1,
+        system_principal_id=203,
+        worker_uuid=str(uuid.uuid4()),
+        ip='10.0.1.13',
+        advertise_address=None,
+        port=10150,
+        deleted_at='2026-01-01T00:00:00Z',
+    )
+    instance_b = SimpleNamespace(
+        id=50,
+        cluster_id=2,
+        worker_id=12,
+        port=40001,
+        ports=[40001, 40002],
+        named_ports={
+            'management': PortBand(base=41010, count=2),
+            'encoder_bootstrap': PortBand(base=41020, count=1),
+        },
+        distributed_servers=SimpleNamespace(
+            subordinate_workers=[SimpleNamespace(worker_id=12, ports=[41030])],
+            workloads=[
+                SimpleNamespace(
+                    worker_id=12,
+                    component=SimpleNamespace(api_port=41040, metrics_port=41041),
+                    dp_rank_placements=[SimpleNamespace(api_port=41042)],
+                )
+            ],
+        ),
+        deleted_at=None,
+    )
+
+    deleted_instance_b = SimpleNamespace(
+        id=51,
+        cluster_id=2,
+        worker_id=12,
+        port=42001,
+        ports=[42001],
+        named_ports=None,
+        distributed_servers=None,
+        deleted_at='2026-01-01T00:00:00Z',
+    )
+    foreign_cluster_instance = SimpleNamespace(
+        id=52,
+        cluster_id=1,
+        worker_id=12,
+        port=42002,
+        ports=[42002],
+        named_ports=None,
+        distributed_servers=None,
+        deleted_at=None,
+    )
+
+    fake_session = _FakeProxyAuthSession(
+        workers=[worker_a, worker_b, deleted_worker],
+        clusters=[cluster_a, cluster_b],
+        instances=[instance_b, deleted_instance_b, foreign_cluster_instance],
+    )
+
+    @asynccontextmanager
+    async def _fake_async_session():
+        yield fake_session
+
+    async def _worker_one_by_field(_session, field, value):
+        assert field == 'system_principal_id'
+        for w in (worker_a, worker_b, deleted_worker):
+            if w.system_principal_id == value:
+                return w
+        return None
+
+    async def _cluster_one_by_id(_session, cluster_id, refresh=False):
+        return fake_session._clusters.get(cluster_id)
+
+    monkeypatch.setattr(gateway_utils, 'async_session', _fake_async_session)
+    monkeypatch.setattr(
+        Worker, 'one_by_field', AsyncMock(side_effect=_worker_one_by_field)
+    )
+    monkeypatch.setattr(Cluster, 'one_by_id', AsyncMock(side_effect=_cluster_one_by_id))
+
+    principal_cluster_a = SimpleNamespace(
+        id=101, kind=PrincipalType.SYSTEM, cluster=cluster_a, worker=None
+    )
+    principal_cluster_b = SimpleNamespace(
+        id=102, kind=PrincipalType.SYSTEM, cluster=cluster_b, worker=None
+    )
+    principal_worker_a = SimpleNamespace(
+        id=201, kind=PrincipalType.SYSTEM, cluster=None, worker=worker_a
+    )
+    principal_worker_b = SimpleNamespace(
+        id=202, kind=PrincipalType.SYSTEM, cluster=None, worker=worker_b
+    )
+    principal_deleted_worker = SimpleNamespace(
+        id=203, kind=PrincipalType.SYSTEM, cluster=None, worker=deleted_worker
+    )
+    principal_unlinked = SimpleNamespace(
+        id=299, kind=PrincipalType.SYSTEM, cluster=None, worker=None
+    )
+
+    # Derived gateway token may reach any HTTP tunnel target (Prometheus scrapes),
+    # but is rejected on model-header routed targets.
+    await gateway_utils.authorize_proxy_request_target(
+        ProxyAuthContext(is_gateway=True),
+        ProxyTarget(
+            method='GET',
+            host='fd00::20',
+            port=10151,
+            client_id=uuid.UUID(worker_b_uuid),
+            routed_by_header=False,
+            has_tunnel=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=True),
+            ProxyTarget(
+                method='POST',
+                host='fd00::20',
+                port=40001,
+                client_id=uuid.UUID(worker_b_uuid),
+                routed_by_header=True,
+                has_tunnel=True,
+            ),
+        )
+    assert exc_info.value.status_code == 403
+
+    # Cluster registration tokens are rejected on non-model requests, both
+    # cross-tenant and within their own cluster.
+    for cluster_principal, target_host, target_uuid in (
+        (principal_cluster_a, 'fd00::20', worker_b_uuid),
+        (principal_cluster_a, '10.0.1.10', worker_a_uuid),
+        (principal_cluster_b, 'fd00::20', worker_b_uuid),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await gateway_utils.authorize_proxy_request_target(
+                ProxyAuthContext(is_gateway=False, principal=cluster_principal),
+                ProxyTarget(
+                    method='GET',
+                    host=target_host,
+                    port=18080,
+                    client_id=uuid.UUID(target_uuid),
+                    routed_by_header=False,
+                    has_tunnel=True,
+                ),
+            )
+        assert exc_info.value.status_code == 403
+
+    # CONNECT is rejected for any non-gateway credential even if allowed by the proxy.
+    with pytest.raises(HTTPException) as exc_info:
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=principal_worker_b),
+            ProxyTarget(
+                method='CONNECT',
+                host='fd00::20',
+                port=10150,
+                client_id=uuid.UUID(worker_b_uuid),
+                routed_by_header=False,
+                has_tunnel=True,
+            ),
+        )
+    assert exc_info.value.status_code == 403
+
+    # Worker A cannot reach Worker B, even on Worker B's management port.
+    with pytest.raises(HTTPException) as exc_info:
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=principal_worker_a),
+            ProxyTarget(
+                method='GET',
+                host='fd00::20',
+                port=10150,
+                client_id=uuid.UUID(worker_b_uuid),
+                routed_by_header=False,
+                has_tunnel=True,
+            ),
+        )
+    assert exc_info.value.status_code == 403
+
+    # Worker A cannot reach a tunnel owned by another worker even when the IP matches
+    # (private-IP collision) or when a tunnel exists without a bound client_id.
+    for collision_client_id in (uuid.UUID(worker_b_uuid), None):
+        with pytest.raises(HTTPException) as exc_info:
+            await gateway_utils.authorize_proxy_request_target(
+                ProxyAuthContext(is_gateway=False, principal=principal_worker_a),
+                ProxyTarget(
+                    method='GET',
+                    host='10.0.1.10',
+                    port=10150,
+                    client_id=collision_client_id,
+                    routed_by_header=False,
+                    has_tunnel=True,
+                ),
+            )
+        assert exc_info.value.status_code == 403
+
+    # Worker A probing an unconnected foreign IP is denied with 403 (not 502).
+    with pytest.raises(HTTPException) as exc_info:
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=principal_worker_a),
+            ProxyTarget(
+                method='GET',
+                host='10.9.9.9',
+                port=10150,
+                client_id=None,
+                routed_by_header=False,
+                has_tunnel=False,
+            ),
+        )
+    assert exc_info.value.status_code == 403
+
+    # Worker A targeting its own disconnected tunnel passes authorizer so the
+    # proxy can report 502 Bad Gateway.
+    await gateway_utils.authorize_proxy_request_target(
+        ProxyAuthContext(is_gateway=False, principal=principal_worker_a),
+        ProxyTarget(
+            method='GET',
+            host='10.0.1.10',
+            port=10150,
+            client_id=None,
+            routed_by_header=False,
+            has_tunnel=False,
+        ),
+    )
+
+    # Worker B may reach its own management port and scheduled instance ports
+    # (including equivalent IPv6 spellings), but not arbitrary, deleted, or
+    # foreign-cluster instance ports.
+    for allowed_port in (10150, 40001, 40002, 41010, 41011, 41020, 41030, 41040, 41042):
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=principal_worker_b),
+            ProxyTarget(
+                method='GET',
+                host='FD00:0:0:0:0:0:0:20',
+                port=allowed_port,
+                client_id=uuid.UUID(worker_b_uuid),
+                routed_by_header=False,
+                has_tunnel=True,
+            ),
+        )
+
+    for denied_port in (18080, 42001, 42002):
+        with pytest.raises(HTTPException) as exc_info:
+            await gateway_utils.authorize_proxy_request_target(
+                ProxyAuthContext(is_gateway=False, principal=principal_worker_b),
+                ProxyTarget(
+                    method='GET',
+                    host='fd00::20',
+                    port=denied_port,
+                    client_id=uuid.UUID(worker_b_uuid),
+                    routed_by_header=False,
+                    has_tunnel=True,
+                ),
+            )
+        assert exc_info.value.status_code == 403
+
+    # Deleted worker and unlinked SYSTEM principals are rejected.
+    for bad_principal in (principal_deleted_worker, principal_unlinked):
+        with pytest.raises(HTTPException) as exc_info:
+            await gateway_utils.authorize_proxy_request_target(
+                ProxyAuthContext(is_gateway=False, principal=bad_principal),
+                ProxyTarget(
+                    method='GET',
+                    host='10.0.1.13',
+                    port=10150,
+                    client_id=uuid.UUID(deleted_worker.worker_uuid),
+                    routed_by_header=False,
+                    has_tunnel=True,
+                ),
+            )
+        assert exc_info.value.status_code == 403
+
+    # Model-routed requests verify the matched tunnel belongs to the caller's
+    # cluster or worker, and fail closed if a tunnel exists without client_id.
+    for allowed_principal in (principal_cluster_b, principal_worker_b):
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=allowed_principal),
+            ProxyTarget(
+                method='POST',
+                host='fd00::20',
+                port=40001,
+                client_id=uuid.UUID(worker_b_uuid),
+                routed_by_header=True,
+                has_tunnel=True,
+            ),
+        )
+        await gateway_utils.authorize_proxy_request_target(
+            ProxyAuthContext(is_gateway=False, principal=allowed_principal),
+            ProxyTarget(
+                method='POST',
+                host='fd00::20',
+                port=40001,
+                client_id=None,
+                routed_by_header=True,
+                has_tunnel=False,
+            ),
+        )
+
+    for bad_principal, bad_client_id in (
+        (principal_cluster_a, uuid.UUID(worker_b_uuid)),
+        (principal_worker_a, uuid.UUID(worker_b_uuid)),
+        (principal_worker_b, uuid.UUID(worker_a_uuid)),
+        (principal_cluster_b, None),
+        (principal_worker_b, None),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await gateway_utils.authorize_proxy_request_target(
+                ProxyAuthContext(is_gateway=False, principal=bad_principal),
+                ProxyTarget(
+                    method='POST',
+                    host='fd00::20',
+                    port=40001,
+                    client_id=bad_client_id,
+                    routed_by_header=True,
+                    has_tunnel=True,
+                ),
+            )
+        assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_proxy_server_blocks_cross_tenant_connect_and_uri_routing(monkeypatch):
+    """End-to-end check over HTTPSProxyServer + MessageServerHandler with production authz."""
+    worker_b_uuid = uuid.uuid4()
+    cluster_a = SimpleNamespace(id=1, system_principal_id=101)
+    cluster_b = SimpleNamespace(id=2, system_principal_id=102)
+    worker_b = SimpleNamespace(
+        id=12,
+        cluster_id=2,
+        system_principal_id=202,
+        worker_uuid=str(worker_b_uuid),
+        ip='127.0.0.1',
+        advertise_address=None,
+        port=0,
+        deleted_at=None,
+    )
+
+    async def handle_target(reader, writer):
+        await reader.read(4096)
+        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK')
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    allowed_server = await asyncio.start_server(handle_target, '127.0.0.1', 0)
+    forbidden_server = await asyncio.start_server(handle_target, '127.0.0.1', 0)
+    allowed_port = allowed_server.sockets[0].getsockname()[1]
+    forbidden_port = forbidden_server.sockets[0].getsockname()[1]
+    worker_b.port = allowed_port
+
+    fake_session = _FakeProxyAuthSession(
+        workers=[worker_b], clusters=[cluster_a, cluster_b], instances=[]
+    )
+
+    @asynccontextmanager
+    async def _fake_async_session():
+        yield fake_session
+
+    monkeypatch.setattr(gateway_utils, 'async_session', _fake_async_session)
+    monkeypatch.setattr(
+        Worker,
+        'one_by_field',
+        AsyncMock(
+            side_effect=lambda _s, _f, v: (
+                worker_b if v == worker_b.system_principal_id else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        Cluster,
+        'one_by_id',
+        AsyncMock(
+            side_effect=lambda _s, cid, refresh=False: fake_session._clusters.get(cid)
+        ),
+    )
+
+    tokens = {
+        'Bearer cluster-a-token': ProxyAuthContext(
+            is_gateway=False,
+            principal=SimpleNamespace(
+                id=101, kind=PrincipalType.SYSTEM, cluster=cluster_a, worker=None
+            ),
+        ),
+        'Bearer worker-b-token': ProxyAuthContext(
+            is_gateway=False,
+            principal=SimpleNamespace(
+                id=202, kind=PrincipalType.SYSTEM, cluster=None, worker=worker_b
+            ),
+        ),
+        'Bearer gateway-token': ProxyAuthContext(is_gateway=True),
+    }
+
+    async def _auth(headers):
+        cred = headers.get('proxy-authorization') or headers.get('authorization')
+        return tokens.get(cred)
+
+    message_handler = MessageServerHandler(
+        listen_address='127.0.0.1', listen_port=0, proxy_port=0
+    )
+    ws_server, ws_task, ws_port = await start_websocket_server(
+        message_handler, '127.0.0.1', 0
+    )
+    proxy_server = HTTPSProxyServer(
+        host='127.0.0.1',
+        port=0,
+        connection_manager_resolver=message_handler.resolve_connection_manager,
+        authenticator=_auth,
+        target_authorizer=gateway_utils.authorize_proxy_request_target,
+        allow_connect=False,
+    )
+    proxy_task = asyncio.create_task(proxy_server.start())
+    await asyncio.sleep(0.3)
+    proxy_host, proxy_port = proxy_server.server.sockets[0].getsockname()[:2]
+
+    client = MessageClient(
+        server_endpoint=f'ws://127.0.0.1:{ws_port}',
+        client_id=worker_b_uuid,
+        cidrs=['127.0.0.1/32'],
+    )
+    client_task = asyncio.create_task(client.run())
+    await asyncio.sleep(0.3)
+
+    async def _send(raw: bytes) -> bytes:
+        r, w = await asyncio.open_connection(proxy_host, proxy_port)
+        w.write(raw)
+        await w.drain()
+        data = await asyncio.wait_for(r.read(4096), timeout=5.0)
+        w.close()
+        await w.wait_closed()
+        return data
+
+    try:
+        # Cluster A CONNECT to Cluster B's worker -> 405 Method Not Allowed.
+        resp = await _send(
+            f'CONNECT 127.0.0.1:{forbidden_port} HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{forbidden_port}\r\n'
+            f'Proxy-Authorization: Bearer cluster-a-token\r\n\r\n'.encode()
+        )
+        assert resp.startswith(b'HTTP/1.1 405 ')
+
+        # Cluster A URI-routed HTTP to Cluster B's worker -> 403 Forbidden.
+        resp = await _send(
+            f'GET http://127.0.0.1:{forbidden_port}/ HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{forbidden_port}\r\n'
+            f'Proxy-Authorization: Bearer cluster-a-token\r\n\r\n'.encode()
+        )
+        assert resp.startswith(b'HTTP/1.1 403 ')
+
+        # Worker B URI-routed HTTP to an arbitrary host port -> 403 Forbidden.
+        resp = await _send(
+            f'GET http://127.0.0.1:{forbidden_port}/ HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{forbidden_port}\r\n'
+            f'Authorization: Bearer worker-b-token\r\n\r\n'.encode()
+        )
+        assert resp.startswith(b'HTTP/1.1 403 ')
+
+        # Worker B URI-routed HTTP to its own worker port -> 200 OK.
+        resp = await _send(
+            f'GET http://127.0.0.1:{allowed_port}/healthz HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{allowed_port}\r\n'
+            f'Authorization: Bearer worker-b-token\r\n\r\n'.encode()
+        )
+        assert resp.startswith(b'HTTP/1.1 200 ')
+
+        # Derived gateway token URI-routed HTTP -> 200 OK.
+        resp = await _send(
+            f'GET http://127.0.0.1:{forbidden_port}/metrics HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{forbidden_port}\r\n'
+            f'Authorization: Bearer gateway-token\r\n\r\n'.encode()
+        )
+        assert resp.startswith(b'HTTP/1.1 200 ')
+    finally:
+        client_task.cancel()
+        try:
+            await client_task
+        except asyncio.CancelledError:
+            pass
+        proxy_task.cancel()
+        try:
+            await proxy_task
+        except asyncio.CancelledError:
+            pass
+        await proxy_server.stop()
+        allowed_server.close()
+        await allowed_server.wait_closed()
+        forbidden_server.close()
+        await forbidden_server.wait_closed()
+        await stop_websocket_server(ws_server, ws_task)
+
+
+def test_server_wires_proxy_server_with_target_authorization(monkeypatch):
+    captured = {}
+
+    class _CapturingProxy:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def start(self):
+            return 'proxy-coro'
+
+    monkeypatch.setattr(server_module, 'HTTPSProxyServer', _CapturingProxy)
+    created = []
+    fake_server = SimpleNamespace(
+        _config=SimpleNamespace(
+            get_proxy_listen_address=lambda: '0.0.0.0',
+            get_proxy_port=lambda: 30079,
+        ),
+        _create_async_task=lambda coro: created.append(coro),
+    )
+    handler = MagicMock()
+    app = SimpleNamespace(state=SimpleNamespace(message_server_handler=handler))
+
+    server_module.Server._start_proxy_servers(fake_server, app)
+
+    assert 'connection_manager_getter' not in captured
+    assert captured['connection_manager_resolver'] is handler.resolve_connection_manager
+    assert captured['authenticator'] is resolve_proxy_request_auth
+    assert captured['header_router'] is resolve_instance_address_from_model_header
+    assert captured['target_authorizer'] is authorize_proxy_request_target
+    assert captured['allow_connect'] is False
+    assert created == ['proxy-coro']
+
+
+@pytest.mark.asyncio
+async def test_http_explicit_port_zero_is_rejected_with_400(monkeypatch):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b'GET http://10.0.1.10:0/healthz HTTP/1.1\r\n' b'Host: 10.0.1.10:0\r\n\r\n'
+    )
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
+    resolver = MagicMock()
+    proxy = HTTPSProxyServer(
+        '127.0.0.1', 0, connection_manager_resolver=resolver, allow_connect=False
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    resolver.assert_not_called()
+    assert connection.send_error.call_args.args[0] == 400
+
+
+@pytest.mark.asyncio
+async def test_target_authorizer_fails_closed_when_getter_returns_tunnel_without_client_id(
+    monkeypatch,
+):
+    worker_a = SimpleNamespace(
+        id=11,
+        cluster_id=1,
+        system_principal_id=201,
+        worker_uuid=str(uuid.uuid4()),
+        ip='10.0.1.10',
+        advertise_address=None,
+        port=10150,
+        deleted_at=None,
+    )
+    fake_session = _FakeProxyAuthSession(workers=[worker_a], clusters=[])
+
+    @asynccontextmanager
+    async def _fake_async_session():
+        yield fake_session
+
+    monkeypatch.setattr(gateway_utils, 'async_session', _fake_async_session)
+    monkeypatch.setattr(Worker, 'one_by_field', AsyncMock(return_value=worker_a))
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b'GET http://10.0.1.10:10150/healthz HTTP/1.1\r\n'
+        b'Host: 10.0.1.10:10150\r\n\r\n'
+    )
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
+    forward = AsyncMock()
+    monkeypatch.setattr(proxy_server_module, '_handle_http', forward)
+
+    principal_worker_a = SimpleNamespace(
+        id=201, kind=PrincipalType.SYSTEM, cluster=None, worker=worker_a
+    )
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_getter=MagicMock(return_value=object()),
+        authenticator=AsyncMock(
+            return_value=ProxyAuthContext(
+                is_gateway=False, principal=principal_worker_a
+            )
+        ),
+        target_authorizer=gateway_utils.authorize_proxy_request_target,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    forward.assert_not_awaited()
+    assert connection.send_error.call_args.args[0] == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('routed_by_header', 'expected_status'),
+    [
+        (True, 503),
+        (False, 502),
+    ],
+)
+async def test_missing_connection_manager_status_depends_on_model_routing(
+    monkeypatch, routed_by_header, expected_status
+):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b'POST http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+        b'Host: 10.0.0.99:40001\r\n\r\n'
+    )
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
+    header_router = AsyncMock(
+        return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+    )
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_resolver=MagicMock(return_value=(None, None)),
+        header_router=header_router,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    assert connection.send_error.call_args.args[0] == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('routed_by_header', 'expected_status'),
+    [
+        (True, 503),
+        (False, 502),
+    ],
+)
+async def test_connect_and_initial_send_errors_status_depends_on_model_routing(
+    monkeypatch, routed_by_header, expected_status
+):
+    async def _run(manager):
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b'POST http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+            b'Host: 10.0.0.99:40001\r\n\r\n'
+        )
+        reader.feed_eof()
+        connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+        monkeypatch.setattr(
+            proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+        )
+        header_router = AsyncMock(
+            return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+        )
+        proxy = HTTPSProxyServer(
+            '127.0.0.1',
+            0,
+            connection_manager_resolver=MagicMock(return_value=(uuid.uuid4(), manager)),
+            header_router=header_router,
+            allow_connect=False,
+        )
+        await proxy._handle_client(reader, MagicMock())
+        return connection.send_error.call_args.args[0]
+
+    connect_fail_manager = MagicMock(
+        connect=AsyncMock(side_effect=ConnectionError('WebSocket closed'))
+    )
+    assert await _run(connect_fail_manager) == expected_status
+
+    broken_tunnel_conn = MagicMock(
+        write=AsyncMock(side_effect=RuntimeError('socket closed')),
+        close=AsyncMock(),
+    )
+    initial_send_fail_manager = MagicMock(
+        connect=AsyncMock(return_value=broken_tunnel_conn)
+    )
+    assert await _run(initial_send_fail_manager) == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'routed_by_header'),
+    [
+        ('POST', True),
+        ('HEAD', True),
+        ('POST', False),
+    ],
+)
+async def test_upstream_eof_before_headers_returns_503_for_model_routed_requests(
+    monkeypatch, method, routed_by_header
+):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        f'{method} http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+        f'Host: 10.0.0.99:40001\r\n\r\n'.encode()
+    )
+    reader.feed_eof()
+    written = bytearray()
+
+    async def _write(data: bytes) -> None:
+        written.extend(data)
+
+    client_conn = MagicMock(
+        read=AsyncMock(return_value=b''),
+        write=AsyncMock(side_effect=_write),
+        send_error=AsyncMock(),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: client_conn
+    )
+    remote_conn = MagicMock(
+        write=AsyncMock(),
+        read=AsyncMock(return_value=b''),
+        close=AsyncMock(),
+    )
+    manager = MagicMock(connect=AsyncMock(return_value=remote_conn))
+    header_router = AsyncMock(
+        return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+    )
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_resolver=MagicMock(return_value=(uuid.uuid4(), manager)),
+        header_router=header_router,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    if routed_by_header:
+        raw = bytes(written)
+        assert raw.startswith(b'HTTP/1.1 503 Service Unavailable\r\n')
+        head, body = raw.split(b'\r\n\r\n', 1)
+        assert head
+        if method == 'HEAD':
+            assert body == b''
+        else:
+            assert body != b''
+    else:
+        assert bytes(written) == b''

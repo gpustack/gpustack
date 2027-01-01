@@ -152,6 +152,7 @@ async def test_ascend_motor_kv_events_launch_preview(
         local_path="/models/ascend",
         backend="vLLM",
         backend_version="0.30.0",
+        backend_parameters=['--chat-template="example --dp=4 --tokenizer=custom"'],
         disaggregation=DisaggregationSpec(
             mode="vllm-ascend-mooncake",
             topology="pd",
@@ -218,6 +219,7 @@ async def test_ascend_motor_kv_events_launch_preview(
 
     prefill = plan.roles["prefill"].launch_preview
     assert prefill[:2] == ["vllm", "serve"]
+    assert "--chat-template=example --dp=4 --tokenizer=custom" in prefill
     assert "--max-model-len" not in prefill
     assert _flag_value(prefill, "--disable-access-log-for-endpoints") == "/metrics"
     assert "--enable-prompt-tokens-details" in prefill
@@ -376,6 +378,39 @@ async def test_nixl_preview_commits_decode_only_mtp_despite_warning(monkeypatch)
     assert json.loads(_flag_value(roles["decode"].backend_parameters, flag)) == mtp
 
 
+@pytest.mark.parametrize("role_name", ["prefill", "decode", "router"])
+@pytest.mark.parametrize("value", ["it's", "two words"])
+def test_resolved_pd_parameters_preserve_quoted_values(role_name, value):
+    deployment = ModelCreate.model_validate(
+        {
+            "name": "nixl-pd",
+            "source": "local_path",
+            "local_path": "/models/nixl",
+            "backend": "vLLM",
+            "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+            "roles": [
+                {
+                    "name": name,
+                    "backend_parameters": (
+                        [f'--chat-template="{value}"'] if name == role_name else []
+                    ),
+                }
+                for name in ("prefill", "decode", "router")
+            ],
+        }
+    )
+    result = resolve_pd_deployment(
+        deployment,
+        {"nvidia"},
+        {},
+        {"vLLM": [_cuda_vllm_runner("0.33.0", router_version="0.1.18")]},
+    )
+    assert result.status == "satisfied", result.reasons
+    role = result.plan.roles[role_name]
+    assert f"--chat-template={value}" in role.backend_parameters
+    assert f"--chat-template={value}" in role.launch_preview
+
+
 def test_vllm_nixl_pd_and_kv_events_launch_preview():
     # Standard vLLM NIXL PD without kv_event_routing
     base = ModelCreate.model_validate(
@@ -466,6 +501,7 @@ def test_vllm_nixl_pd_and_kv_events_launch_preview():
     # Stock vLLM KV event discovery (vllm-router >= 0.1.18)
     stock_events = base.model_copy(
         update={
+            "backend_parameters": ['--chat-template="text --disable-scale-out"'],
             "disaggregation": DisaggregationSpec(
                 mode="vllm-nixl", topology="pd", features=["kv_event_routing"]
             ),
@@ -485,6 +521,7 @@ def test_vllm_nixl_pd_and_kv_events_launch_preview():
     _assert_no_templates(stock_res.plan)
     stock_prefill = stock_res.plan.roles["prefill"].launch_preview
     assert stock_prefill[:2] == ["vllm", "serve"]
+    assert "--chat-template=text --disable-scale-out" in stock_prefill
     assert "--enable-scale-out" in stock_prefill
     assert _flag_value(stock_prefill, "--prefix-caching-hash-algo") == "sha256_cbor"
     assert json.loads(_flag_value(stock_prefill, "--kv-events-config")) == {
@@ -503,7 +540,10 @@ def test_vllm_epd_launch_preview_prunes_unquoted_json_placeholders():
         meta={"input_modalities": ["image"]},
         disaggregation={"mode": "vllm-nixl", "topology": "epd"},
         roles=[
-            {"name": "encoder"},
+            {
+                "name": "encoder",
+                "backend_parameters": ['--chat-template="text --tp=4"'],
+            },
             {"name": "prefill"},
             {"name": "decode"},
             {"name": "router"},
@@ -523,6 +563,7 @@ def test_vllm_epd_launch_preview_prunes_unquoted_json_placeholders():
         "ec_connector_extra_config": {"mooncake_protocol": "rdma"},
     }
     assert _flag_value(encoder, "--tensor-parallel-size") == "1"
+    assert "--chat-template=text --tp=4" in encoder
 
     prefill = res.plan.roles["prefill"].launch_preview
     assert "--enable-mm-embeds" in prefill
@@ -583,6 +624,7 @@ def test_sglang_pd_launch_preview_for_gateway_and_native_router():
     # SGLang + NIXL + sgl-router + kv_event_routing
     nixl_draft = ModelSpecBase(
         name="sglang-nixl-kv",
+        backend_parameters=['--chat-template="text --tokenizer=custom"'],
         source="local_path",
         local_path="/models/sglang",
         backend="SGLang",
@@ -603,6 +645,9 @@ def test_sglang_pd_launch_preview_for_gateway_and_native_router():
     )
     assert nixl_res.status == "satisfied", nixl_res.reasons
     _assert_no_templates(nixl_res.plan)
+    assert "--chat-template=text --tokenizer=custom" in (
+        nixl_res.plan.roles["prefill"].launch_preview
+    )
 
     sgl_router = nixl_res.plan.roles["router"].launch_preview
     assert sgl_router[0].endswith("sgl-router")

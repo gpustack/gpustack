@@ -1,0 +1,52 @@
+otelcol.receiver.otlp "managed" {
+  grpc {
+    endpoint = "127.0.0.1:14317"
+    tls {
+      cert_file      = ${server_cert}
+      key_file       = ${server_key}
+      client_ca_file = ${ca_file}
+    }
+  }
+  http {
+    endpoint = "127.0.0.1:14318"
+    tls {
+      cert_file      = ${server_cert}
+      key_file       = ${server_key}
+      client_ca_file = ${ca_file}
+    }
+  }
+  output {
+    traces = [otelcol.exporter.otlphttp.tempo.input, otelcol.exporter.otlphttp.managed.input]
+  }
+}
+
+otelcol.exporter.otlphttp "tempo" {
+  client {
+    endpoint = ${tempo}
+    tls {
+      cert_file = ${client_cert}
+      key_file  = ${client_key}
+      ca_file   = ${ca_file}
+    }
+  }
+  sending_queue {
+    sizer      = "bytes"
+    queue_size = 16777216
+  }
+}
+
+otelcol.exporter.otlphttp "managed" {
+  traces_endpoint = "http://127.0.0.1:19318/v1/traces"
+  client {
+    endpoint    = "http://127.0.0.1:19318"
+    auth        = otelcol.auth.bearer.managed.handler
+    compression = "none"
+    timeout     = "1s"
+  }
+  sending_queue {
+    enabled = false
+  }
+  retry_on_failure {
+    enabled = false
+  }
+}

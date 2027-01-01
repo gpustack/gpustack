@@ -1,9 +1,14 @@
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+if TYPE_CHECKING:
+    from gpustack.server.db_readiness import DatabaseReadiness
+
 engine = None
+# Set on the server only, once the database is initialized.
+readiness: Optional["DatabaseReadiness"] = None
 
 
 async def get_session():

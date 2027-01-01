@@ -543,6 +543,7 @@ async def test_independent_sglang_restart_rechecks_family_after_stop(
     monkeypatch.setattr(
         controllers, 'model_spec_digest', AsyncMock(return_value=instance.spec_digest)
     )
+    monkeypatch.setattr(controllers, 'matches_model_spec', AsyncMock(return_value=True))
     monkeypatch.setattr(
         InferenceBackend,
         'one_by_fields',
@@ -912,7 +913,13 @@ async def test_delete_bound_instance_allows_current_and_stale_generation_cleanup
     )
     ctx = SimpleNamespace(
         user=SimpleNamespace(
-            kind=PrincipalType.SYSTEM if system else PrincipalType.USER
+            id=7,
+            kind=PrincipalType.SYSTEM if system else PrincipalType.USER,
+            worker=(
+                SimpleNamespace(id=instance.worker_id, cluster_id=instance.cluster_id)
+                if system
+                else None
+            ),
         )
     )
     response = Response()

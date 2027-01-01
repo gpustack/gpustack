@@ -13,9 +13,20 @@ Configuration values are applied in the following priority order (highest to low
 1. Command line arguments
 2. Environment variables
 3. Configuration file
-4. Default values
+4. Active values saved in Settings, where supported
+5. Default values
 
 This means that command line arguments will always override environment variables, and environment variables will override values in the configuration file.
+
+### General and Troubleshooting
+
+As a platform administrator, open **Settings → General & troubleshooting**. If you explicitly set any of the following options at deployment, that option takes precedence and is read-only in the UI. After removing an override, review and save any suspended value to apply it again.
+
+- **External Server URL** (`GPUSTACK_SERVER_EXTERNAL_URL`). Enter the HTTPS base URL for login callbacks and cluster access. After saving or clearing the URL, restart **all Servers**.
+- **Default container registry** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Enter a registry without a scheme, such as `registry.example.com:5000/team`. Workers receive this default when they register. Restart existing Workers to apply changes to future deployments. A registry set on the cluster takes precedence.
+- **Server log level** (`GPUSTACK_DEBUG` controls debug mode at deployment). Each Server checks for changes to the GPUStack application log level every 5 seconds. Debug mode is on for `DEBUG` and `TRACE`. Turning it off restores `INFO`. Worker logs are unaffected.
+
+Select **Check for updates** to check the GPUStack version manually. On the same page, manage update sources for the model catalog, built-in backends, community backends, built-in routers and KV cache providers.
 
 ## GPUStack Core Environment Variables
 
@@ -95,18 +106,29 @@ Set these on the server container and restart it. Empty values leave the corresp
 | Variable                            | Description                  | Default | Applies to |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Server cache TTL in seconds. | `600`   | Server     |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | TTL in seconds for post-commit-invalidated authentication caches (`UserService.get_by_id`, `APIKeyService.get_by_access_key`) on single-node servers. Multi-replica deployments continue to use `GPUSTACK_SERVER_CACHE_TTL_SECONDS`. Credential edits made directly in the database (bypassing ORM hooks) can take up to this TTL (1 hour by default) to apply on a single node. | `3600`  | Server     |
 
 ### Authentication & Security
 
 | Variable                            | Description                                                                                                                                                                              | Default | Applies to      |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Lifetime of each Web UI session token and its cookie, in minutes (1 to 525600). Active sessions can renew before expiration. | `120` | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Fernet key for credentials saved in Settings. An explicit value takes precedence over the local key. Use a key distinct from the JWT signing key. | (unset) | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Prevent administrators from changing or testing system settings while Server versions differ. Existing settings still apply. | `false` | Server |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Allowlist of CIDRs, IP addresses and DNS names that the provider endpoints dialing a caller-supplied base URL (`/get-models`, `/test-model`, `/test-decision-model`) may reach. A target is allowed only when its hostname equals or ends with one of the names (dot boundary), or every resolved address falls inside one of the CIDRs; anything else — including a non-http(s) base URL — is refused. Empty means no restriction. e.g., `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (empty) | Server          |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | Comma-separated absolute directory paths that worker `/files/*` endpoints may inspect alongside the worker's `cache_dir`. When non-empty, every `/files/*` request must resolve (following symlinks) inside one of the listed directories or `cache_dir`; relative paths, `..` segments, and filesystem roots in the list are ignored. Empty preserves existing `local_path` deployments outside `cache_dir` while still blocking worker state under `data_dir` outside `cache_dir`. e.g., `/models,/mnt/nfs/models` | (empty) | Worker          |
+
+With the embedded database, a standalone Docker Server creates `<data_dir>/system_settings_key` on first startup and reuses it on restart if no key is supplied. Back up this file separately from the database. If encrypted settings exist, a missing or damaged key must be restored from backup. GPUStack will not replace it.
+
+For Helm or an external database, supply the same persistent `GPUSTACK_SYSTEM_SETTINGS_KEY` to every Server that stores or reads credentials. For Helm, set `server.settingsKeySecretName` to a Secret containing that entry.
+
+To rotate keys, roll out `old,new` to every Server, then `new,old` to every Server. Use the actual keys separated by a comma. Only the first key encrypts new writes. Keep the old key until every group with encrypted credentials, including suspended groups, has been rewritten and verified with the new key alone. Do not enable a suspended group just to rotate its key.
 
 ### Gateway Configuration
 
 | Variable                                           | Description                                                                                                                                                                                                                | Default   | Applies to |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_UPSTREAM_SERVER_ADDRESS` | Addresses that an external gateway uses to reach the GPUStack servers. Same as [`--gateway-upstream-server-address`](cli-reference/start.md). Set it when several servers run with `--gateway-mode=external`. | (empty) | Server |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | The interval in seconds of GPUStack Server checking embedded gateway listening port                                                                                                                                        | `2`       | Server     |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | The retry count of GPUStack Server checking embedded gateway listening port                                                                                                                                                | `300`     | Server     |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | How often the server recomputes, from the database, the API keys the gateway authenticates locally. Deletions that bypass the ORM emit no event, so on a public route this is the worst-case time such a key keeps working. | `30`      | Server     |
@@ -114,6 +136,7 @@ Set these on the server container and restart it. Empty values leave the corresp
 | `GPUSTACK_GATEWAY_AUTH_MAX_CR_BYTES`               | Byte budget for the key tables and public-route rules the server writes into the gateway's auth plugin. Sized under etcd's ~1.5 MiB object limit; keys past it authenticate via the server on every request.                | `1100000` | Server     |
 | `GPUSTACK_GATEWAY_TLS_MIN_PROTOCOL_VERSION`        | Lowest TLS protocol version the gateway's HTTPS listeners accept. One of `TLSv1.0`, `TLSv1.1`, `TLSv1.2`, `TLSv1.3`; anything else is refused at startup. Empty leaves Higress on its default, which accepts TLS 1.0 and 1.1. Ignored in `incluster` mode — see below. | (empty)   | Server     |
 | `GPUSTACK_GATEWAY_TLS_MAX_PROTOCOL_VERSION`        | Highest version those listeners accept. Same values and same scope; rarely needed.                                                                                                                                         | (empty)   | Server     |
+| `GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD`  | Default upstream circuit-breaker limit (`max_connections`, `max_pending_requests`, `max_requests`) exported to embedded Higress Pilot as `DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD`. Raised from Higress's `10000` default so clusters with more than 2,000 workers (5 persistent watch streams per worker) do not hit `503 upstream_cx_overflow`. Clamped to `>= 1024`. In `incluster` mode, set `higress-core.global.defaultUpstreamConcurrencyThreshold` in Helm values instead. | `100000`  | Server     |
 
 The TLS protocol version configuration is written onto the ingress named by
 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME`, and every ingress GPUStack generates for
@@ -141,10 +164,14 @@ warning.
 
 | Variable | Description | Default | Scope |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Enable the managed trace pipeline for Settings with built-in Tempo. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Enable structured logs for the managed log pipeline in Settings. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | Disable GPUStack-managed trace export and embedded Tempo. | `false` | Server & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | External OTLP/gRPC `host:port` for trace export. Setting it replaces the default embedded Tempo receiver. | — | Server & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | External OTLP/gRPC receiver `host:port` advertised in new Worker registration commands. GPUStack ignores this setting when Server trace ingest is enabled, including with built-in Tempo. | — | Server |
 | `GPUSTACK_TRACE_QUERY_URL` | Tempo HTTP(S) base URL for querying traces in deployment details. | — | Server |
+| `GPUSTACK_TRACE_INGEST_PORT` | Internal HTTP port of the trace-ingest process for authenticated Worker uploads. Keep it on the internal network. | `30082` | Server |
+| `GPUSTACK_WORKER_TRACE_INGEST_PORT` | Port on the configured Server host for Worker trace uploads. Helm sets this for in-release Workers using bundled Tempo and the default Server URL. The override applies only to HTTP. HTTPS uploads use the configured gateway URL. | — | Worker |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | Full OTLP/HTTP logs ingest URL, such as `http://<collector-host>:4318/v1/logs`. Setting it enables structured log export. | — | Server & Worker |
 | `GPUSTACK_LOG_QUERY_URL` | Loki HTTP(S) base URL for querying exported platform logs via `GET /v2/system/logs` and the `query_system_logs` Assistant/MCP tool. See [System Health and Exported Log Queries](user-guide/observability.md#system-health-and-exported-log-queries). | — | Server |
 | `GPUSTACK_LOG_QUERY_AUTHORIZATION` | `Authorization` header value for HTTPS Loki log queries. Requires `GPUSTACK_LOG_QUERY_URL` to use `https://`. | — | Server |
@@ -272,6 +299,7 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_SCHEDULER_PAIRING_AFFINITY_MAX_SCORE`      | Max score per opposite-role member already on a candidate worker, when scaling one role of a disaggregated group out — this is what makes KV transfer stay on the host. It is a **floor**, not the weight used: the scheduler takes the larger of this value and one more than the combined ceiling of the other scorers on the chain, so that "most opposite-role siblings wins, capacity breaks the tie" holds no matter which scorers are active. `0` is read as an off switch and is never raised to the floor. | `200`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE`    | Max contribution to a member's keep-score from the opposite-role members sharing its worker, when scaling one role of a group in. It decides the victim in the ordinary case, where every surplus member is healthy and the status and offload scores tie. Keep it **below 50**, the status scorer's step between "starting" and "running" — at or above that, a starting member surrounded by peers outranks a healthy one sitting alone, and the scheduler stops deleting the already-broken member first. `0` chooses the victim by status and placement alone. | `20`    | Server     |
 | `GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS`            | How long a scaled-down group member keeps running after it leaves the router's registry. Not a process grace period: it is the time the decodes still fetching KV cache from that member need to finish, which the engine has no way to wait for on its own. `0` deletes immediately, which is what a role-less deployment does regardless. | `60`    | Server     |
+| `GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS`           | How long the successor of a static PD router may take to start before it is given up and tried again later (minimum `30`). Applies to deployments that allow autoscaling to replace their router. The previous router serves until then, and Prefill or Decode members that are to leave wait for it. The default leaves room for a first image pull. GPUs promised to another deployment are held for a few minutes only, so on nodes without the router image such a promise can lapse first; the members then stay in service. | `600`   | Server     |
 | `GPUSTACK_SCHEDULER_GATHER_BLOCKED_DWELL_SECONDS`    | How long a member of a `MustGather` group may sit unplaced before the deployment reports `gather_blocked_scale_out`. Nothing expires when it passes — it only separates "the scheduler has not run yet" from "the scheduler has run and there is nowhere inside the gather domain to put this". Every scale-up spends the first of those, so without the dwell the marker would appear on all of them. `0` reports the refusal as soon as an unplaced member exists. | `120`   | Server     |
 
 ### GPU Instance Configuration
@@ -290,9 +318,10 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Worker heartbeat interval in seconds.                                                                                           | `30`    | Worker         |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Worker status synchronization interval in seconds.                                                                              | `30`    | Worker         |
 | `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Worker startup setting for the KV transfer interface in built-in vLLM NIXL and SGLang NIXL deployments. Examples include the Linux interface `ens5f0`, the RDMA HCA port `mlx5_2:1`, and a comma-separated device list such as `ens5f0,ens6f0`. See [KV interface selection](user-guide/pd-disaggregation.md#the-kv-transfer-interface). | (empty) | Worker         |
-| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker unreachable check mode. Options: `auto`, `enabled`, `disabled`. `auto` disables check when worker count > 50.            | `auto`  | Server         |
+| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker unreachable check mode. Options: `auto`, `enabled`, `disabled`. `auto` stops checking when worker count > 50, except for workers already marked unreachable, so they can recover.            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker heartbeat grace period in seconds.                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | Model instance reschedule grace period in seconds.                                                                              | `300`   | Server         |
+| `GPUSTACK_SLEEP_HOLD_DELAY_SECONDS`                              | How long an engine that goes to sleep in a resource pool still answers requests after it was withdrawn, in seconds. The gateway follows a withdrawal within about a second and sends requests to the engine until then. A change between two models takes that much longer. `0` turns the wait off: the change is faster, but a request may then get HTTP 503. With MySQL and OceanBase, which store whole seconds, the wait can be up to one second longer. | `1.5`   | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_MAX_SIZE`                       | Maximum size of model evaluation cache.                                                                                         | `1000`  | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_TTL`                            | TTL of model evaluation cache in seconds.                                                                                       | `3600`  | Server         |
 | `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`           | Worker orphan workload cleanup grace period in seconds.                                                                         | `300`   | Worker         |
@@ -323,9 +352,10 @@ These weights and windows apply to deployments that declare roles — a prefill-
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | Disable the automatic serving command script execution. When set to `1` or `true`, the script that handles package installation and other setup tasks will not run.                                                                                                                                                         | `0`     | Model          |
 | `PYPI_PACKAGES_INSTALL`                                   | Additional PyPI packages to install in the model serving or benchmark container environment before startup. Multiple packages should be space-separated. The script uses `uv pip install` if available, otherwise `pip install`. For benchmarks, configure via the benchmark's `env` field (for example, to upgrade `transformers` or install tokenizer dependencies). | (empty) | Model & Benchmark |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | User-declared RAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                         | (empty) | Model          |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | Enable accelerator-free scheduling for standalone services that do not load model weights (`true`, `1`, `yes`, or `on`, case-insensitive). See [Non-model Workloads](#non-model-workloads). | `false` | Model |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | Optional CPU cores for non-model workloads; must be a finite, positive number. Used for container resources, not GPUStack scheduling capacity. | (empty) | Model |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | User-declared RAM requirement (in bytes) for scheduler capacity planning. With `GPUSTACK_NON_MODEL_WORKLOAD=true`, overrides the default 2 GiB scheduler reservation and container memory limit; must be an integer of at least 64 MiB (67108864 bytes). | (empty) | Model |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | User-declared VRAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                        | (empty) | Model          |
-| `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Apply Qwen3 reranker templates to the request body. See instructions in https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.                                                                                                                                                                                                    | (empty) | Model          |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Set a non-empty value such as `1` in the deployment's top-level `env` to continue the preview after model metadata evaluation errors. Catalog model specs can supply this value as a default. The preview still validates inputs and estimates resources when possible. For PD, the flag skips the early accelerator type check and skips P/D pairing checks only when no validation policy is set. Actual scheduling and startup checks still apply. | (empty) | Model          |
 | `GPUSTACK_MANUAL_DP`                                      | Added after GPUStack 2.3.1. Set to `1` to preserve manual DP across separate deployments with newer vLLM MP versions.                                                                                                                                                                                                       | `0`     | Model          |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Skips the validation that the manually selected GPU count must equal the parallelism world size (tp×pp×dp). Only takes effect when GPUs are manually selected; auto-scheduling is never affected. Use for manual single-node deployments where the parallelism parameters intentionally differ from the selected GPU count. | (empty) | Model          |
@@ -357,6 +387,64 @@ The serving command script automatically handles:
 - Installing additional PyPI packages specified in `PYPI_PACKAGES_INSTALL`
 - Supporting both `uv pip` and `pip` for package installation
 - Handling custom PyPI indices via `PIP_INDEX_URL` and `PIP_EXTRA_INDEX_URL`
+
+#### Non-model Workloads
+
+Set `GPUSTACK_NON_MODEL_WORKLOAD=true` in the deployment's environment for a
+standalone service that does not load model weights, such as a Dynamo frontend:
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+This mode skips model architecture and weight-based resource evaluation. GPUStack
+assigns no GPU and reserves no VRAM. Source file checks, downloads, and mounts still
+apply, so the service can use tokenizer files. The flag is independent of the
+backend version's framework and does not change ordinary CPU model inference.
+
+During a rolling upgrade, the scheduler places non-model workloads only on workers
+that report support for their CPU and memory settings. If none qualify, the instance
+stays pending until a compatible worker becomes available.
+
+The scheduler records resource requirements, including the GPU type selection, for
+all standalone deployments, including non-Custom backends. Each instance uses its
+recorded allocation on subsequent starts. Changing this flag, the CPU/RAM
+declarations, or the GPU type selection does not alter an existing allocation.
+This also applies when switching a non-Custom backend to Custom and restarting the
+same instance in place. New resource settings take effect when an instance is
+rescheduled or a new instance is created.
+For non-model workloads, the container memory limit uses the recorded RAM allocation.
+This preserves resource configuration only; images, commands, and other backend
+settings are not frozen. Older instances without a record retain the compatibility
+behavior. GPUStack does not create a record from their current deployment settings;
+they must be rescheduled to obtain the same resource guarantees.
+
+For non-model workloads, the scheduler reserves 2 GiB RAM by default and the container
+has a 2 GiB hard memory limit. An explicit `GPUSTACK_MODEL_RAM_CLAIM` replaces both
+values. CPU resources are declared only when `GPUSTACK_MODEL_CPU_CLAIM` is set.
+Invalid resource declarations are rejected when creating or updating a deployment.
+
+For a declared CPU value, Docker uses CPU shares (relative weight), while Kubernetes
+sets equal CPU requests and limits (a hard cap). Both runtimes enforce the memory limit;
+Docker also disables additional swap by setting the memory and memory-plus-swap
+limits to the same value. Kubernetes sets equal memory requests and limits, using
+2 GiB by default. Without a CPU declaration, the Pod has Burstable QoS. When CPU is
+declared, the Pod's QoS class also depends on the resource settings of its other
+containers; see [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/).
+
+Non-model mode only supports standalone deployments using a custom backend version
+or the **Custom** backend with an explicit image and command. Manual
+`gpu_selector.gpu_ids`, an explicit `gpu_selector.gpus_per_replica`,
+`gpu_type_selector`, `GPUSTACK_MODEL_VRAM_CLAIM`,
+`distributed_inference_across_workers=true`, and native multi-role/PD deployments
+are rejected. Disable the flag to use those settings. Container privileges and
+environment variables follow the Custom
+backend's normal behavior. Configure the image and application for CPU execution:
+containers may still access GPU devices, and Docker mirrored deployments can
+inherit the worker's device requests.
 
 ## GPUStack Runtime Environment Variables
 

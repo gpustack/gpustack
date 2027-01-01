@@ -1068,11 +1068,34 @@ def refresh_jwt_manager():
 def refresh_app(refresh_jwt_manager, monkeypatch):
     from fastapi import Response
     from gpustack.api.auth import SESSION_COOKIE_NAME
+    from gpustack.schemas.principals import PrincipalType
+
+    users = {
+        1: SimpleNamespace(
+            id=1,
+            name="alice",
+            kind=PrincipalType.USER,
+            deleted_at=None,
+            is_active=True,
+        ),
+        2: SimpleNamespace(
+            id=2,
+            name="bob",
+            kind=PrincipalType.USER,
+            deleted_at=None,
+            is_active=True,
+        ),
+    }
 
     monkeypatch.setattr(
         middlewares.RevokedSessionService,
         "is_revoked",
         AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        middlewares.UserService,
+        "get_by_id",
+        AsyncMock(side_effect=lambda user_id: users.get(user_id)),
     )
 
     app = FastAPI()
@@ -1104,7 +1127,7 @@ def refresh_app(refresh_jwt_manager, monkeypatch):
         if action == "logout":
             response.delete_cookie(key=SESSION_COOKIE_NAME)
         elif action == "login_other_user":
-            new_token = refresh_jwt_manager.create_jwt_token(username="bob")
+            new_token = refresh_jwt_manager.create_jwt_token(username="bob", user_id=2)
             response.set_cookie(key=SESSION_COOKIE_NAME, value=new_token, httponly=True)
         else:
             response.set_cookie(key="theme", value="dark")
@@ -1130,6 +1153,8 @@ def _encode_jwt(jwt_manager, payload, *, algorithm=None):
         ("other_cookie", False),
         ("fresh", False),
         ("expiring", True),
+        ("missing_uid", False),
+        ("local_admin", False),
         ("expired", False),
         ("invalid", False),
         ("wrong_algorithm", False),
@@ -1142,6 +1167,7 @@ def test_refresh_token_middleware_refreshes_only_expiring_session_cookie(
 ):
     import time as time_mod
     from gpustack.api.auth import SESSION_COOKIE_NAME
+    from gpustack.security import LOCAL_ADMIN_JWT_PURPOSE
 
     now = int(time_mod.time())
     cookies = {}
@@ -1149,31 +1175,44 @@ def test_refresh_token_middleware_refreshes_only_expiring_session_cookie(
         cookies["other"] = "value"
     elif cookie_case == "fresh":
         cookies[SESSION_COOKIE_NAME] = refresh_jwt_manager.create_jwt_token(
-            username="alice"
+            username="alice", user_id=1
         )
     elif cookie_case == "expiring":
         cookies[SESSION_COOKIE_NAME] = _encode_jwt(
+            refresh_jwt_manager, {"sub": "alice", "uid": 1, "exp": now + 5 * 60}
+        )
+    elif cookie_case == "missing_uid":
+        cookies[SESSION_COOKIE_NAME] = _encode_jwt(
             refresh_jwt_manager, {"sub": "alice", "exp": now + 5 * 60}
+        )
+    elif cookie_case == "local_admin":
+        cookies[SESSION_COOKIE_NAME] = _encode_jwt(
+            refresh_jwt_manager,
+            {
+                "sub": "alice",
+                "purpose": LOCAL_ADMIN_JWT_PURPOSE,
+                "exp": now + 5 * 60,
+            },
         )
     elif cookie_case == "expired":
         cookies[SESSION_COOKIE_NAME] = _encode_jwt(
-            refresh_jwt_manager, {"sub": "alice", "exp": now - 60}
+            refresh_jwt_manager, {"sub": "alice", "uid": 1, "exp": now - 60}
         )
     elif cookie_case == "invalid":
         cookies[SESSION_COOKIE_NAME] = "not-a-jwt"
     elif cookie_case == "wrong_algorithm":
         cookies[SESSION_COOKIE_NAME] = _encode_jwt(
             refresh_jwt_manager,
-            {"sub": "alice", "exp": now + 5 * 60},
+            {"sub": "alice", "uid": 1, "exp": now + 5 * 60},
             algorithm="HS512",
         )
     elif cookie_case == "missing_exp":
         cookies[SESSION_COOKIE_NAME] = _encode_jwt(
-            refresh_jwt_manager, {"sub": "alice"}
+            refresh_jwt_manager, {"sub": "alice", "uid": 1}
         )
     elif cookie_case == "missing_sub":
         cookies[SESSION_COOKIE_NAME] = _encode_jwt(
-            refresh_jwt_manager, {"exp": now + 5 * 60}
+            refresh_jwt_manager, {"uid": 1, "exp": now + 5 * 60}
         )
 
     client = TestClient(refresh_app, cookies=cookies)
@@ -1196,7 +1235,8 @@ def test_refresh_token_middleware_sets_secure_only_on_https(
     from gpustack.api.auth import SESSION_COOKIE_NAME
 
     token = _encode_jwt(
-        refresh_jwt_manager, {"sub": "alice", "exp": int(time_mod.time()) + 5 * 60}
+        refresh_jwt_manager,
+        {"sub": "alice", "uid": 1, "exp": int(time_mod.time()) + 5 * 60},
     )
     client = TestClient(
         refresh_app,
@@ -1218,7 +1258,8 @@ def test_refresh_token_middleware_does_not_override_endpoint_session_cookie(
     from gpustack.api.auth import SESSION_COOKIE_NAME
 
     alice_expiring = _encode_jwt(
-        refresh_jwt_manager, {"sub": "alice", "exp": int(time_mod.time()) + 5 * 60}
+        refresh_jwt_manager,
+        {"sub": "alice", "uid": 1, "exp": int(time_mod.time()) + 5 * 60},
     )
     client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: alice_expiring})
     response = client.post(f"/action/{action}")
@@ -1264,7 +1305,8 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
     )
     now = 1_800_000_000.0
     token = _encode_jwt(
-        jwt_manager, {"sub": "alice", "exp": int(now + remaining_at_entry)}
+        jwt_manager,
+        {"sub": "alice", "uid": 1, "exp": int(now + remaining_at_entry)},
     )
 
     real_decode = jwt_manager.decode_jwt_token
@@ -1289,6 +1331,21 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
         middlewares.RevokedSessionService,
         "is_revoked",
         AsyncMock(return_value=False),
+    )
+    from gpustack.schemas.principals import PrincipalType
+
+    monkeypatch.setattr(
+        middlewares.UserService,
+        "get_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=1,
+                name="alice",
+                kind=PrincipalType.USER,
+                deleted_at=None,
+                is_active=True,
+            )
+        ),
     )
 
     async def slow_endpoint(scope, receive, send):
@@ -1331,6 +1388,7 @@ def test_refresh_token_middleware_preserves_sid(refresh_app, refresh_jwt_manager
         refresh_jwt_manager,
         {
             "sub": "alice",
+            "uid": 1,
             "sid": "session-id-preserve-123",
             "exp": int(time_mod.time()) + 5 * 60,
         },
@@ -1341,6 +1399,7 @@ def test_refresh_token_middleware_preserves_sid(refresh_app, refresh_jwt_manager
     refreshed_token = response.cookies[SESSION_COOKIE_NAME]
     decoded = refresh_jwt_manager.decode_jwt_token(refreshed_token)
     assert decoded["sub"] == "alice"
+    assert decoded["uid"] == 1
     assert decoded["sid"] == "session-id-preserve-123"
 
 
@@ -1353,7 +1412,12 @@ def test_refresh_token_middleware_skips_error_responses(
 
     expiring = _encode_jwt(
         refresh_jwt_manager,
-        {"sub": "alice", "sid": "sid-err", "exp": int(time_mod.time()) + 5 * 60},
+        {
+            "sub": "alice",
+            "uid": 1,
+            "sid": "sid-err",
+            "exp": int(time_mod.time()) + 5 * 60,
+        },
     )
     client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
     response = client.get(f"/status/{status_code}")
@@ -1369,7 +1433,12 @@ def test_refresh_token_middleware_skips_unauthenticated_and_logout_paths(
 
     expiring = _encode_jwt(
         refresh_jwt_manager,
-        {"sub": "alice", "sid": "sid-pub", "exp": int(time_mod.time()) + 5 * 60},
+        {
+            "sub": "alice",
+            "uid": 1,
+            "sid": "sid-pub",
+            "exp": int(time_mod.time()) + 5 * 60,
+        },
     )
     client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
 

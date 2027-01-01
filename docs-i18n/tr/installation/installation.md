@@ -15,6 +15,7 @@ translation_status: translated
 - [Docker](https://docs.docker.com/engine/install/) kurulu olmalıdır. Docker Desktop **desteklenmez**.
 - GPUStack çalışan düğümleri için yalnızca Linux desteklenir. Windows kullanıyorsanız WSL2 kullanmayı düşünün ve Docker Desktop'ı kullanmaktan kaçının. macOS, GPUStack çalışan düğümleri için desteklenmez.
 - Donanımınız için uygun GPU sürücülerinin ve konteyner araç setlerinin kurulu olduğundan emin olun. Ayrıntılar için [Kurulum Gereksinimleri](./requirements.md)'e bakın.
+- Docker Worker konteynerlerini `--privileged` ile çalıştırın ve ana bilgisayardaki tüm GPU'ları erişime açın (`NVIDIA_VISIBLE_DEVICES=all`). Ayrıcalıksız bir Worker konteynerinde ana bilgisayar GPU'larını gizlemeyin; bir modeli belirli GPU'larla sınırlamak için dağıtım sırasında manuel GPU seçimini (`gpu_selector`) kullanın.
 
 ## GPUStack Sunucusunu Kurun { #install-gpustack-server }
 
@@ -32,6 +33,8 @@ sudo docker run -d --name gpustack \
 !!! note
 
     GPUStack v2, tüm GPU cihaz türleri için tek bir birleştirilmiş kapsayıcı görüntüsü kullanır.
+
+    GPUStack sunucu konteyneri için `--restart on-failure` yerine `--restart unless-stopped` veya `--restart always` kullanın. Yerleşik ağ geçidi anormal biçimde sonlanırsa (örneğin OOM veya `SIGKILL` nedeniyle), konteyner yine de `0` çıkış koduyla kapanabilir ve `on-failure` politikası konteyneri yeniden başlatmaz.
 
 ## Başlangıç { #startup }
 

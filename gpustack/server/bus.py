@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from sqlalchemy import inspect
 
 from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
+from gpustack.server.cache import evict_cached_all
 
 # Re-export from coordinator.base for backward compatibility
 from gpustack.server.coordinator.base import (
@@ -23,6 +24,13 @@ from gpustack.server.coordinator.models import get_model_for_topic
 
 logger = logging.getLogger(__name__)
 _MISSING = object()
+# Local telemetry topic carrying status-only Worker updates for UI watch streams
+# without waking control-plane controllers or triggering coordinator broadcasts.
+WORKER_STATUS_TOPIC = "worker_status"
+# Internal topic for synthetic ModelController wakeups (e.g. from instance,
+# route, or worker controllers) so controller triggers do not fan out empty
+# Model UPDATED frames to every worker watch stream.
+MODEL_RECONCILE_TOPIC = "model_reconcile"
 
 
 class EventCountKind(Enum):
@@ -45,6 +53,8 @@ class EventCountKind(Enum):
 
 # Re-export for backward compatibility
 __all__ = [
+    'WORKER_STATUS_TOPIC',
+    'MODEL_RECONCILE_TOPIC',
     'Event',
     'EventType',
     'EventCountKind',
@@ -205,7 +215,9 @@ class Subscriber:
             return False
         return self.event_filter is None or self.event_filter(event)
 
-    def try_enqueue_nowait(self, event: Event) -> Optional[Any]:
+    def try_enqueue_nowait(
+        self, event: Event, *, filter_passed: Optional[bool] = None
+    ) -> Optional[Any]:
         """Synchronously enqueue when the queue has room; otherwise return a
         backpressure coroutine to be awaited or spawned by the caller.
 
@@ -218,7 +230,13 @@ class Subscriber:
 
         self._bump(EventCountKind.RECEIVED, event.type)
 
-        if not self.should_enqueue(event):
+        if filter_passed is None:
+            passed = self.should_enqueue(event)
+        else:
+            passed = filter_passed and (
+                self.event_types is None or event.type in self.event_types
+            )
+        if not passed:
             self._bump(EventCountKind.FILTERED, event.type)
             return None
 
@@ -393,9 +411,15 @@ class EventBus:
         self._indexed_subscribers: Dict[str, Dict[str, Dict[Any, List[Subscriber]]]] = (
             {}
         )
+        # Lightweight synchronous callbacks notified when cross-instance
+        # coordinator events arrive for a topic (e.g. process-local cache
+        # invalidation in HA). Kept outside ``self.subscribers`` so they do not
+        # inflate subscriber metrics or enqueue backpressure.
+        self._remote_listeners: Dict[str, List[Callable[[Event], None]]] = {}
         self._coordinator = None
         self._listen_task: Optional[asyncio.Task] = None
         self._subscribed_channels: set = set()
+        self._coordinator_callbacks: Dict[str, Callable[[Event], Any]] = {}
         # Holds strong references to fire-and-forget tasks so the GC
         # doesn't reap them mid-execution (Python's create_task only
         # holds a weak reference to the task it returns).
@@ -429,8 +453,8 @@ class EventBus:
         """Start the EventBus listener."""
         if self._coordinator:
             # Register ourselves as a subscriber to coordinator
-            for topic in self.subscribers:
-                await self._subscribe_to_coordinator(topic)
+            for topic in set(self.subscribers) | set(self._remote_listeners):
+                self._subscribe_to_coordinator(topic)
             logger.info("EventBus started with coordinator")
 
     async def stop(self):
@@ -468,25 +492,116 @@ class EventBus:
             event_filter=event_filter,
             route_key=route_key,
         )
-        if topic not in self.subscribers:
-            self.subscribers[topic] = []
-            # Subscribe to coordinator if available
-            if self._coordinator:
-                self._spawn(self._subscribe_to_coordinator(topic))
+        first_subscriber = topic not in self.subscribers
+        self._register_subscriber(topic, subscriber)
+        if first_subscriber and self._coordinator:
+            self._subscribe_to_coordinator(topic)
+        return subscriber
 
-        self.subscribers[topic].append(subscriber)
-        if route_key is not None:
-            field_name, field_value = route_key
+    def _register_subscriber(self, topic: str, subscriber: Subscriber) -> None:
+        self.subscribers.setdefault(topic, []).append(subscriber)
+        if subscriber.route_key is not None:
+            field_name, field_value = subscriber.route_key
             by_field = self._indexed_subscribers.setdefault(topic, {})
             by_value = by_field.setdefault(field_name, {})
             by_value.setdefault(field_value, []).append(subscriber)
         else:
             self._wildcard_subscribers.setdefault(topic, []).append(subscriber)
-        return subscriber
 
-    async def _subscribe_to_coordinator(self, topic: str):
+    def has_distributed_coordinator(self) -> bool:
+        """Return whether a distributed cross-instance coordinator is active."""
+        return self._coordinator is not None and self._coordinator.is_distributed
+
+    def has_subscribers(self, topic: str) -> bool:
+        """Return whether ``topic`` currently has any local subscribers."""
+        return bool(self.subscribers.get(topic))
+
+    def attach_topic(self, topic: str, subscriber: Subscriber) -> None:
+        """Attach an existing subscriber to an additional topic.
+
+        When a coordinator is active (local or distributed), subscribes the
+        auxiliary topic on demand for the first local subscriber so publishes
+        routed through the coordinator reach local subscribers while replicas
+        with no active watchers incur no cross-instance traffic.
+        """
+        first_subscriber = topic not in self.subscribers
+        self._register_subscriber(topic, subscriber)
+        if first_subscriber and self._coordinator:
+            self._subscribe_to_coordinator(topic)
+
+    def add_remote_event_listener(
+        self, topic: str, callback: Callable[[Event], None]
+    ) -> None:
+        """Register a lightweight callback for cross-instance coordinator events
+        on ``topic`` without creating a queued subscriber."""
+        listeners = self._remote_listeners.setdefault(topic, [])
+        if callback not in listeners:
+            listeners.append(callback)
+        if self._coordinator and topic not in self._subscribed_channels:
+            self._subscribe_to_coordinator(topic)
+
+    def remove_remote_event_listener(
+        self, topic: str, callback: Callable[[Event], None]
+    ) -> None:
+        """Unregister a previously registered remote event listener."""
+        listeners = self._remote_listeners.get(topic)
+        if not listeners:
+            return
+        try:
+            listeners.remove(callback)
+        except ValueError:
+            return
+        if not listeners:
+            del self._remote_listeners[topic]
+            if not self.subscribers.get(topic):
+                self._unsubscribe_from_coordinator(topic)
+
+    def _notify_remote_listeners(self, topic: str, event: Event) -> None:
+        listeners = self._remote_listeners.get(topic)
+        if not listeners:
+            return
+        for callback in list(listeners):
+            try:
+                callback(event)
+            except Exception as e:
+                logger.warning(
+                    "Remote event listener failed for topic %s: %s", topic, e
+                )
+
+    def detach_topic(self, topic: str, subscriber: Subscriber) -> None:
+        """Detach a subscriber from an auxiliary topic without closing it."""
+        subs = self.subscribers.get(topic)
+        if subs is not None:
+            try:
+                subs.remove(subscriber)
+            except ValueError:
+                return
+            if not subs:
+                del self.subscribers[topic]
+                if not self._remote_listeners.get(topic):
+                    self._unsubscribe_from_coordinator(topic)
+            self._remove_from_routing_index(topic, subscriber)
+
+    def publish_local(self, topic: str, event: Event) -> None:
+        """Deliver an event strictly to local subscribers of ``topic``."""
+        if not self.subscribers.get(topic):
+            return
+        self._route_event(event, topic)
+
+    def _unsubscribe_from_coordinator(self, topic: str) -> None:
+        callback = self._coordinator_callbacks.pop(topic, None)
+        self._subscribed_channels.discard(topic)
+        if callback is not None and self._coordinator is not None:
+            try:
+                self._coordinator.unsubscribe(topic, callback)
+            except ValueError:
+                pass
+
+    def _subscribe_to_coordinator(self, topic: str) -> None:
         """Subscribe to coordinator for a topic."""
-        if topic in self._subscribed_channels:
+        if topic in self._subscribed_channels or (
+            not self.subscribers.get(topic) and not self._remote_listeners.get(topic)
+        ):
             return
 
         try:
@@ -496,10 +611,21 @@ class EventBus:
 
             # Register callback with coordinator
             self._coordinator.subscribe(topic, on_event)
+            self._coordinator_callbacks[topic] = on_event
             self._subscribed_channels.add(topic)
+            if self.has_distributed_coordinator():
+                # Register before replay can load its snapshot. A cached
+                # snapshot from before registration may omit remote writes.
+                self._evict_snapshot(topic)
             logger.debug(f"Subscribed to coordinator topic: {topic}")
         except Exception as e:
             logger.error(f"Failed to subscribe to coordinator topic {topic}: {e}")
+
+    @staticmethod
+    def _evict_snapshot(topic: str) -> None:
+        model_class = get_model_for_topic(topic)
+        if model_class is not None:
+            evict_cached_all(model_class)
 
     def _on_coordinator_event(self, event: Event, topic: str):
         """Handle event received from coordinator.
@@ -509,6 +635,10 @@ class EventBus:
         fires events from a background thread is responsible for bridging
         to the main loop itself (e.g. via loop.call_soon_threadsafe).
         """
+        if is_id_only(event.data):
+            # A change another server committed. The cache invalidation it
+            # sends as well is a message of its own and may come much later.
+            self._evict_snapshot(topic)
         try:
             self._spawn(self._process_coordinator_event(event, topic))
         except RuntimeError:
@@ -548,6 +678,8 @@ class EventBus:
         # pay for a distributed-mode optimisation.
         if self._coordinator is None or not self._coordinator.is_distributed:
             return
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
+            return
         # Unregistered topics return before the lookup in every mode.
         if get_model_for_topic(topic) is None:
             return
@@ -558,6 +690,37 @@ class EventBus:
             detector.remove(event.id)
         else:
             detector.put(event.id, event.data)
+
+    async def _process_stateless_coordinator_event(self, event: Event, topic: str):
+        """Hydrate a cross-instance event without diffing against a topic-local
+        ChangeDetector so synthetic wakeups and status telemetry never carry
+        stale ``changed_fields`` and skip DB fetches when unwatched."""
+        from gpustack.server.db import async_session
+
+        if not self.subscribers.get(topic):
+            return
+        model_class = get_model_for_topic(topic)
+        if model_class is None:
+            return
+        try:
+            async with async_session() as session:
+                obj = await model_class.one_by_id(session, event.id)
+                if obj is None:
+                    return
+            self._route_event(
+                Event(
+                    type=event.type,
+                    data=obj,
+                    changed_fields={},
+                    id=event.id,
+                ),
+                topic,
+            )
+        except Exception as e:
+            logger.error(
+                f"Failed to enrich coordinator event for {topic}: {e}. "
+                f"Skipping event to avoid sending incomplete data."
+            )
 
     async def _process_coordinator_event(self, event: Event, topic: str):
         """
@@ -586,6 +749,16 @@ class EventBus:
             logger.warning(
                 f"Skipping event for topic {topic}: no ID present, cannot fetch data."
             )
+            return
+
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
+            await self._process_stateless_coordinator_event(event, topic)
+            return
+
+        if not self.subscribers.get(topic) and self._remote_listeners.get(topic):
+            # Standby replicas with no watch subscribers on this topic still
+            # invalidate process-local caches without incurring a DB fetch.
+            self._notify_remote_listeners(topic, event)
             return
 
         try:
@@ -633,6 +806,7 @@ class EventBus:
                             f"Enriched DELETED event for topic {topic}: id={event.id}, "
                             f"using cached {type(old_obj).__name__}"
                         )
+                        self._notify_remote_listeners(topic, enriched_event)
                         self._route_event(enriched_event, topic)
                     else:
                         # No cached object, route ID-only event for DELETED
@@ -641,6 +815,7 @@ class EventBus:
                             f"Routing ID-only DELETED event for topic {topic}: id={event.id}, "
                             f"no cached object available"
                         )
+                        self._notify_remote_listeners(topic, event)
                         self._route_event(event, topic)
                     # Always remove from cache on DELETE
                     detector.remove(event.id)
@@ -651,6 +826,7 @@ class EventBus:
                     logger.debug(
                         f"Skipping event for topic {topic}: object {event.id} not found in database."
                     )
+                    self._notify_remote_listeners(topic, event)
                     return
 
                 await _enrich_coordinator_object(session, topic, obj)
@@ -674,6 +850,7 @@ class EventBus:
                     f"model={type(obj).__name__}, changed_fields={list(changed_fields.keys())}"
                 )
 
+                self._notify_remote_listeners(topic, enriched_event)
                 self._route_event(enriched_event, topic)
 
         except Exception as e:
@@ -681,12 +858,21 @@ class EventBus:
                 f"Failed to enrich coordinator event for {topic}: {e}. "
                 f"Skipping event to avoid sending incomplete data."
             )
+            self._notify_remote_listeners(topic, event)
             # Skip the event rather than sending incomplete data
             return
 
     def _deliver_to(self, subscribers: Iterable[Subscriber], event: Event) -> None:
+        filter_cache: Dict[Any, bool] = {}
         for subscriber in subscribers:
-            coro = subscriber.try_enqueue_nowait(event)
+            filter_fn = subscriber.event_filter
+            filter_passed: Optional[bool] = None
+            if filter_fn is not None and getattr(filter_fn, "_cacheable", False):
+                filter_passed = filter_cache.get(filter_fn)
+                if filter_passed is None:
+                    filter_passed = bool(filter_fn(event))
+                    filter_cache[filter_fn] = filter_passed
+            coro = subscriber.try_enqueue_nowait(event, filter_passed=filter_passed)
             if coro is not None:
                 self._spawn(coro)
 

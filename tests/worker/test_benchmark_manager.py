@@ -2,8 +2,10 @@ import json
 import time
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from gpustack_runtime.deployer import WorkloadStatus
 
 import gpustack.worker.benchmark_manager as bm
 from gpustack.schemas import benchmark as bm_schemas
@@ -2221,7 +2223,7 @@ class TestFinalizePartialAnalysis:
             f"state:{k.get('state')}"
         )
         mgr._finalize_partial_analysis = lambda _b: order.append("finalize")
-        mgr._dump_benchmark_logs_to_file = lambda _b: None
+        mgr._dump_benchmark_logs_to_file = Mock()
         mgr._stop_benchmark = lambda _b: order.append("teardown")
 
         getattr(mgr, handler)(SimpleNamespace(id=9, name="x"))
@@ -2765,6 +2767,143 @@ class TestAnUnreadablePointSaysWhy:
         assert collected.skipped_reason is None
 
 
+class TestWorkloadFailureDiagnostics:
+    """The API state and benchmark log retain a failed workload's diagnosis."""
+
+    @pytest.mark.parametrize(
+        ("workload", "message"),
+        [
+            (
+                WorkloadStatus(
+                    name="bench-7",
+                    created_at="",
+                    state=bm.WorkloadStatusStateEnum.FAILED,
+                    state_message="ErrImagePull: registry read timed out",
+                ),
+                "ErrImagePull: registry read timed out",
+            ),
+            (
+                WorkloadStatus(
+                    name="bench-7",
+                    created_at="",
+                    state=bm.WorkloadStatusStateEnum.UNHEALTHY,
+                    exits=[
+                        SimpleNamespace(
+                            name="benchmark",
+                            reason="OOMKilled",
+                            message="",
+                            exit_code=137,
+                        )
+                    ],
+                ),
+                "OOMKilled (exit code 137)",
+            ),
+            (
+                WorkloadStatus(
+                    name="bench-7",
+                    created_at="",
+                    state=bm.WorkloadStatusStateEnum.FAILED,
+                    exits=[
+                        SimpleNamespace(
+                            name="benchmark",
+                            reason="ErrImagePull",
+                            message="",
+                            exit_code=None,
+                        )
+                    ],
+                ),
+                "ErrImagePull",
+            ),
+            (
+                WorkloadStatus(
+                    name="bench-7",
+                    created_at="",
+                    state=bm.WorkloadStatusStateEnum.FAILED,
+                ),
+                "Benchmark exited or unhealthy.",
+            ),
+            (None, "Benchmark exited or unhealthy."),
+        ],
+    )
+    def test_failure_state_surfaces_the_runtime_diagnostic(
+        self, tmp_path, monkeypatch, workload, message
+    ):
+        mgr = _bare_manager(tmp_path)
+        mgr._worker_id_getter = lambda: 3
+        mgr._is_benchmark_timed_out = lambda _b: False
+        mgr._is_provisioning = lambda _b: False
+        mgr._update_benchmark_state_sync = Mock()
+        mgr._finalize_partial_analysis = Mock()
+        mgr._dump_benchmark_logs_to_file = Mock()
+        mgr._stop_benchmark = Mock()
+        benchmark = SimpleNamespace(id=7, name="bench-7", worker_id=3, run_id="run-7")
+        monkeypatch.setattr(bm, "get_workload", Mock(return_value=workload))
+
+        mgr._sync_single_benchmark_state(benchmark)
+
+        mgr._update_benchmark_state_sync.assert_called_once_with(
+            benchmark.id,
+            run_id="run-7",
+            state=bm.BenchmarkStateEnum.ERROR,
+            state_message=message,
+        )
+        mgr._stop_benchmark.assert_called_once_with(benchmark)
+
+    @pytest.mark.parametrize(
+        "logs", [None, "", b"", OSError("Kubernetes Error: Bad Request")]
+    )
+    def test_unavailable_container_logs_keep_provisioning_and_append_the_failure(
+        self, tmp_path, monkeypatch, logs
+    ):
+        mgr = _bare_manager(tmp_path)
+        mgr._benchmark_log_dir = str(tmp_path)
+        mgr._container_log_offset = {}
+        benchmark = SimpleNamespace(id=7, name="bench-7")
+        provisioned = "Using registry and preparing the benchmark\n"
+        log_path = tmp_path / "7.log"
+        log_path.write_text(provisioned)
+
+        fetch = (
+            Mock(side_effect=logs)
+            if isinstance(logs, Exception)
+            else Mock(return_value=logs)
+        )
+        monkeypatch.setattr(bm, "logs_workload", fetch)
+        mgr._update_benchmark_state_sync = Mock()
+        mgr._finalize_partial_analysis = Mock()
+        mgr._stop_benchmark = Mock()
+        message = "ErrImagePull: registry read timed out"
+
+        mgr._handle_benchmark_failure(
+            benchmark,
+            WorkloadStatus(name=benchmark.name, created_at="", state_message=message),
+        )
+
+        log = log_path.read_text()
+        assert log.startswith(provisioned)
+        assert log.splitlines()[-1] == message
+        assert log.count(message) == 1
+
+    def test_failure_state_truncates_a_long_diagnostic(self):
+        mgr = _bare_manager()
+        mgr._update_benchmark_state_sync = Mock()
+        mgr._finalize_partial_analysis = Mock()
+        mgr._dump_benchmark_logs_to_file = Mock()
+        mgr._stop_benchmark = Mock()
+        benchmark = SimpleNamespace(id=7, name="bench-7")
+        message = "ErrImagePull: " + "x" * bm.BENCHMARK_STATE_MESSAGE_MAX_LEN
+
+        mgr._handle_benchmark_failure(
+            benchmark,
+            WorkloadStatus(name=benchmark.name, created_at="", state_message=message),
+        )
+
+        reported = mgr._update_benchmark_state_sync.call_args.kwargs["state_message"]
+        assert reported.startswith("ErrImagePull: ")
+        assert reported.endswith("...")
+        assert len(reported) == bm.BENCHMARK_STATE_MESSAGE_MAX_LEN
+
+
 class TestTeardownIsIdempotent:
     """The watch replays terminal rows on every reconnect. Teardown is not
     repeatable — the row and the workload it acts on are already gone — so an
@@ -2897,7 +3036,9 @@ class TestVanishedWorkloadIsNotAutomaticallyAFailure:
         mgr._is_benchmark_timed_out = lambda _b: False
         mgr._is_provisioning = lambda _b: False
         mgr._handle_benchmark_completion = lambda b: calls.append(("complete", b.id))
-        mgr._handle_benchmark_failure = lambda b: calls.append(("fail", b.id))
+        mgr._handle_benchmark_failure = lambda b, _workload: calls.append(
+            ("fail", b.id)
+        )
         mgr._maybe_snapshot_logs = lambda _b: None
         mgr._maybe_sync_partial_metrics = lambda _b: None
         return mgr
@@ -3471,7 +3612,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
         mgr = self._mgr()
         mgr._active_benchmark_id = 255
         mgr._finalize_partial_analysis = lambda _b: None
-        mgr._dump_benchmark_logs_to_file = lambda _b: None
+        mgr._dump_benchmark_logs_to_file = Mock()
         mgr._update_benchmark_state_sync = lambda _id, **_kw: False
 
         benchmark = SimpleNamespace(id=255, name="b255", namespace=None)

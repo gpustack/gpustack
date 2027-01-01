@@ -16,7 +16,52 @@ The following upgrade instructions apply only to GPUStack v2.2.0 and later, whic
 
     If you use an external database (`server.externalDatabaseURL`), follow your database provider's backup procedure instead.
 
+!!! note
+
+    Back up the Helm values and the Secret containing `GPUSTACK_SYSTEM_SETTINGS_KEY` separately from the database.
+
+    If the current version supports Settings, first run `helm upgrade` with the current chart version, the existing values and [`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security). Wait for all Server Pods to restart in read-only mode before upgrading the version.
+
+    Keep the same key and deployment options across replicas. If a deployment option would override an unsuspended settings group, the new replica stops before becoming ready. Revert the conflicting option and retry. Keep the flag enabled throughout the upgrade. Once all Servers are upgraded, update the UI, set the flag to `false` and wait for the Server rollout to finish.
+
+    Before rolling back to a version that only supports a Loki query URL, clear the query credential in the current UI while writes are enabled. For versions without Settings, restore the required integrations in the deployment before rollback.
+
+!!! note "Verify gateway plugins after upgrading an external Higress"
+
+    This applies when an external Higress gateway fetches plugin modules from GPUStack servers over HTTP. During a rolling upgrade, if a fetch fails while old servers are still running, the gateway keeps the previous plugin until a new `WasmPlugin` spec update is pushed. Upgraded servers automatically verify the HTTP endpoints and write `spec.sha256` on each managed `WasmPlugin` once the rollout stabilizes.
+
+    Any single `WasmPlugin` in the gateway namespace that cannot be fetched — including a third-party or custom `WasmPlugin` — holds back updates for all plugins in Higress, so every `WasmPlugin` in the gateway namespace must be fetchable.
+
+    To compare the plugin digests currently loaded in Envoy (`15000/config_dump`, `EcdsConfigDump`) against the bundled digests on an upgraded server, run the first command from a workstation that has `python3` (the gateway image does not include `python3`, and `127.0.0.1:15000` is local to the gateway pod), and run the second command against an upgraded server pod. Resource names differ from manifest names (for example, `gpustack-llm-ext-auth` vs `gpustack-ext-auth`, and `gpustack-model-mapper` vs `gpustack-lb`), so compare the SHA-256 digests:
+
+    ```bash
+    kubectl exec -n higress-system <gateway-pod> -- curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    kubectl exec -n gpustack-system <gpustack-server-pod> -- python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    If the gateway keeps the previous plugin after all old servers have stopped, confirm that no old server is still running and that every `WasmPlugin` in the gateway namespace is fetchable, then patch `spec.sha256` on the affected `WasmPlugin` to the server's bundled digest (or restart the gateway pod).
+
 ## Trace Storage on Helm Upgrades
+
+With built-in Tempo, reserve TCP port `30082` in each Server Pod for Worker trace uploads. A conflict prevents Server startup. To use a different internal port, set `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` in your values file before upgrading. To disable tracing, set `tracing.enabled=false`.
 
 Built-in Tempo runs in a separate workload. When upgrading a release where Tempo ran in a Server Pod, the new Tempo workload uses its own volume. Helm leaves the old `<data_dir>/tempo` files in the Server data volume. Back up those files separately if you need to retain historical traces.
 

@@ -2,17 +2,20 @@ import asyncio
 import httpx
 import logging
 import hashlib
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
+from pydantic import TypeAdapter, ValidationError
 from gpustack import envs
 from gpustack.utils import network
 from gpustack.schemas.model_provider import (
     ANTHROPIC_API_VERSION,
+    BaseProviderConfig,
+    ClaudeConfig,
     MaskedAPIToken,
     ModelProvider,
     ModelProviderCreate,
@@ -20,6 +23,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderPublic,
     ModelProvidersPublic,
     ModelProviderListParams,
+    ProviderConfigType,
     ProviderModelsInput,
     ModelProviderTypeEnum,
     TypesafeConfig,
@@ -65,6 +69,204 @@ from openai.pagination import SyncPage
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_PROVIDER_CONFIG_ADAPTER = TypeAdapter(ProviderConfigType)
+
+
+def _normalize_destination_url(url: Optional[str]) -> Any:
+    """Normalize a URL into a canonical comparison key for credential binding.
+
+    Scheme, host (IDNA-normalized to match what httpx dials), and default ports
+    (80/443) are canonicalized so formatting-only edits remain idempotent,
+    while any change to scheme, userinfo, host, port, path (including semicolon
+    parameters), query, or fragment produces a distinct key. URLs containing
+    ASCII control characters or rejected by ``httpx.URL`` fall back to the raw
+    string so they never alias a clean URL.
+    """
+    if url is None:
+        return None
+    if any(ch in url for ch in "\t\r\n"):
+        return url
+    stripped = url.strip()
+    if not stripped:
+        return ""
+    parsed = urlsplit(stripped)
+    scheme = parsed.scheme.lower()
+    if not scheme or not parsed.hostname:
+        return stripped
+    try:
+        port = parsed.port
+    except ValueError:
+        return stripped
+    try:
+        httpx_url = httpx.URL(stripped)
+        hostname = httpx_url.raw_host.decode("ascii").lower()
+    except (httpx.InvalidURL, UnicodeDecodeError):
+        return stripped
+    if not hostname:
+        return stripped
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    return (
+        scheme,
+        parsed.username,
+        parsed.password,
+        httpx_url.userinfo,
+        hostname,
+        port,
+        parsed.path.rstrip("/"),
+        parsed.query,
+        parsed.fragment,
+    )
+
+
+def _coerce_provider_config(config: Any) -> Optional[BaseProviderConfig]:
+    if config is None:
+        return None
+    if isinstance(config, BaseProviderConfig):
+        return config
+    if isinstance(config, dict):
+        try:
+            return _PROVIDER_CONFIG_ADAPTER.validate_python(config)
+        except ValidationError:
+            return None
+    return None
+
+
+def _provider_credential_destination(
+    config: BaseProviderConfig, proxy_url: Optional[str]
+) -> Dict[str, Any]:
+    """Return the normalized outbound destination bound to a provider's tokens."""
+    chat_base, chat_uri = config.get_chat_url()
+    model_base, model_uri = config.get_model_url()
+    raw_custom_url = None
+    if isinstance(config, OpenAIConfig):
+        raw_custom_url = (
+            config.openaiCustomUrl
+            if config.openaiCustomUrl is not None
+            else f"{config.get_base_url()}/v1"
+        )
+    elif isinstance(config, ClaudeConfig):
+        raw_custom_url = (
+            config.claudeCustomUrl
+            if config.claudeCustomUrl is not None
+            else config.get_base_url()
+        )
+    return {
+        "type": config.type,
+        "base_url": _normalize_destination_url(config.get_base_url()),
+        "chat_url": (
+            _normalize_destination_url(chat_base),
+            chat_uri.rstrip("/") if isinstance(chat_uri, str) else chat_uri,
+        ),
+        "model_url": (
+            _normalize_destination_url(model_base),
+            model_uri.rstrip("/") if isinstance(model_uri, str) else model_uri,
+        ),
+        "custom_url": _normalize_destination_url(raw_custom_url),
+        "proxy_url": _normalize_destination_url(proxy_url),
+        "cloudflare_account_id": getattr(config, "cloudflareAccountId", None),
+        "extra": dict(config.model_extra or {}),
+    }
+
+
+def _assert_stored_token_destination_unchanged(
+    *,
+    stored_config: Any,
+    stored_proxy_url: Optional[str],
+    target_config: Any,
+    target_proxy_url: Optional[str],
+) -> None:
+    """Reject reusing stored masked tokens with a different endpoint or proxy.
+
+    Provider API tokens are write-only (reads return SHA-256 hashes only).
+    Binding stored tokens to the configured destination prevents a caller
+    without the plaintext secret from retargeting requests or proxying them
+    through an attacker-controlled host.
+    """
+    resolved_stored = _coerce_provider_config(stored_config)
+    resolved_target = _coerce_provider_config(target_config)
+    if resolved_stored is None or resolved_target is None:
+        raise InvalidException(
+            message=(
+                "Cannot reuse stored API tokens when changing provider type, "
+                "endpoint, or proxy URL; provide explicit API tokens instead"
+            )
+        )
+    if _provider_credential_destination(
+        resolved_stored, stored_proxy_url
+    ) != _provider_credential_destination(resolved_target, target_proxy_url):
+        raise InvalidException(
+            message=(
+                "Cannot reuse stored API tokens with a different provider type, "
+                "endpoint, or proxy URL; provide explicit API tokens instead"
+            )
+        )
+
+
+def _assert_stored_tokens_not_retargeted(
+    *,
+    stored_tokens: Optional[List[str]],
+    stored_config: Any,
+    stored_proxy_url: Optional[str],
+    incoming_tokens: Optional[List[MaskedAPIToken]],
+    target_config: Any,
+    target_proxy_url: Optional[str],
+    omitted_retains_stored: bool,
+) -> None:
+    if not stored_tokens:
+        return
+    if incoming_tokens is None:
+        retains = omitted_retains_stored
+    else:
+        retains = any(token.hash is not None for token in incoming_tokens)
+    if retains:
+        _assert_stored_token_destination_unchanged(
+            stored_config=stored_config,
+            stored_proxy_url=stored_proxy_url,
+            target_config=target_config,
+            target_proxy_url=target_proxy_url,
+        )
+
+
+def _resolve_provider_request_token(
+    provider: ModelProvider,
+    provider_id: int,
+    input: ProviderModelsInput,
+    *,
+    config: BaseProviderConfig,
+    proxy_url: Optional[str],
+    require_token: bool,
+) -> Optional[str]:
+    """Resolve the API token for a provider-scoped probe/test request.
+
+    When falling back to ``provider.api_tokens[0]``, enforce that neither the
+    provider destination nor the proxy URL differs from the stored provider.
+    """
+    if require_token:
+        if input.api_token:
+            return input.api_token
+        if not provider.api_tokens:
+            raise InvalidException(
+                message=(
+                    f"provider {provider.name} id: {provider_id} "
+                    "has no API tokens configured"
+                )
+            )
+        stored_token = provider.api_tokens[0]
+    else:
+        if input.api_token is not None:
+            return input.api_token
+        stored_token = provider.api_tokens[0] if provider.api_tokens else None
+        if not stored_token:
+            return None
+
+    _assert_stored_token_destination_unchanged(
+        stored_config=provider.config,
+        stored_proxy_url=provider.proxy_url,
+        target_config=config,
+        target_proxy_url=proxy_url,
+    )
+    return stored_token
 
 
 def _is_provider_default_endpoint(config, endpoint: Optional[str]) -> bool:
@@ -299,6 +501,15 @@ async def create_model_provider(
             not_found_message=f"provider {input.clone_from_id} to clone from not found",
         )
         existing_tokens = clone_from.api_tokens or []
+        _assert_stored_tokens_not_retargeted(
+            stored_tokens=existing_tokens,
+            stored_config=clone_from.config,
+            stored_proxy_url=clone_from.proxy_url,
+            incoming_tokens=input.api_tokens,
+            target_config=input.config,
+            target_proxy_url=input.proxy_url,
+            omitted_retains_stored=False,
+        )
     input_dict["api_tokens"] = parse_api_tokens(
         existing_tokens=existing_tokens, api_tokens=input.api_tokens or []
     )
@@ -366,6 +577,15 @@ async def update_model_provider(
     )
     if provider is None:
         raise NotFoundException(message=f"provider {id} not found")
+    _assert_stored_tokens_not_retargeted(
+        stored_tokens=provider.api_tokens,
+        stored_config=provider.config,
+        stored_proxy_url=provider.proxy_url,
+        incoming_tokens=input.api_tokens,
+        target_config=input.config,
+        target_proxy_url=input.proxy_url,
+        omitted_retains_stored=True,
+    )
     # Rename check: if the caller is changing ``name``, make sure the
     # new name doesn't collide with another provider under the same
     # owner. The composite UNIQUE on the table would catch this at
@@ -810,17 +1030,22 @@ async def get_models_from_specific_provider(
         provider,
         not_found_message=f"provider {id} not found",
     )
-    if provider.api_tokens is None or len(provider.api_tokens) == 0:
-        raise InvalidException(
-            message=f"provider {provider.name} id: {id} has no API tokens configured"
-        )
+    config = input.config or provider.config
     proxy_url = (
         input.proxy_url if 'proxy_url' in input.model_fields_set else provider.proxy_url
     )
+    api_token = _resolve_provider_request_token(
+        provider,
+        id,
+        input,
+        config=config,
+        proxy_url=proxy_url,
+        require_token=True,
+    )
     return await get_models_from_provider(
         ProviderModelsInput(
-            api_token=input.api_token or provider.api_tokens[0],
-            config=input.config or provider.config,
+            api_token=api_token,
+            config=config,
             proxy_url=proxy_url,
         )
     )
@@ -1123,19 +1348,22 @@ async def try_decision_model_with_specific_provider(
                 )
             )
         config = input.config
+    proxy_url = (
+        input.proxy_url if "proxy_url" in input.model_fields_set else provider.proxy_url
+    )
+    api_token = _resolve_provider_request_token(
+        provider,
+        id,
+        input,
+        config=config,
+        proxy_url=proxy_url,
+        require_token=False,
+    )
     return await _try_decision_model(
         config,
-        (
-            input.api_token
-            if input.api_token is not None
-            else (provider.api_tokens[0] if provider.api_tokens else None)
-        ),
+        api_token,
         input.model_name,
-        (
-            input.proxy_url
-            if "proxy_url" in input.model_fields_set
-            else provider.proxy_url
-        ),
+        proxy_url,
     )
 
 
@@ -1158,17 +1386,22 @@ async def try_model_with_specific_provider(
         provider,
         not_found_message=f"provider {id} not found",
     )
-    if provider.api_tokens is None or len(provider.api_tokens) == 0:
-        raise InvalidException(
-            message=f"provider {provider.name} id: {id} has no API tokens configured"
-        )
+    config = input.config or provider.config
     proxy_url = (
         input.proxy_url if 'proxy_url' in input.model_fields_set else provider.proxy_url
     )
+    api_token = _resolve_provider_request_token(
+        provider,
+        id,
+        input,
+        config=config,
+        proxy_url=proxy_url,
+        require_token=True,
+    )
     return await try_model_with_provider(
         TestProviderModelInput(
-            api_token=input.api_token or provider.api_tokens[0],
-            config=input.config or provider.config,
+            api_token=api_token,
+            config=config,
             proxy_url=proxy_url,
             model_name=input.model_name,
         )

@@ -211,6 +211,27 @@ def test_standalone_router_hub_tokenizer_override_needs_no_model_files(
     assert args.count('--tokenizer-path') == 1
 
 
+@pytest.mark.parametrize(
+    'kv_events, model_id, expected',
+    [
+        (False, "--model-id=it's", 'none'),
+        (True, '--model-id=two words --tokenizer-path=hub', 'tokenizer'),
+    ],
+)
+def test_standalone_router_keeps_resolved_model_id_intact(
+    monkeypatch, tmp_path, kv_events, model_id, expected
+):
+    from gpustack.utils.pd_router_launch import standalone_router_model_files
+
+    frozen = _frozen_sgl_router(kv_events=kv_events, parameters=[model_id])
+    assert standalone_router_model_files(frozen, 'router') == expected
+
+    path = str(_tokenizer_directory(tmp_path)) if expected == 'tokenizer' else None
+    _, args, _ = _start_router(monkeypatch, tmp_path, frozen, model_path=path)
+    assert model_id in args
+    assert '--tokenizer-path=hub' not in args
+
+
 def test_standalone_router_model_path_env_needs_tokenizer_files():
     from gpustack.utils.pd_router_launch import standalone_router_model_files
 

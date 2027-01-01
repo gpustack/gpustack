@@ -3,6 +3,8 @@ from collections import defaultdict
 import logging
 from typing import Dict, List
 
+from sqlalchemy.orm import load_only
+
 from gpustack import envs
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -62,7 +64,20 @@ class WorkerInstanceCleaner:
         Retain managed assignments and reschedule only legacy offline instances.
         """
         async with async_session() as session:
-            workers = await Worker.all(session)
+            workers = await Worker.all_by_fields(
+                session,
+                fields={"state": WorkerStateEnum.NOT_READY},
+                options=[
+                    load_only(
+                        Worker.id,
+                        Worker.name,
+                        Worker.cluster_id,
+                        Worker.state,
+                        Worker.heartbeat_time,
+                        Worker.maintenance,
+                    )
+                ],
+            )
             if not workers:
                 return
 

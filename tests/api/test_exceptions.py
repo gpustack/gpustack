@@ -303,7 +303,6 @@ SHORT_PASSWORD = ("Zq9!" + "k" * PASSWORD_MIN_LENGTH)[: PASSWORD_MIN_LENGTH - 1]
     [
         (UserCreate, "password"),
         (UserUpdate, "password"),
-        (UserSelfUpdate, "password"),
         (UpdatePassword, "new_password"),
     ],
 )
@@ -330,3 +329,43 @@ async def test_validation_error_response_omits_the_submitted_password(dto, field
     assert f"('body', '{field}')" in message
     assert f"at least {PASSWORD_MIN_LENGTH} characters" in message
     assert SHORT_PASSWORD not in response.text
+
+
+@pytest.mark.asyncio
+async def test_user_self_update_password_rejection_omits_submitted_password():
+    """Rejecting ``password`` on ``UserSelfUpdate`` returns 422 with guidance
+    and never echoes the submitted secret back in the response."""
+    app = FastAPI()
+    register_handlers(app)
+
+    async def update_me(body: UserSelfUpdate):
+        return {}
+
+    app.put("/v2/users/me")(update_me)
+
+    submitted_password = "SecretPassword123!"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            "/v2/users/me",
+            json={"full_name": "Alice", "password": submitted_password},
+        )
+
+    assert response.status_code == 422
+    assert "POST /auth/update-password" in response.json()["message"]
+    assert submitted_password not in response.text
+
+
+def test_a_streamed_error_that_breaks_off_is_an_http_error():
+    """Callers handle HTTPException, whatever happens to the body of the error."""
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("connection lost")
+
+    with pytest.raises(HTTPException) as error:
+        raise_if_response_error(httpx.Response(503, stream=Broken()))
+
+    assert error.value.status_code == 500
+    assert error.value.message == "connection lost"

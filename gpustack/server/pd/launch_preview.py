@@ -516,7 +516,7 @@ def _build_engine_preview(
     prefix = _engine_command_prefix(resolved, raw_run_tokens, variables)
     run_args = _clean_argument_groups(raw_run_tokens, variables)
 
-    backend_tokens = flatten_to_argv(resolved.backend_parameters or [])
+    backend_tokens = resolved.backend_parameters
     excluded_pd = (
         suppressed
         | _normalized_flag_set(backend_tokens)
@@ -572,7 +572,7 @@ def _build_router_preview(
 
     prefix = _clean_argument_groups(resolved.entrypoint or [], variables)
 
-    backend_tokens = flatten_to_argv(resolved.backend_parameters or [])
+    backend_tokens = resolved.backend_parameters
     cleaned_backend_args = _clean_argument_groups(backend_tokens, variables)
 
     # MindIE-Motor renders coordinator.json rather than taking CLI connection/peer flags.
@@ -610,7 +610,7 @@ def _build_conductor_preview(
 ) -> List[str]:
     prefix = _clean_argument_groups(resolved.entrypoint or [], variables)
     cleaned_backend_args = _clean_argument_groups(
-        flatten_to_argv(resolved.backend_parameters or []), variables
+        resolved.backend_parameters, variables
     )
     return [*prefix, *cleaned_backend_args]
 

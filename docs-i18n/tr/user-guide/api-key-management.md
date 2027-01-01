@@ -18,8 +18,8 @@ GPUStack, API anahtarlarını kullanarak kimlik doğrulamayı destekler. Her GPU
 
 5. `Access Permissions` bölümünde API anahtarının izinlerini seçin:
 
-   - **Platform Yönetimi**: Platform yönetimi uç noktalarına (kullanıcılar, modeller, çalışanlar vb.) erişim sağlar.
-   - **Model Erişimi**: Çıkarım API'lerine erişim izni verir. Seçildiğinde `All models` veya `Allowed models`'yi seçin ve `Allowed models`'i seçerseniz listeden bu API anahtarının hangi modellere erişebileceğini seçin.
+   - **Platform Yönetimi**: Platform yönetimi uç noktalarına (kullanıcılar, modeller, çalışanlar vb.) erişim sağlar. Bir API anahtarı diğer API anahtarlarını yönetirken kendi kapsamından, model listesinden, son kullanma süresinden veya istek öncelik sınıfından daha geniş yetki veremez.
+   - **Model Erişimi**: Çıkarım API'lerine erişim izni verir. **Platform Yönetimi** seçilmeden seçildiğinde `All models` veya `Allowed models`'yi seçin ve `Allowed models`'i seçerseniz listeden bu API anahtarının hangi modellere erişebileceğini seçin. Model izin listeleri **Platform Yönetimi** (veya joker `*` kapsamı) ile birleştirilemez.
 
    Hiçbir izin seçilmezse API anahtarının erişim izni yoktur.
 6. `Save` düğmesine tıklayın.
@@ -48,7 +48,7 @@ GPUStack, API anahtarlarını kullanarak kimlik doğrulamayı destekler. Her GPU
 5. `Access Permissions` bölümünde seçilen izinleri ayarlayın:
 
    - **Platform Yönetimi**: Platform yönetimi uç noktalarına (kullanıcılar, modeller, çalışanlar vb.) erişim sağlar.
-   - **Model Erişimi**: Çıkarım API'lerine erişim izni verir. Seçildiğinde `All models` veya `Allowed models`'yi seçin ve `Allowed models`'i seçerseniz listeden bu API anahtarının hangi modellere erişebileceğini seçin.
+   - **Model Erişimi**: Çıkarım API'lerine erişim izni verir. **Platform Yönetimi** seçilmeden seçildiğinde `All models` veya `Allowed models`'yi seçin ve `Allowed models`'i seçerseniz listeden bu API anahtarının hangi modellere erişebileceğini seçin.
 
 6. `Save` düğmesine tıklayın.
 

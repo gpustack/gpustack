@@ -210,3 +210,31 @@ async def test_a_worker_that_publishes_nothing_is_dialled_exactly_as_before(
     host, _, _ = await _router_dial(None, _instance(worker_ip="192.168.50.15"))
 
     assert host == "192.168.50.15"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_id", "worker_ip", "worker_obj"),
+    [
+        (None, "127.0.0.1", None),
+        (None, "169.254.169.254", None),
+        (1, "10.0.0.37", _worker(ip="10.0.0.37", advertise_address="127.0.0.1")),
+        (
+            1,
+            "10.0.0.37",
+            _worker(ip="10.0.0.37", advertise_address="127.0.0.1:15000/config_dump#"),
+        ),
+        (1, "10.0.0.37", _worker(ip="10.0.0.37", advertise_address="localhost")),
+        (1, "127.0.0.1", None),
+    ],
+)
+async def test_router_dial_rejects_disallowed_hosts_and_fallbacks(
+    load_worker, worker_id, worker_ip, worker_obj
+):
+    load_worker(worker_obj)
+
+    host, proxy, token = await _router_dial(
+        None, _instance(worker_id=worker_id, worker_ip=worker_ip)
+    )
+
+    assert (host, proxy, token) == (None, None, None)

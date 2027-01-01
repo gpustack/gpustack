@@ -16,28 +16,57 @@ from sqlalchemy.dialects import mysql, postgresql
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.k8s.manifest_template import TemplateConfig
-from gpustack.routes import clusters
+from gpustack.routes import clusters, me_orgs
 from gpustack.schemas.clusters import (
     Cluster,
     ClusterProvider,
     ImageCredential,
     K8sOptions,
+    OperatorOptions,
     build_data_dir_mount,
 )
 from gpustack.schemas.config import PredefinedConfigNoDefaults
-from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import get_session
 
 
 def _context(scope):
+    if scope == "system":
+        return TenantContext(
+            user=SimpleNamespace(id=501, kind=PrincipalType.SYSTEM),
+            is_platform_admin=False,
+            current_principal_id=101,
+            org_role=OrgRole.OWNER,
+            scoped_cluster_id=1,
+            scoped_cluster_owner_id=101,
+        )
+    if scope == "admin_all":
+        return TenantContext(
+            user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+            is_platform_admin=True,
+            current_principal_id=None,
+            org_role=None,
+        )
+    if scope == "admin_other_org":
+        return TenantContext(
+            user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+            is_platform_admin=True,
+            current_principal_id=202,
+            org_role=OrgRole.OWNER,
+            accessible_cluster_ids={1},
+        )
     return TenantContext(
-        user=SimpleNamespace(kind=PrincipalType.USER),
+        user=SimpleNamespace(id=10, kind=PrincipalType.USER),
         is_platform_admin=scope == "admin",
         current_principal_id=202 if scope == "shared" else 101,
-        org_role=OrgRole.OWNER if scope == "owner" else OrgRole.MEMBER,
+        org_role=OrgRole.OWNER if scope in ("owner", "shared") else OrgRole.MEMBER,
         accessible_cluster_ids={1} if scope == "shared" else set(),
     )
+
+
+def _can_view_deployment_options(scope: str) -> bool:
+    return scope in ("owner", "admin", "admin_all")
 
 
 @pytest.fixture
@@ -64,6 +93,25 @@ def cluster():
                 )
                 for i in (1, 2)
             ],
+            helm_values={
+                "global": {
+                    "imagePullSecret": {
+                        "credentials": {
+                            "username": "ci-bot",
+                            "password": "owner-only-helm-pass",
+                        }
+                    }
+                },
+                "worker": {
+                    "extraEnv": [{"name": "HF_TOKEN", "value": "owner-only-hf-token"}]
+                },
+            },
+            operator=OperatorOptions(
+                env={
+                    "S3_SECRET_ACCESS_KEY": "owner-only-s3-secret",
+                    "HTTPS_PROXY": "http://proxyuser:owner-only-proxy@proxy.example:3128",
+                }
+            ),
         ),
     )
 
@@ -91,13 +139,14 @@ def client(monkeypatch, cluster):
     app = FastAPI()
     register_handlers(app)
     app.include_router(clusters.router, prefix="/v2/clusters")
+    app.include_router(me_orgs.router, prefix="/v2/users/me")
     app.dependency_overrides[get_session] = lambda: session
     app.dependency_overrides[get_tenant_context] = lambda: _context("admin")
     with TestClient(app) as client:
         yield client
 
 
-def _assert_masked(data):
+def _assert_masked(data, *, can_view_deployment_options: bool = False):
     assert data["worker_config"]["huggingface_token"] == "**********"
     assert data["worker_config"]["debug"] is False
     credentials = data["k8s_options"]["imageCredentials"]
@@ -106,22 +155,57 @@ def _assert_masked(data):
         "registry-1.example",
         "registry-2.example",
     ]
-    assert "private-" not in json.dumps(data)
+    serialized = json.dumps(data)
+    assert "private-" not in serialized
+    if can_view_deployment_options:
+        assert (
+            data["k8s_options"]["helmValues"]["global"]["imagePullSecret"][
+                "credentials"
+            ]["password"]
+            == "owner-only-helm-pass"
+        )
+        assert (
+            data["k8s_options"]["operator"]["env"]["S3_SECRET_ACCESS_KEY"]
+            == "owner-only-s3-secret"
+        )
+    else:
+        assert data["k8s_options"].get("helmValues") is None
+        assert data["k8s_options"].get("operator") is None
+        assert "owner-only-" not in serialized
 
 
-@pytest.mark.parametrize("scope", ["member", "shared", "owner", "admin"])
+@pytest.mark.parametrize(
+    "scope",
+    ["member", "shared", "system", "admin_other_org", "owner", "admin", "admin_all"],
+)
 @pytest.mark.parametrize("path", ["", "?page=0", "/1"])
 def test_cluster_reads_mask_credentials(client, cluster, scope, path):
     client.app.dependency_overrides[get_tenant_context] = lambda: _context(scope)
     response = client.get(f"/v2/clusters{path}")
     assert response.status_code == 200
     data = response.json()
-    _assert_masked(data if path == "/1" else data["items"][0])
+    _assert_masked(
+        data if path == "/1" else data["items"][0],
+        can_view_deployment_options=_can_view_deployment_options(scope),
+    )
     assert cluster.worker_config.huggingface_token == "private-hf-token"
     assert cluster.k8s_options.image_credentials[0].password == "private-password-1"
+    assert (
+        cluster.k8s_options.helm_values["global"]["imagePullSecret"]["credentials"][
+            "password"
+        ]
+        == "owner-only-helm-pass"
+    )
+    assert (
+        cluster.k8s_options.operator.env["S3_SECRET_ACCESS_KEY"]
+        == "owner-only-s3-secret"
+    )
 
 
-@pytest.mark.parametrize("scope", ["member", "shared", "owner", "admin"])
+@pytest.mark.parametrize(
+    "scope",
+    ["member", "shared", "system", "admin_other_org", "owner", "admin", "admin_all"],
+)
 @pytest.mark.parametrize("local_history", [False, True])
 def test_cluster_watch_masks_data_and_omits_secret_history(
     monkeypatch, client, cluster, scope, local_history
@@ -151,12 +235,171 @@ def test_cluster_watch_masks_data_and_omits_secret_history(
     response = client.get("/v2/clusters?watch=true")
     assert response.status_code == 200
     assert "private-" not in response.text
+    can_view = _can_view_deployment_options(scope)
+    if not can_view:
+        assert "owner-only-" not in response.text
     frames = [json.loads(line) for line in response.text.splitlines() if line]
     assert len(frames) == 3
     for frame in frames:
-        _assert_masked(frame["data"])
+        _assert_masked(frame["data"], can_view_deployment_options=can_view)
         assert frame["changed_fields"] == {"name": ["old-name", cluster.name]}
     assert jsonable_encoder(changes) == original
+
+
+def test_cluster_watch_does_not_share_manager_frame_cache_with_non_managers(
+    monkeypatch, client, cluster
+):
+    shared_event = Event(
+        type=EventType.UPDATED,
+        data=cluster,
+        changed_fields={"name": ("old-name", cluster.name)},
+    )
+
+    async def subscribe(**kwargs):
+        yield shared_event
+
+    monkeypatch.setattr(Cluster, "subscribe", subscribe)
+
+    client.app.dependency_overrides[get_tenant_context] = lambda: _context("owner")
+    owner_response = client.get("/v2/clusters?watch=true")
+    assert owner_response.status_code == 200
+    owner_frame = json.loads(owner_response.text.splitlines()[0])
+    _assert_masked(owner_frame["data"], can_view_deployment_options=True)
+
+    for scope in ("member", "shared", "system"):
+        client.app.dependency_overrides[get_tenant_context] = lambda s=scope: _context(
+            s
+        )
+        reader_response = client.get("/v2/clusters?watch=true")
+        assert reader_response.status_code == 200
+        assert "owner-only-" not in reader_response.text
+        reader_frame = json.loads(reader_response.text.splitlines()[0])
+        _assert_masked(reader_frame["data"], can_view_deployment_options=False)
+
+
+@pytest.mark.parametrize("scope", ["member", "admin_all"])
+def test_cluster_watch_fails_closed_on_malformed_dict_payload(
+    monkeypatch, client, caplog, scope
+):
+    malformed = {
+        "id": 1,
+        "owner_principal_id": 101,
+        # Missing required fields (e.g. name, created_at) so ClusterPublic
+        # validation fails; transform must drop CREATED/UPDATED and emit an
+        # ID-only DELETED tombstone without leaking credentials.
+        "worker_config": {"huggingface_token": "private-raw-hf"},
+        "k8s_options": {
+            "helmValues": {"secret": "owner-only-raw-helm"},
+            "operator": {"env": {"TOKEN": "owner-only-raw-op"}},
+        },
+    }
+
+    async def subscribe(**kwargs):
+        for event_type in (EventType.CREATED, EventType.UPDATED, EventType.DELETED):
+            yield Event(type=event_type, data=dict(malformed), id=1)
+
+    monkeypatch.setattr(Cluster, "subscribe", subscribe)
+    client.app.dependency_overrides[get_tenant_context] = lambda: _context(scope)
+
+    with caplog.at_level("WARNING"):
+        response = client.get("/v2/clusters?watch=true")
+    assert response.status_code == 200
+    assert "private-" not in response.text
+    assert "owner-only-" not in response.text
+    assert "private-" not in caplog.text
+    assert "owner-only-" not in caplog.text
+    frames = [json.loads(line) for line in response.text.splitlines() if line]
+    assert len(frames) == 1
+    assert frames[0]["type"] == EventType.DELETED.value
+    assert frames[0]["data"] == {"id": 1}
+
+
+@pytest.mark.parametrize("path", ["", "?page=0"])
+def test_mixed_cluster_list_strips_only_non_manageable_clusters(
+    monkeypatch, client, cluster, path
+):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    granted_cluster = Cluster(
+        id=2,
+        name="granted-cluster",
+        provider=ClusterProvider.Kubernetes,
+        owner_principal_id=202,
+        created_at=now,
+        updated_at=now,
+        worker_config=PredefinedConfigNoDefaults(
+            huggingface_token="private-other-hf", debug=False
+        ),
+        k8s_options=K8sOptions(
+            volume_mounts=[build_data_dir_mount()],
+            image_credentials=[
+                ImageCredential(
+                    registry=f"registry-{i}.example",
+                    username="user",
+                    password=f"private-other-password-{i}",
+                )
+                for i in (1, 2)
+            ],
+            helm_values={"secret": "owner-only-other-org-helm"},
+            operator=OperatorOptions(env={"TOKEN": "owner-only-other-org-op"}),
+        ),
+    )
+    monkeypatch.setattr(
+        Cluster, "all_by_fields", AsyncMock(return_value=[cluster, granted_cluster])
+    )
+    owner_ctx = TenantContext(
+        user=SimpleNamespace(id=10, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=101,
+        org_role=OrgRole.OWNER,
+        accessible_cluster_ids={2},
+    )
+    client.app.dependency_overrides[get_tenant_context] = lambda: owner_ctx
+
+    response = client.get(f"/v2/clusters{path}")
+    assert response.status_code == 200
+    items = {item["id"]: item for item in response.json()["items"]}
+    _assert_masked(items[1], can_view_deployment_options=True)
+    _assert_masked(items[2], can_view_deployment_options=False)
+    assert granted_cluster.k8s_options.helm_values == {
+        "secret": "owner-only-other-org-helm"
+    }
+    assert granted_cluster.k8s_options.operator.env == {
+        "TOKEN": "owner-only-other-org-op"
+    }
+
+
+@pytest.mark.parametrize(
+    "scope", ["member", "shared", "owner", "admin_other_org", "admin_all"]
+)
+def test_me_org_clusters_strip_deployment_options_for_non_managers(
+    monkeypatch, client, cluster, scope
+):
+    org_id = 202 if scope in ("shared", "admin_other_org") else 101
+    org = Principal(id=org_id, name=f"org-{org_id}", kind=PrincipalType.ORG)
+    monkeypatch.setattr(me_orgs.Principal, "one_by_id", AsyncMock(return_value=org))
+    monkeypatch.setattr(
+        me_orgs, "get_authenticated_principal_id", AsyncMock(return_value=999)
+    )
+
+    group_result = MagicMock()
+    group_result.all.return_value = []
+    access_result = MagicMock()
+    access_result.all.return_value = [cluster.id]
+    cluster_result = MagicMock()
+    cluster_result.all.return_value = [cluster]
+    session = AsyncMock()
+    session.exec = AsyncMock(side_effect=[group_result, access_result, cluster_result])
+
+    client.app.dependency_overrides[get_session] = lambda: session
+    client.app.dependency_overrides[get_tenant_context] = lambda: _context(scope)
+
+    response = client.get(f"/v2/users/me/organizations/{org_id}/clusters")
+    assert response.status_code == 200, response.text
+    items = response.json()
+    assert len(items) == 1
+    _assert_masked(
+        items[0], can_view_deployment_options=_can_view_deployment_options(scope)
+    )
 
 
 def _update_payload(cluster):
@@ -208,6 +451,16 @@ def test_read_edit_write_round_trip_matches_credentials_by_identity(client, clus
         "private-password-2",
         "private-password-1",
     ]
+    assert (
+        cluster.k8s_options.helm_values["global"]["imagePullSecret"]["credentials"][
+            "password"
+        ]
+        == "owner-only-helm-pass"
+    )
+    assert (
+        cluster.k8s_options.operator.env["S3_SECRET_ACCESS_KEY"]
+        == "owner-only-s3-secret"
+    )
 
 
 @pytest.mark.parametrize("field", ["registry", "username"])
@@ -322,7 +575,7 @@ def test_create_masks_response_and_refuses_unresolved_masks(
         create_record.assert_not_awaited()
         return
     assert response.status_code == 200, response.text
-    _assert_masked(response.json())
+    _assert_masked(response.json(), can_view_deployment_options=True)
     stored = create_record.call_args.args[1]
     assert stored.worker_config.huggingface_token == "private-hf-token"
     assert stored.k8s_options.image_credentials[0].password == "private-password-1"

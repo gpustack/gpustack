@@ -14,6 +14,7 @@ from gpustack.api.auth import (
 from gpustack.api import middlewares
 from gpustack.config.config import Config
 from gpustack.routes import auth
+from gpustack.schemas.principals import PrincipalType
 from gpustack.server import app as server_app
 from gpustack.server.db import get_session
 
@@ -21,9 +22,23 @@ from gpustack.server.db import get_session
 def _build_session_app(monkeypatch, tmp_path, expire_minutes: int = 5):
     monkeypatch.setattr(server_app.ui, "register", lambda _: None)
     monkeypatch.setattr(server_app, "patch_docs", lambda *_: None)
-    monkeypatch.setattr(
-        auth, "authenticate_user", AsyncMock(return_value=SimpleNamespace(name="admin"))
-    )
+    users = {
+        1: SimpleNamespace(
+            id=1,
+            name="admin",
+            kind=PrincipalType.USER,
+            is_active=True,
+            deleted_at=None,
+        ),
+        2: SimpleNamespace(
+            id=2,
+            name="sso-user",
+            kind=PrincipalType.USER,
+            is_active=True,
+            deleted_at=None,
+        ),
+    }
+    monkeypatch.setattr(auth, "authenticate_user", AsyncMock(return_value=users[1]))
     monkeypatch.setattr(
         auth.RevokedSessionService,
         "revoke",
@@ -33,6 +48,11 @@ def _build_session_app(monkeypatch, tmp_path, expire_minutes: int = 5):
         middlewares.RevokedSessionService,
         "is_revoked",
         AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        middlewares.UserService,
+        "get_by_id",
+        AsyncMock(side_effect=lambda user_id: users.get(user_id)),
     )
     cfg = Config(
         data_dir=str(tmp_path),
@@ -74,6 +94,7 @@ def test_session_timeout_applies_to_login_and_refresh_without_undoing_logout(
         token = response.cookies[SESSION_COOKIE_NAME]
         payload = app.state.jwt_manager.decode_jwt_token(token)
         assert payload["sub"] == "admin"
+        assert payload["uid"] == 1
         assert started_at + 300 <= payload["exp"] <= int(time.time()) + 300
 
     with TestClient(app, base_url="https://localhost") as client:
@@ -112,7 +133,7 @@ def test_session_refresh_slides_companion_sso_cookies_and_respects_logout(
 ):
     app = _build_session_app(monkeypatch, tmp_path, expire_minutes=5)
     # Issue a token already inside the 150-second renewal window.
-    expiring_token = app.state.jwt_manager.create_jwt_token("sso-user")
+    expiring_token = app.state.jwt_manager.create_jwt_token("sso-user", user_id=2)
     payload = app.state.jwt_manager.decode_jwt_token(expiring_token)
     real_time = time.time
     monkeypatch.setattr(middlewares.time, "time", lambda: payload["exp"] - 60)

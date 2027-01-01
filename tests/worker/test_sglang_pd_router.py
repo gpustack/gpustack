@@ -7,7 +7,7 @@ from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
 from gpustack.server.pd.recipe_features import apply_pd_recipe_features
 from gpustack.worker.backends.base import _refuse_unrendered_router
 from gpustack.worker.pd_injection import PDInjectionError
-from gpustack.worker.pd_router import PeerAddress, render_router
+from gpustack.worker.pd_router import PeerAddress, group_peer_addresses, render_router
 from gpustack.worker.sglang_pd_router import (
     SGLangPeerNotReady,
     TOKENIZER_TEMPLATE,
@@ -158,6 +158,78 @@ def test_sglang_events_router_verifies_the_prefillers_publisher(publisher_port):
         else:
             with pytest.raises(SGLangPeerNotReady, match='KV Events publisher'):
                 validate_sglang_peer_readiness(peers, client, require_kv_events=True)
+
+
+@pytest.mark.parametrize(
+    'dp,attention,advertised,count,valid',
+    [
+        (2, 1, 2, 2, True),
+        (1, 2, 2, 2, True),
+        (2, None, 2, 2, True),
+        (None, 2, 2, 2, True),
+        (None, None, 1, 1, True),
+        (None, None, 2, 2, False),
+        (1, 1, None, 1, False),
+        (False, 2, 2, 2, False),
+        (2, 0, 2, 2, False),
+        (2, 1, 2, 1, False),
+        (1, 2, 1, 2, False),
+        (1, 1, 2, 2, False),
+        (1, 2, 1, 1, False),
+        (0, 1, 0, 0, False),
+        (1, '2', 2, 2, False),
+    ],
+)
+def test_sglang_kv_events_ranks_match_reserved_band(
+    dp, attention, advertised, count, valid
+):
+    from gpustack.schemas.models import PortBand
+
+    instance = SimpleNamespace(
+        group_id='g',
+        worker_id=1,
+        role='prefill',
+        state='running',
+        port=31001,
+        named_ports={
+            'bootstrap': PortBand(base=19000),
+            'kv_events': PortBand(base=18801, count=count),
+        },
+    )
+    peers = group_peer_addresses([instance], 'g', {1: '127.0.0.1'})
+    peers['decode'] = _peers()['decode']
+    assert len(render_sglang_worker_urls(peers)) == 3
+
+    def handle(request):
+        if request.url.path == '/health':
+            return httpx.Response(200)
+        if request.url.port == 31002:
+            return httpx.Response(200, json={'disaggregation_mode': 'decode'})
+        return httpx.Response(
+            200,
+            json={
+                'disaggregation_mode': 'prefill',
+                'disaggregation_bootstrap_port': 19000,
+                'dp_size': dp,
+                'attn_dp_size': attention,
+                'kv_events': {
+                    'publisher': 'zmq',
+                    'endpoint_host': '*',
+                    'endpoint_port_base': 18801,
+                    'block_size': 128,
+                    'dp_size': advertised,
+                    'topic': '',
+                },
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        if valid:
+            validate_sglang_peer_readiness(peers, client, require_kv_events=True)
+        else:
+            with pytest.raises(SGLangPeerNotReady, match='KV Events publisher'):
+                validate_sglang_peer_readiness(peers, client, require_kv_events=True)
+            validate_sglang_peer_readiness(peers, client)
 
 
 def test_late_native_sglang_tokenizer_uses_the_deployment_artifact(tmp_path):

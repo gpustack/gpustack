@@ -27,7 +27,12 @@ def test_observability_image_pins_stay_in_sync():
     tempo_template = (
         REPO_ROOT / "charts" / "gpustack-chart" / "templates" / "tempo.yaml"
     ).read_text()
-    assert f"gpustack/mirrored-alloy:{images.alloy_version}" in alloy_template
+    helpers = (
+        REPO_ROOT / "charts" / "gpustack-chart" / "templates" / "_helper.tpl"
+    ).read_text()
+    assert f"gpustack/mirrored-alloy:{images.alloy_version}" in helpers
+    assert 'include "gpustack.alloyImage"' in alloy_template
+    assert 'include "gpustack.alloyImage"' in helpers
     assert f"gpustack/mirrored-tempo:{images.tempo_version}" in tempo_template
 
 

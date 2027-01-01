@@ -22,7 +22,12 @@ from gpustack.monitoring.benchmark_payload import (
     decode_payload,
     encode_payload,
 )
-from gpustack.monitoring.histogram_bounds import QUANTILES
+from gpustack.monitoring.histogram_bounds import (
+    FIRST_BUCKET_UNRESOLVED,
+    QUANTILE_OUT_OF_RANGE,
+    QUANTILES,
+    refresh_bound_reason,
+)
 from gpustack.monitoring.time_range import MonitoringInterval
 from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS, Benchmark
 from gpustack.schemas.benchmark_monitoring import (
@@ -64,30 +69,29 @@ def _series_key(line):
     return line.statistic, tuple(sorted(line.dimensions.model_dump().items()))
 
 
-def _has_observation(metric):
-    return any(
-        summary.value is not None or summary.lower_bound is not None
-        for summary in metric.summaries
-    ) or any(
-        line.lower_bounds or any(value is not None for _, value in line.points)
-        for line in metric.series
-    )
-
-
 def _merge_line(current, previous, start, end):
-    """Use fresh observations while retaining durable values at missing ticks."""
+    """Use fresh observations while retaining durable values at missing ticks.
+
+    A fresh bound is an observation: it replaces a saved value at the same tick.
+    """
     samples = dict(previous.points) if previous else {}
-    bounds = dict(previous.lower_bounds or []) if previous else {}
+    lower = dict(previous.lower_bounds or []) if previous else {}
+    upper = dict(previous.upper_bounds or []) if previous else {}
+    censored = current.censored
     for at, value in current.points:
-        if value is not None or samples.get(at) is None:
+        if value is not None or at in censored or samples.get(at) is None:
             samples[at] = value
     for at, bound in current.lower_bounds or []:
-        bounds[at] = max(bound, bounds.get(at, bound))
+        lower[at] = max(bound, lower.get(at, bound))
+        upper.pop(at, None)
+    for at, bound in current.upper_bounds or []:
+        upper[at] = bound
+        lower.pop(at, None)
     line = current.model_copy()
     line.points = sorted((at, v) for at, v in samples.items() if start <= at < end)
-    line.lower_bounds = [
-        (at, bounds[at]) for at, v in line.points if v is None and at in bounds
-    ] or None
+    gaps = [at for at, v in line.points if v is None]
+    line.lower_bounds = [(at, lower[at]) for at in gaps if at in lower] or None
+    line.upper_bounds = [(at, upper[at]) for at in gaps if at in upper] or None
     return line
 
 
@@ -103,9 +107,22 @@ def _unbounded_percentile_gaps(metric):
             )
 
 
+def _retains_unbounded_censoring(metric, previous):
+    """Whether gaps come from a payload that censored without recording bounds."""
+    return (
+        previous is not None
+        and previous.reason == FIRST_BUCKET_UNRESOLVED
+        and not previous.has_upper_bounds
+        and not set(_unbounded_percentile_gaps(previous)).isdisjoint(
+            _unbounded_percentile_gaps(metric)
+        )
+    )
+
+
 def _retains_percentile_values(current, previous, start, end):
     updated = {
-        _series_key(line): {at for at, value in line.points if value is not None}
+        _series_key(line): line.censored
+        | {at for at, value in line.points if value is not None}
         for line in current.series
         if line.statistic in QUANTILES
     }
@@ -138,29 +155,35 @@ def _merge_metric(current, previous, start, end, *, same_window, summary_only):
         summaries = {_series_key(s): s for s in current.summaries}
         for saved in previous.summaries:
             latest = summaries.get(_series_key(saved))
-            if latest is None or latest.value is None and latest.lower_bound is None:
+            if latest is None or not latest.observed:
                 summaries[_series_key(saved)] = saved
         metric.summaries = list(summaries.values())
-    if metric.status in ('query_error', 'no_data') and _has_observation(metric):
+    if metric.status in ('query_error', 'no_data') and metric.observed:
         if previous and previous.status in ('available', 'stale', 'no_observations'):
             metric.status, metric.reason = previous.status, previous.reason
     if (
         previous
         and previous.reason in ('histogram_bounds_unavailable', 'query_failed')
-        and (summary_only or metric.reason in (None, 'no_samples', 'zero_observations'))
+        and (
+            summary_only
+            or metric.reason
+            in (
+                None,
+                'no_samples',
+                'zero_observations',
+                FIRST_BUCKET_UNRESOLVED,
+                QUANTILE_OUT_OF_RANGE,
+            )
+        )
         and _retains_percentile_values(current, previous, start, end)
     ):
-        # Validation applies to the window of each retained rolling percentile.
+        # Validation applies to the window of each retained rolling percentile, so
+        # a fresh bound does not vouch for the values it leaves in place.
         metric.reason = previous.reason
-    elif (
-        metric.reason is None
-        and previous
-        and previous.reason == 'histogram_first_bucket_unresolved'
-        and not set(_unbounded_percentile_gaps(previous)).isdisjoint(
-            _unbounded_percentile_gaps(metric)
-        )
-    ):
-        metric.reason = previous.reason
+    elif not metric.has_upper_bounds and _retains_unbounded_censoring(metric, previous):
+        metric.reason = metric.reason or previous.reason
+    else:
+        refresh_bound_reason(metric)
     return metric
 
 
@@ -206,7 +229,7 @@ def _capture_incomplete(response):
 
 
 def _scope_has_data(response):
-    return any(_has_observation(metric) for metric in response.metrics.values())
+    return any(metric.observed for metric in response.metrics.values())
 
 
 def _expected_samples(start, end, step):
@@ -230,8 +253,7 @@ def _data_partial(response):
         or (
             metric.status in ('available', 'stale')
             and any(
-                sum(v is not None for _, v in line.points)
-                + len(line.lower_bounds or [])
+                sum(v is not None for _, v in line.points) + len(line.censored)
                 < expected
                 for line in metric.series
             )
@@ -855,12 +877,13 @@ class BenchmarkMonitoringArchiver:
                     line.lower_bounds = [
                         (t, v) for t, v in line.lower_bounds if t < cutoff
                     ]
+                if line.upper_bounds:
+                    line.upper_bounds = [
+                        (t, v) for t, v in line.upper_bounds if t < cutoff
+                    ]
             for summary in metric.summaries:
-                summary.value, summary.lower_bound, summary.sample_count = (
-                    None,
-                    None,
-                    None,
-                )
+                summary.value = summary.sample_count = None
+                summary.lower_bound = summary.upper_bound = None
             if metric.status not in ('unsupported', 'not_applicable', 'query_error'):
                 metric.reason = 'historical_association_changed'
                 metric.status = 'no_data'

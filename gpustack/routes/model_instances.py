@@ -29,6 +29,7 @@ from gpustack.server.worker_request import (
     build_log_stream_timeout,
     classify_log_connection_error,
     format_log_stream_exception,
+    get_worker_http_clients,
     raise_for_log_tunnel_disconnect,
     request_to_worker,
     stream_to_worker,
@@ -57,8 +58,9 @@ from gpustack.scheduler.pd_artifact_platform import worker_for_bound_engine
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import DatabaseId, Pagination
+from gpustack.schemas.common import DatabaseId, MAX_DATABASE_ID, Pagination
 from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.api.auth import is_server_token_principal
 from gpustack.api.tenant import (
     TenantContext,
     assert_resource_visible,
@@ -68,6 +70,8 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.bus import Event
 from gpustack.schemas.models import (
+    EVICTION_REFUSED,
+    STOP_OBSTACLES,
     BackendEnum,
     DistributedServers,
     Model,
@@ -89,6 +93,7 @@ from gpustack.schemas.models import (
     ServeLogOptionsResponse,
     frozen_backend_family,
     get_backend,
+    instance_gpu_type_selector,
     role_effective_model,
     require_backend_family,
 )
@@ -113,6 +118,7 @@ from gpustack.utils.vllm_topology import (
 )
 from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
+    SMG_SERVER_UPGRADE_MESSAGE,
     distributed_servers_worker_ids,
     get_model_instance_worker_match,
     get_model_instance_workloads,
@@ -370,6 +376,12 @@ async def get_pd_execution_config(
         or worker.id not in member_worker_ids(instance)
         or worker.cluster_id != instance.cluster_id
     ):
+        raise ForbiddenException(
+            message="A PD execution configuration requires an assigned bound Worker"
+        )
+    # The authenticated Worker is cached without its status.
+    worker = await Worker.one_by_id(session, worker.id)
+    if worker is None or worker.deleted_at is not None:
         raise ForbiddenException(
             message="A PD execution configuration requires an assigned bound Worker"
         )
@@ -791,12 +803,13 @@ async def get_serving_logs(  # noqa: C901
 
     # Both modes stream. Reading the whole body first would hold an entire
     # serving log in the server process, and these run to gigabytes.
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     stream = stream_to_worker(
         worker=worker,
         method="GET",
         path=f"serveLogs/{model_instance.id}",
-        proxy_client=request.app.state.http_client,
-        no_proxy_client=request.app.state.http_client_no_proxy,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
         params=params,
         timeout=timeout,
         on_exception=format_log_stream_exception,
@@ -1083,12 +1096,13 @@ def _stream_worker_log(
     limit: int = 1000,
 ):
     """The worker's (chunk, headers, status) stream of one log, for a download."""
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return stream_to_worker(
         worker=stream["worker"],
         method="GET",
         path=f"serveLogs/{model_instance.id}",
-        proxy_client=request.app.state.http_client,
-        no_proxy_client=request.app.state.http_client_no_proxy,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
         params=_build_serve_log_params(
             model_instance,
             container_name=stream["container_internal"],
@@ -1478,6 +1492,7 @@ async def fetch_serve_log_options_from_worker(
     for_view: bool = False,
 ) -> ServeLogOptionsResponse:
     timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     try:
         resp, body = await request_to_worker(
             worker=worker,
@@ -1488,8 +1503,8 @@ async def fetch_serve_log_options_from_worker(
                 if current_restart_count is not None
                 else None
             ),
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             timeout=timeout,
             raise_on_error=not for_view,
         )
@@ -1605,12 +1620,273 @@ async def get_model_instance_log_options(
     )
 
 
+_WORKER_ADDRESS_FIELDS = (
+    "worker_name",
+    "worker_ip",
+    "worker_advertise_address",
+    "worker_ifname",
+)
+_SUBORDINATE_ADDRESS_FIELDS = (
+    "worker_name",
+    "worker_ip",
+    "worker_ifname",
+)
+
+
+def _referenced_worker_ids(
+    worker_id: Optional[int],
+    distributed_servers: Optional[DistributedServers],
+) -> set[int]:
+    """Return every primary or subordinate worker ID referenced by an instance payload."""
+    worker_ids: set[int] = set()
+    if worker_id is not None:
+        worker_ids.add(worker_id)
+    if distributed_servers is not None:
+        for sub in distributed_servers.subordinate_workers or []:
+            if sub.worker_id is not None:
+                worker_ids.add(sub.worker_id)
+    return worker_ids
+
+
+def _subordinate_bindings(
+    distributed_servers: Optional[DistributedServers],
+) -> Tuple[Tuple[Optional[int], Optional[str], Optional[str], Optional[str]], ...]:
+    if distributed_servers is None or not distributed_servers.subordinate_workers:
+        return ()
+    return tuple(
+        sorted(
+            (
+                (sub.worker_id, sub.worker_name, sub.worker_ip, sub.worker_ifname)
+                for sub in distributed_servers.subordinate_workers
+            ),
+            key=lambda item: (
+                item[0] is None,
+                item[0] or 0,
+                item[1] or "",
+                item[2] or "",
+                item[3] or "",
+            ),
+        )
+    )
+
+
+def _assert_no_unassigned_worker_addresses(
+    worker_id: Optional[int],
+    payload,
+    distributed_servers: Optional[DistributedServers],
+    *,
+    fields_to_check: Optional[set[str]] = None,
+) -> None:
+    """Reject caller-supplied worker address fields when no worker_id is bound."""
+    if worker_id is None:
+        for field in _WORKER_ADDRESS_FIELDS:
+            if fields_to_check is not None and field not in fields_to_check:
+                continue
+            if getattr(payload, field, None):
+                raise InvalidException(
+                    message="Worker address fields require a valid worker_id"
+                )
+    if distributed_servers is not None:
+        for sub in distributed_servers.subordinate_workers or []:
+            if sub.worker_id is None and any(
+                getattr(sub, field, None) for field in _SUBORDINATE_ADDRESS_FIELDS
+            ):
+                raise InvalidException(
+                    message="Worker address fields require a valid worker_id"
+                )
+
+
+async def _load_validated_instance_workers(
+    session,
+    cluster_id: Optional[int],
+    worker_ids: set[int],
+) -> Dict[int, Worker]:
+    """Verify every referenced worker is active and belongs to ``cluster_id``."""
+    if not worker_ids:
+        return {}
+    if cluster_id is None or any(
+        isinstance(wid, bool) or wid < 1 or wid > MAX_DATABASE_ID for wid in worker_ids
+    ):
+        raise InvalidException(
+            message="Assigned workers must belong to the model instance's cluster"
+        )
+    workers = await Worker.all_by_fields(
+        session,
+        {"deleted_at": None, "cluster_id": cluster_id},
+        extra_conditions=[Worker.id.in_(worker_ids)],
+    )
+    workers_by_id = {worker.id: worker for worker in workers if worker.id is not None}
+    if set(workers_by_id) != worker_ids:
+        raise InvalidException(
+            message="Assigned workers must belong to the model instance's cluster"
+        )
+    return workers_by_id
+
+
+_PREPARING_STATES = {
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.INITIALIZING,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.STARTING,
+}
+
+_ACTIVE_INSTANCE_STATES = _PREPARING_STATES | {ModelInstanceStateEnum.RUNNING}
+
+
+async def _validate_and_sync_non_worker_update(
+    session,
+    model_instance: ModelInstance,
+    model_instance_in: ModelInstanceUpdate,
+) -> None:
+    """Validate effective worker bindings and refresh authoritative addresses on PUT."""
+    fields_set = model_instance_in.model_fields_set
+    effective_worker_id = (
+        model_instance_in.worker_id
+        if "worker_id" in fields_set
+        else model_instance.worker_id
+    )
+    subordinates_touched = "distributed_servers" in fields_set
+    effective_distributed_servers = (
+        model_instance_in.distributed_servers
+        if subordinates_touched
+        else model_instance.distributed_servers
+    )
+    effective_state = (
+        model_instance_in.state if "state" in fields_set else model_instance.state
+    )
+    activating = effective_state in _ACTIVE_INSTANCE_STATES
+
+    _assert_no_unassigned_worker_addresses(
+        effective_worker_id,
+        model_instance_in,
+        model_instance_in.distributed_servers if subordinates_touched else None,
+        fields_to_check=fields_set,
+    )
+    unassigning_worker = (
+        "worker_id" in fields_set and model_instance_in.worker_id is None
+    )
+    if activating:
+        effective_primary_addresses = any(
+            getattr(model_instance_in if f in fields_set else model_instance, f, None)
+            for f in _WORKER_ADDRESS_FIELDS
+        )
+        if (
+            effective_worker_id is None
+            and not unassigning_worker
+            and effective_primary_addresses
+        ):
+            raise InvalidException(
+                message="Worker address fields require a valid worker_id"
+            )
+        if effective_distributed_servers is not None:
+            for sub in effective_distributed_servers.subordinate_workers or []:
+                if sub.worker_id is None and any(
+                    getattr(sub, field, None) for field in _SUBORDINATE_ADDRESS_FIELDS
+                ):
+                    raise InvalidException(
+                        message="Worker address fields require a valid worker_id"
+                    )
+
+    primary_value_changed = any(
+        field in fields_set
+        and getattr(model_instance_in, field) != getattr(model_instance, field)
+        for field in ("worker_id", *_WORKER_ADDRESS_FIELDS)
+    )
+    subordinates_changed = subordinates_touched and (
+        _subordinate_bindings(model_instance_in.distributed_servers)
+        != _subordinate_bindings(model_instance.distributed_servers)
+    )
+    effective_worker_ids = _referenced_worker_ids(
+        effective_worker_id, effective_distributed_servers
+    )
+    if not (
+        primary_value_changed
+        or unassigning_worker
+        or subordinates_changed
+        or (activating and effective_worker_ids)
+    ):
+        return
+
+    workers_by_id = await _load_validated_instance_workers(
+        session, model_instance.cluster_id, effective_worker_ids
+    )
+    apply_primary = (
+        primary_value_changed
+        or unassigning_worker
+        or (activating and effective_worker_id is not None)
+    )
+    has_subordinates = bool(
+        effective_distributed_servers
+        and effective_distributed_servers.subordinate_workers
+    )
+    apply_subordinates = subordinates_changed or (activating and has_subordinates)
+    if apply_subordinates and effective_distributed_servers is not None:
+        # Always detach from the ORM instance's JSON object so in-place subordinate
+        # refreshes are detected as dirty by SQLAlchemy on flush.
+        model_instance_in.distributed_servers = (
+            effective_distributed_servers.model_copy(deep=True)
+        )
+    _apply_authoritative_worker_addresses(
+        model_instance_in,
+        workers_by_id,
+        effective_worker_id=effective_worker_id,
+        apply_primary=apply_primary,
+        apply_subordinates=apply_subordinates,
+    )
+
+
+def _apply_authoritative_worker_addresses(
+    payload,
+    workers_by_id: Dict[int, Worker],
+    *,
+    effective_worker_id: Optional[int],
+    apply_primary: bool = True,
+    apply_subordinates: bool = True,
+) -> None:
+    """Populate worker identity and address fields from validated Worker rows."""
+    if apply_primary:
+        if effective_worker_id is not None:
+            worker = workers_by_id[effective_worker_id]
+            payload.worker_name = worker.name
+            payload.worker_ip = worker.ip
+            payload.worker_advertise_address = worker.advertise_address
+            payload.worker_ifname = worker.ifname
+        else:
+            for field in _WORKER_ADDRESS_FIELDS:
+                setattr(payload, field, None)
+    if apply_subordinates and payload.distributed_servers is not None:
+        for sub in payload.distributed_servers.subordinate_workers or []:
+            if sub.worker_id is not None:
+                sub_worker = workers_by_id[sub.worker_id]
+                sub.worker_name = sub_worker.name
+                sub.worker_ip = sub_worker.ip
+                sub.worker_ifname = sub_worker.ifname
+            else:
+                for field in _SUBORDINATE_ADDRESS_FIELDS:
+                    setattr(sub, field, None)
+
+
+def _is_scoped_system_principal(user) -> bool:
+    """Whether ``user`` is a scoped SYSTEM principal (worker or cluster),
+    rather than a user or the legacy platform server token."""
+    return getattr(user, "kind", None) == PrincipalType.SYSTEM and not (
+        hasattr(user, "id")
+        and user.id is None
+        and isinstance(getattr(user, "name", None), str)
+        and is_server_token_principal(user)
+    )
+
+
 @router.post("", response_model=ModelInstancePublic)
 async def create_model_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     model_instance_in: ModelInstanceCreate,
 ):
+    if _is_scoped_system_principal(ctx.user):
+        raise ForbiddenException(
+            message="Service accounts cannot create model instances"
+        )
     if model_instance_in.model_id is None:
         raise NotFoundException(message="Model not found")
     if model_instance_in.pd_revision_id is not None:
@@ -1636,6 +1912,8 @@ async def create_model_instance(
             model_instance_in.distributed_servers is not None
             and (
                 model_instance_in.distributed_servers.stop_requested
+                or model_instance_in.distributed_servers.sglang_routing_plan is not None
+                or model_instance_in.distributed_servers.smg_create_attempt is not None
                 or model_instance_in.distributed_servers.router_cpu_rejection
                 is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
@@ -1652,6 +1930,26 @@ async def create_model_instance(
     ):
         raise BadRequestException(
             message="Router CPU reservations are made by the scheduler"
+        )
+    _assert_no_unassigned_worker_addresses(
+        model_instance_in.worker_id,
+        model_instance_in,
+        model_instance_in.distributed_servers,
+    )
+    referenced_worker_ids = _referenced_worker_ids(
+        model_instance_in.worker_id,
+        model_instance_in.distributed_servers,
+    )
+    if referenced_worker_ids:
+        workers_by_id = await _load_validated_instance_workers(
+            session, model_instance_in.cluster_id, referenced_worker_ids
+        )
+        _apply_authoritative_worker_addresses(
+            model_instance_in,
+            workers_by_id,
+            effective_worker_id=model_instance_in.worker_id,
+            apply_primary=model_instance_in.worker_id is not None,
+            apply_subordinates=True,
         )
     try:
         model_instance = await ModelInstance.create(session, model_instance_in)
@@ -1834,6 +2132,29 @@ def _confirm_serving_path_observation(servers, worker, report, local_workloads):
         servers.maintenance_pending_worker_ids.remove(worker.id)
 
 
+def _claim_smg_create(instance, worker_id, local, attempt) -> DistributedServers:
+    """Consume one pending Router attempt under the instance row lock."""
+    servers = instance.distributed_servers
+    if (
+        worker_id != instance.worker_id
+        or instance.state != ModelInstanceStateEnum.STARTING
+        or instance.draining_since is not None
+        or instance.deleted_at is not None
+        or servers.stop_requested
+        or servers.smg_create_attempt == attempt
+        or not any(
+            w.component is not None
+            and w.component.kind == "sglang_smg"
+            and w.component.attempt == attempt
+            and not w.component.stop_requested
+            and w.state == ModelInstanceWorkloadStateEnum.PENDING
+            for w in local
+        )
+    ):
+        raise ConflictException(message="SMG attempt is not available for creation")
+    return servers.model_copy(update={"smg_create_attempt": attempt})
+
+
 def _merge_workload_report(
     instance: ModelInstance,
     ctx: TenantContext,
@@ -1870,7 +2191,12 @@ def _merge_workload_report(
     elif report.observations is not None:
         workloads = _apply_workload_observations(local, report.observations)
     else:
-        return instance.distributed_servers
+        attempt = report.smg_create_attempt
+        return (
+            instance.distributed_servers
+            if attempt is None
+            else _claim_smg_create(instance, worker.id, local, attempt)
+        )
     _validate_reported_workloads(
         worker.id, local, workloads, report.workloads is not None
     )
@@ -1979,16 +2305,18 @@ def _validate_sglang_component_layout(
 ) -> None:
     """Match component APIs and logical DP to the selected ordinary Engine."""
     from gpustack.utils.model_instance_workers import (
+        sglang_routing_plan,
         sglang_smg_mode,
-        sglang_parallelism,
     )
 
     try:
         if instance.role is not None or not sglang_smg_mode(
-            model, backend_family=backend_family
+            model, backend_family=backend_family, instance=instance
         ):
             raise ValueError("Components require ordinary multi-rank SGLang DP/DPA")
-        expected_dp, _, _ = sglang_parallelism(model.backend_parameters)
+        expected_dp = sglang_routing_plan(
+            model, instance=instance, backend_family=backend_family
+        ).ranks
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
     for workload in workloads:
@@ -2167,10 +2495,23 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
             message="Stop confirmation does not match the current stop barrier"
         )
     servers = instance.distributed_servers.model_copy(deep=True)
+    if report.refused is not None:
+        return servers
     servers.legacy_stop.confirmed_worker_ids = sorted(
         set(guard.confirmed_worker_ids) | {worker.id}
     )
     return servers
+
+
+def _legacy_stop_fields(instance, ctx, report, current_worker):
+    servers = _merge_legacy_stop_report(instance, ctx, report, current_worker)
+    source = {"distributed_servers": servers}
+    if report.refused is not None:
+        message = report.refused
+        if not message.startswith(STOP_OBSTACLES):
+            message = f"{EVICTION_REFUSED}: {message}"
+        source["state_message"] = message
+    return source
 
 
 def _preserve_router_identity(
@@ -2267,6 +2608,24 @@ def _restore_gpu_binding_fields(stored, target) -> None:
         setattr(target, field, getattr(stored, field))
 
 
+def _take_over_start_without_sleep(target, reported) -> None:
+    """Note in the stored claim that the Worker starts a replica without the options
+    for sleep.
+
+    Only the Worker learns that the engine does not know them. It never turns them on,
+    so a report from before that does not take it back.
+    """
+    claim = target.computed_resource_claim
+    if claim is None or reported is None:
+        return
+    if claim.pool_sleep and reported.pool_sleep is False:
+        target.computed_resource_claim = claim.model_copy(update={"pool_sleep": False})
+    elif target.gpu_type == "cann" and reported.native_sleep_disabled is True:
+        target.computed_resource_claim = claim.model_copy(
+            update={"native_sleep_disabled": True}
+        )
+
+
 def _has_valid_rekey_devices(target) -> bool:
     indexes = getattr(target, "gpu_indexes", None)
     addresses = getattr(target, "gpu_addresses", None)
@@ -2306,6 +2665,26 @@ def _vram_rekey_preserves_reservation(
         return False
     expected_values = _expected_per_card_vram_values(stored_vram, expected_cards)
     return sorted(incoming_vram.values()) == sorted(expected_values)
+
+
+def _preserve_resource_snapshot(
+    instance: ModelInstance, update: ModelInstanceUpdate | ModelInstanceMemberReport
+) -> None:
+    """Keep placement fields even when an older Worker reports a partial claim."""
+    if instance.role is not None:
+        return
+    stored = instance.computed_resource_claim
+    claim = update.computed_resource_claim
+    if claim is None:
+        if stored is not None and stored.non_model_workload is not None:
+            update.model_fields_set.discard("computed_resource_claim")
+        return
+
+    claim.non_model_workload = getattr(stored, "non_model_workload", None)
+    claim.cpu = getattr(stored, "cpu", None)
+    claim.gpu_type_selector = getattr(stored, "gpu_type_selector", None)
+    if claim.non_model_workload:
+        claim.ram = stored.ram
 
 
 def _claim_non_vram_matches(stored_claim, incoming_claim) -> bool:
@@ -2477,7 +2856,7 @@ async def _resolve_effective_gpu_type_selector(
         except ConflictException:
             return model, False
     effective = role_effective_model(effective_source, model_instance.role)
-    return model, getattr(effective, "gpu_type_selector", None) is not None
+    return model, instance_gpu_type_selector(model_instance, effective) is not None
 
 
 async def _resolve_allow_dynamic_vgpu_rekey(
@@ -2586,7 +2965,10 @@ def _preserve_worker_binding_fields(
         and reporting_worker_id == instance.worker_id
         and _is_valid_gpu_type_selector_rekey(instance, update)
     ):
+        reported = update.computed_resource_claim
         _restore_gpu_binding_fields(instance, update)
+        if reporting_worker_id == instance.worker_id:
+            _take_over_start_without_sleep(update, reported)
 
     _preserve_subordinate_bindings(
         instance,
@@ -2620,28 +3002,26 @@ def _preserve_managed_fields(
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
-        and instance.distributed_servers.group_recovery is not None
+        and (
+            instance.distributed_servers.group_recovery is not None
+            or instance.distributed_servers.sglang_routing_plan is not None
+        )
     ):
         update.distributed_servers = instance.distributed_servers.model_copy(deep=True)
     if update.distributed_servers is not None:
-        policy = update.distributed_servers.group_recovery
-        stored_policy = (
-            instance.distributed_servers.group_recovery
-            if instance.distributed_servers is not None
-            else None
+        for field, label in (
+            ("group_recovery", "Recovery policy"),
+            ("recovery_backend", "Recovery backend"),
+            ("sglang_routing_plan", "SGLang routing plan"),
+        ):
+            stored_value = getattr(instance.distributed_servers, field, None)
+            reported = getattr(update.distributed_servers, field)
+            if reported is not None and reported != stored_value:
+                raise ConflictException(message=f"{label} is server-owned")
+            setattr(update.distributed_servers, field, stored_value)
+        update.distributed_servers.stop_epoch = getattr(
+            instance.distributed_servers, "stop_epoch", None
         )
-        if policy is not None and policy != stored_policy:
-            raise ConflictException(message='Recovery policy is server-owned')
-        update.distributed_servers.group_recovery = stored_policy
-        stored_backend = (
-            instance.distributed_servers.recovery_backend
-            if instance.distributed_servers
-            else None
-        )
-        reported_backend = update.distributed_servers.recovery_backend
-        if reported_backend is not None and reported_backend != stored_backend:
-            raise ConflictException(message='Recovery backend is server-owned')
-        update.distributed_servers.recovery_backend = stored_backend
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested
@@ -2661,6 +3041,11 @@ def _preserve_managed_fields(
         rejection,
     ):
         raise ConflictException(message="Router recovery is server-owned")
+    if getattr(update.distributed_servers, 'smg_create_attempt', None) not in (
+        None,
+        getattr(instance.distributed_servers, 'smg_create_attempt', None),
+    ):
+        raise ConflictException(message="SMG creation requires a workload report")
     if incoming is not None and incoming != stored:
         raise ConflictException(
             message="Workloads can only be changed through workload_report"
@@ -2701,6 +3086,9 @@ def _preserve_managed_fields(
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
+        # A snapshot may be older than the drain, or than its end. The Server
+        # alone withdraws a replica and takes it back.
+        update.draining_since = instance.draining_since
         return
     # A legacy snapshot may omit the manifest. Preserve it even if the snapshot
     # carries distributed_servers=null or an old subordinate status list.
@@ -2852,14 +3240,6 @@ async def _preserve_model_config_snapshot(session, instance, update, source, ctx
         source["model_config_snapshot"] = snapshot
 
 
-_PREPARING_STATES = {
-    ModelInstanceStateEnum.SCHEDULED,
-    ModelInstanceStateEnum.INITIALIZING,
-    ModelInstanceStateEnum.DOWNLOADING,
-    ModelInstanceStateEnum.STARTING,
-}
-
-
 def _member_launch_changed(member, update) -> bool:
     return (
         "state" in update.model_fields_set
@@ -2913,7 +3293,7 @@ async def _check_runtime_report_launch_binding(
 
 
 async def _locked_reporting_worker(session, ctx):
-    worker = ctx.user.worker
+    worker = getattr(ctx.user, "worker", None)
     if ctx.user.kind != PrincipalType.SYSTEM or worker is None:
         return None
     return await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
@@ -2940,8 +3320,14 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     if reported_state != ModelInstanceStateEnum.RUNNING:
         return {}
     # A subordinate's full snapshot includes the parent's state, but only
-    # the primary can confirm that the inference endpoint is serving.
-    if worker.id != instance.worker_id or instance.draining_since is not None:
+    # the primary can confirm that the inference endpoint is serving. A replica
+    # that drains does not come up again, but one whose Worker was away for a
+    # moment goes on answering what it has left.
+    ends = (
+        instance.draining_since is not None
+        and instance.state != ModelInstanceStateEnum.UNREACHABLE
+    )
+    if worker.id != instance.worker_id or ends:
         return {"state": instance.state, "state_message": instance.state_message}
     if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:
@@ -2977,6 +3363,27 @@ def _legacy_snapshot_readiness(instance, update, worker):
         instance, worker, update.state
     ).items():
         setattr(update, key, value)
+
+
+def _guard_sleep(instance: ModelInstance, source) -> None:
+    """Keep reports from changing whether an engine sleeps.
+
+    The Server alone puts engines to sleep and wakes them. A report that
+    changes a sleeping instance's state may only report container failure.
+    """
+    if isinstance(source, dict):
+        state = source.get("state", instance.state)
+        source.pop("sleep_status", None)
+    else:
+        state = source.state if "state" in source.model_fields_set else instance.state
+        source.sleep_status = instance.sleep_status
+    sleeping = instance.state == ModelInstanceStateEnum.SLEEPING
+    if state == instance.state or state is None:
+        return
+    if sleeping and state != ModelInstanceStateEnum.ERROR:
+        raise ConflictException(message="The Server wakes a sleeping instance")
+    if state == ModelInstanceStateEnum.SLEEPING:
+        raise ConflictException(message="The Server puts instances to sleep")
 
 
 async def _persist_instance_update(service, instance, source):
@@ -3053,15 +3460,21 @@ async def _prepare_snapshot_update(
         and get_model_instance_workloads(model_instance) is None
         and model_instance_legacy_stop(model_instance) is None
     )
+    if not legacy:
+        _preserve_resource_snapshot(model_instance, model_instance_in)
     if health_snapshot and unmanaged:
         _legacy_snapshot_readiness(model_instance, model_instance_in, current_worker)
-    reporting_worker = (
-        getattr(ctx.user, "worker", None)
-        if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
-        # Persisted SYSTEM principals always have id; server-token principals use id=None.
-        and getattr(ctx.user, "id", None) is not None
-        else None
-    )
+    if _is_scoped_system_principal(ctx.user):
+        reporting_worker = getattr(ctx.user, "worker", None)
+        if (
+            reporting_worker is None
+            or getattr(reporting_worker, "deleted_at", None) is not None
+        ):
+            raise ForbiddenException(
+                message="A bound Worker is required to update model instances"
+            )
+    else:
+        reporting_worker = None
     allow_dynamic_vgpu_rekey = False
     if reporting_worker is not None and unmanaged:
         model, allow_dynamic_vgpu_rekey = await _resolve_allow_dynamic_vgpu_rekey(
@@ -3079,6 +3492,10 @@ async def _prepare_snapshot_update(
         reporting_worker=reporting_worker,
         allow_dynamic_vgpu_rekey=allow_dynamic_vgpu_rekey,
     )
+    if reporting_worker is None:
+        await _validate_and_sync_non_worker_update(
+            session, model_instance, model_instance_in
+        )
     if model_instance.group_id and _snapshot_requests_launch(
         model_instance, model_instance_in
     ):
@@ -3102,7 +3519,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
     worker_report = (
         member_report or stop_report or health_snapshot or cpu_rejection is not None
     )
-    worker = ctx.user.worker if worker_report else None
+    worker = getattr(ctx.user, "worker", None) if worker_report else None
     current_worker = (
         await _locked_reporting_worker(session, ctx) if worker_report else None
     )
@@ -3133,11 +3550,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             ctx.user.id,
         )
     elif stop_report:
-        source = {
-            "distributed_servers": _merge_legacy_stop_report(
-                model_instance, ctx, model_instance_in, current_worker
-            )
-        }
+        source = _legacy_stop_fields(
+            model_instance, ctx, model_instance_in, current_worker
+        )
     elif member_report:
         if get_model_instance_workloads(model_instance) is not None:
             source = await _managed_report_fields(
@@ -3161,6 +3576,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             health_snapshot,
         )
     if not router_failure:
+        _guard_sleep(model_instance, source)
         await _preserve_model_config_snapshot(
             session, model_instance, model_instance_in, source, ctx
         )
@@ -3209,9 +3625,21 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         raise ConflictException(
             message='Runtime report does not match the active round'
         )
-    if report.workloads is not None or report.observations is not None:
+    if (
+        report.workloads is not None
+        or report.observations is not None
+        or report.smg_create_attempt is not None
+    ):
         raise BadRequestException(message='Instance does not use managed workloads')
     main = worker.id == instance.worker_id
+    if main:
+        member = instance
+        _preserve_resource_snapshot(instance, report)
+    else:
+        servers = instance.distributed_servers.model_copy(deep=True)
+        member = next(
+            w for w in servers.subordinate_workers if w.worker_id == worker.id
+        )
     source = report.model_dump(
         exclude_unset=True,
         exclude={
@@ -3219,6 +3647,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
             'model_config_snapshot',
             'workloads',
             'observations',
+            'smg_create_attempt',
         },
     )
     source.update(source.pop('preparation', None) or {})
@@ -3235,13 +3664,6 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
     if 'backend_version' in source:
         if instance.backend_version not in (None, source['backend_version']):
             raise ConflictException(message='Backend version differs within this round')
-    if main:
-        member = instance
-    else:
-        servers = instance.distributed_servers.model_copy(deep=True)
-        member = next(
-            w for w in servers.subordinate_workers if w.worker_id == worker.id
-        )
     await _check_runtime_report_launch_binding(session, instance, member, report)
     if (
         instance.state == ModelInstanceStateEnum.ERROR
@@ -3347,6 +3769,11 @@ async def _managed_report_fields(
             model_instance, ctx, model_instance_in, current_worker
         )
     }
+    if (
+        model_instance_in.smg_create_attempt is not None
+        and model_instance.state_message == SMG_SERVER_UPGRADE_MESSAGE
+    ):
+        source["state_message"] = ""
     await _validate_workload_layout(
         session, model_instance, model_instance_in.workloads
     )
@@ -3396,6 +3823,12 @@ async def _managed_report_fields(
             source["state"] = model_instance_in.state
         if model_instance_in.state_message is not None:
             source["state_message"] = model_instance_in.state_message
+    elif (
+        model_instance.draining_since is not None
+        and model_instance.distributed_servers.stop_requested
+        and (model_instance_in.state_message or "").startswith(STOP_OBSTACLES)
+    ):
+        source["state_message"] = model_instance_in.state_message
     return source
 
 
@@ -3449,6 +3882,26 @@ async def delete_model_instance(
         model_instance,
         not_found_message="Model instance not found",
     )
+    if _is_scoped_system_principal(ctx.user):
+        worker = getattr(ctx.user, "worker", None)
+        if (
+            worker is None
+            or getattr(worker, "deleted_at", None) is not None
+            or worker.cluster_id != model_instance.cluster_id
+        ):
+            raise ForbiddenException(
+                message="A Worker can only delete model instances assigned to itself"
+            )
+        if worker_id == worker.id and _placement_changed(
+            model_instance, worker_id, worker_ip, worker_ifname
+        ):
+            raise PreconditionFailedException(
+                message="Model instance placement has changed"
+            )
+        if model_instance.worker_id != worker.id:
+            raise ForbiddenException(
+                message="A Worker can only delete model instances assigned to itself"
+            )
     # Compared with the row locked above: a placement committed after the
     # caller listed the instance is seen here, and no new one can be
     # committed before the delete.

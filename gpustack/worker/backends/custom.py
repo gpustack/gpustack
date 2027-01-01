@@ -12,6 +12,7 @@ from gpustack.schemas.models import (
     role_backend_field,
     role_takes_no_accelerator,
 )
+from gpustack.utils.command import safe_split
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
@@ -144,7 +145,10 @@ class CustomServer(InferenceServer):
         role_name = getattr(self._model_instance, "role", None)
         source_model = self._model_spec or self._model
         role = find_role(source_model, role_name)
-        accelerator_free = role_takes_no_accelerator(source_model, role_name)
+        # Only accelerator-free roles use the restricted role launch settings.
+        accelerator_free = role_name is not None and role_takes_no_accelerator(
+            source_model, role_name
+        )
         isolate_router = is_isolated_catalog_router(source_model, role_name)
         tokenizer_directory = self._standalone_tokenizer_directory
         mounts = [] if isolate_router else self._get_configured_mounts()
@@ -392,7 +396,7 @@ class CustomServer(InferenceServer):
                 env=self._model.env,
             )
             if command_args_inline:
-                command_args = shlex.split(command_args_inline)
+                command_args = safe_split(command_args_inline)
 
         # Add user-defined backend parameters
         user_backend_parameters = self._flatten_backend_param()

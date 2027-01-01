@@ -191,7 +191,13 @@ async def identify_recipes(
     session: SessionDep, ctx: TenantContextDep, request_in: RecipeIdentifyRequest
 ):
     workers, org = await _cluster_scope(session, ctx, request_in.cluster_id)
-    return await recipe_service.identify(session, _source(request_in), workers, org)
+    return await recipe_service.identify(
+        session,
+        _source(request_in),
+        workers,
+        org,
+        allow_server_local_path=ctx.is_platform_admin,
+    )
 
 
 @router.get("/{id}", response_model=RecipePublic)
@@ -214,9 +220,23 @@ async def evaluate_recipe(
     request_in: RecipeEvaluateRequest,
 ):
     # The recipes of the Org the model would be created under.
-    workers, owner_principal_id = await _cluster_scope(
-        session, ctx, request_in.cluster_id
-    )
+    cached_summary = None
+    if (
+        request_in.quick or not request_in.backend
+    ) and request_in.cluster_id is not None:
+        owner_principal_id = await _target_org(session, ctx, request_in.cluster_id)
+        cached_summary = await recipe_service.load_cluster_hardware_summary(
+            session, request_in.cluster_id
+        )
+        workers = (
+            []
+            if cached_summary is not None
+            else await recipe_service.cluster_workers(session, request_in.cluster_id)
+        )
+    else:
+        workers, owner_principal_id = await _cluster_scope(
+            session, ctx, request_in.cluster_id
+        )
     recipe = await _recipe_or_404(session, id, owner_principal_id)
     catalog = await recipe_service.load_backend_catalog(session, owner_principal_id)
     return await recipe_service.evaluate_recipe(
@@ -230,6 +250,7 @@ async def evaluate_recipe(
         backend=request_in.backend,
         names=request_in.variants,
         quick=request_in.quick,
+        summary=cached_summary,
     )
 
 

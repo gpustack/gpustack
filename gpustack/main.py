@@ -1,9 +1,26 @@
 import argparse
+import logging
 import sys
 from multiprocessing import freeze_support
 
 from gpustack.cmd.info import setup_info_cmd
 from gpustack.cmd.version import setup_version_cmd
+from gpustack.extension import Plugin, iter_plugin_classes
+
+logger = logging.getLogger(__name__)
+
+
+def _setup_plugin_cmds(subparsers) -> None:
+    """Let plugins add commands; none of them may break core's."""
+    for name, plugin_class in iter_plugin_classes():
+        if not (isinstance(plugin_class, type) and issubclass(plugin_class, Plugin)):
+            continue
+        try:
+            plugin_class.setup_commands(subparsers)
+        except Exception:
+            logger.warning(
+                "Failed to add the commands of plugin %s", name, exc_info=True
+            )
 
 
 def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -14,6 +31,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     from gpustack.cmd.reset_admin_password import setup_reset_admin_password_cmd
     from gpustack.cmd.prerun import setup_prerun_cmd
     from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
+    from gpustack.cmd.trace_ingest import setup_trace_ingest_cmd
 
     setup_start_cmd(subparsers)
     setup_reload_config_cmd(subparsers)
@@ -22,6 +40,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     setup_images_cmd(subparsers)
     setup_prerun_cmd(subparsers)
     setup_usage_ingest_cmd(subparsers)
+    setup_trace_ingest_cmd(subparsers)
     setup_reset_admin_password_cmd(subparsers)
 
 
@@ -40,10 +59,14 @@ def main():
     )
 
     # Local diagnostics need plugin discovery but no server or worker imports.
-    if len(sys.argv) < 2 or sys.argv[1] not in {"info", "version"}:
+    is_diagnostics = len(sys.argv) >= 2 and sys.argv[1] in {"info", "version"}
+    if not is_diagnostics:
         _setup_runtime_commands(subparsers)
     setup_info_cmd(subparsers)
     setup_version_cmd(subparsers)
+    if not is_diagnostics:
+        # argparse rejects names and aliases already registered by core.
+        _setup_plugin_cmds(subparsers)
 
     args = parser.parse_args()
     if hasattr(args, "func"):

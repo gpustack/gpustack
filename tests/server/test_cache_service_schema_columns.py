@@ -23,8 +23,10 @@ def test_state_columns_are_plain_strings():
         CacheService.__table__.c.state,
         CacheServiceInstance.__table__.c.state,
     ):
-        assert not isinstance(column.type, sa.Enum)
         assert isinstance(column.type, sa.String)
+        assert isinstance(column.type, sa.Enum)
+        assert not column.type.native_enum
+        assert not column.type.create_constraint
 
 
 def test_enum_filters_compile_to_string_binds_on_postgresql():

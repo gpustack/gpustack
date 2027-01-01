@@ -20,6 +20,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
@@ -43,6 +44,7 @@ async def session(monkeypatch):
             ModelProvider,
             Principal,
             ApiKey,
+            DeletedApiKey,
             ModelRoute,
             Cluster,
             ModelUsage,
@@ -356,8 +358,8 @@ async def test_bulk_insert_covers_all_detail_columns_and_snapshot_keys(
     metric = _metric(
         cluster_id=17,
         request_count=2,
-        image_count=3,
-        image_pixel_count=3 * 512 * 512,
+        media_count=3,
+        media_pixels=3 * 512 * 512,
         completed=True,
         status_code=200,
         operation=OperationEnum.IMAGE_GENERATION,
@@ -381,8 +383,8 @@ async def test_bulk_insert_covers_all_detail_columns_and_snapshot_keys(
     assert row.consumer_name == "alice"
     assert row.consumer_principal_kind == "user"
     assert row.request_count == 2
-    assert row.image_count == 3
-    assert row.image_pixel_count == 3 * 512 * 512
+    assert row.media_count == 3
+    assert row.media_pixels == 3 * 512 * 512
     assert row.status_code == 200
     assert row.request_path == "/v1/images/generations"
     assert row.request_method == "POST"

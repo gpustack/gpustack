@@ -12,6 +12,7 @@ from gpustack.policies.candidate_selectors import (
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
 )
+from gpustack.scheduler.offer_slot import count_offer_slots
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
@@ -29,6 +30,137 @@ from tests.fixtures.workers.fixtures import (
     linux_ascend_4_910b_64gx8,
 )
 from tests.utils.scheduler import compare_candidates
+
+
+@pytest.mark.parametrize("distributed, available", [(False, 1), (True, 2)])
+@pytest.mark.parametrize(
+    "parameters, parallelism",
+    [
+        (["--tensor-parallel-size=1", "--pipeline-parallel-size=4"], "TP=1, PP=4"),
+        (["--tensor-parallel-size=2", "--data-parallel-size=2"], "TP=2, DP=2"),
+        (["--tensor-parallel-size=2", "--context-parallel-size=2"], "TP=2, CP=2"),
+        (
+            ["--moe-tensor-parallel-size=2", "--moe-expert-parallel-size=2"],
+            "MoE TP=2, MoE EP=2",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_automatic_mindie_reports_gpu_count_shortfall(
+    config, distributed, available, parameters, parallelism
+):
+    workers = [
+        linux_ascend_1_910b_64gx8(return_device=1),
+        linux_ascend_2_910b_64gx8(return_device=1),
+    ]
+    model = new_model(
+        1,
+        "mindie-automatic-gpu-count",
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=parameters,
+        distributed_inference_across_workers=distributed,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=16)),
+    ):
+        assert await selector.select_candidates(workers) == []
+
+    [shortfall] = set(selector.get_messages()) - set(selector.get_notes())
+    assert "requires 4 GPUs" in shortfall
+    assert f"({parallelism})" in shortfall
+    assert f"{available} eligible GPU" in shortfall
+    assert "4.0 GiB VRAM" in "\n".join(selector.get_notes())
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["auto", "manual"])
+@pytest.mark.asyncio
+async def test_mindie_reports_missing_devices(config, manual):
+    worker = linux_ascend_1_910b_64gx8(return_device=1)
+    empty_worker = linux_ascend_2_910b_64gx8()
+    empty_worker.status = None
+    if not manual:
+        worker.status.gpu_devices[0].type = "cuda"
+    workers = [worker, empty_worker]
+    model = new_model(
+        1,
+        "mindie-missing-devices",
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=1", "--pipeline-parallel-size=2"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 << 30)},
+        gpu_selector=(
+            GPUSelector(
+                gpu_ids=[f"{worker.name}:cann:0", f"{empty_worker.name}:cann:0"],
+                gpus_per_replica=2,
+            )
+            if manual
+            else None
+        ),
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=16)),
+    ):
+        assert await selector.select_candidates(workers) == []
+
+    messages = "\n".join(selector.get_messages())
+    assert "requires 2 GPUs" in messages
+    assert "(TP=1, PP=2)" in messages
+    assert "4.0 GiB VRAM" in messages
+    assert "VRAM allocatable" in messages
+    if manual:
+        assert "provide only 1 eligible GPU" in messages
+        assert f"Selected workers reporting no GPUs: {empty_worker.name}." in messages
+    else:
+        assert "provide only 0 eligible GPUs" in messages
+
+
+@pytest.mark.asyncio
+async def test_mindie_manual_multi_worker_overcommit_has_no_gpu_shortfall(config):
+    workers = [
+        linux_ascend_1_910b_64gx8(return_device=1),
+        linux_ascend_2_910b_64gx8(return_device=1),
+    ]
+    model = new_model(
+        1,
+        "mindie-manual-overcommit",
+        replicas=2,
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=1", "--pipeline-parallel-size=2"],
+        distributed_inference_across_workers=False,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(160 << 30)},
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{worker.name}:cann:0" for worker in workers],
+            gpus_per_replica=2,
+        ),
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=16)),
+    ):
+        assert await selector.select_candidates(workers) == []
+
+    messages = "\n".join(selector.get_messages())
+    assert "160.0 GiB VRAM" in messages
+    assert "Found 1 candidate, manual scheduling for multi-replica" in messages
+    assert "does not allow overcommit" in messages
+    assert "requires 2 GPUs" not in messages
 
 
 @pytest.mark.parametrize(
@@ -153,6 +285,54 @@ async def test_heterogeneous_heads_reject_invalid_manual_candidate(config):
         assert await selector.select_candidates([worker]) == []
 
     assert "attention heads (12)" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_mindie_replicas_use_disjoint_worker_pairs(config):
+    workers = [
+        linux_ascend_1_910b_64gx8(),
+        linux_ascend_2_910b_64gx8(),
+        linux_ascend_3_910b_64gx8(),
+        linux_ascend_4_910b_64gx8(),
+    ]
+    model = new_model(
+        1,
+        "mindie-tp16",
+        replicas=2,
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=16", "--npu-memory-fraction=0.8"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(16 << 30)},
+        gpu_selector=GPUSelector(
+            gpu_ids=[
+                f"{worker.name}:cann:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+            gpus_per_replica=16,
+        ),
+    )
+
+    def selector(instances):
+        return AscendMindIEResourceFitSelector(
+            config, model, instances, resource_view=ResourceView(instances)
+        )
+
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=32)),
+    ):
+        offer = await count_offer_slots(selector, workers, [], limit=2)
+
+    assert offer.unavailable is None
+    assert offer.slots == 2, offer.notes
+    for candidate, pair in zip(offer.placements, (workers[:2], workers[2:])):
+        [subordinate] = candidate.subordinate_workers
+        assert {candidate.worker.id, subordinate.worker_id} == {
+            worker.id for worker in pair
+        }
+        assert candidate.gpu_indexes == subordinate.gpu_indexes == list(range(8))
 
 
 @pytest.mark.parametrize("layer_head_dim", [128, 256])

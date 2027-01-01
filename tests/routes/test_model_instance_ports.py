@@ -379,3 +379,28 @@ async def test_member_resolution_rejects_an_instance_without_shared_worker_ports
         await routes._members(None, ctx, 7)
     assert error.value.message == "Instance has no shared worker ports"
     worker_lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [301, 302, 307, 308])
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_port_coordination_rejects_redirect_responses(
+    api_request, monkeypatch, status_code, method
+):
+    async def rpc(**kwargs):
+        return SimpleNamespace(status=status_code), b""
+
+    monkeypatch.setattr(routes, "request_to_worker", rpc)
+    with pytest.raises(ServiceUnavailableException) as error:
+        await routes._call(api_request, _workers()[0], 7, method, token=uuid4())
+    assert f"({status_code})" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_port_coordination_delete_still_accepts_404(api_request, monkeypatch):
+    async def rpc(**kwargs):
+        return SimpleNamespace(status=404), b""
+
+    monkeypatch.setattr(routes, "request_to_worker", rpc)
+    result = await routes._call(api_request, _workers()[0], 7, "DELETE", token=uuid4())
+    assert result is None

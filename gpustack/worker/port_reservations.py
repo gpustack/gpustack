@@ -24,6 +24,7 @@ from gpustack.client import ClientSet
 from gpustack.schemas.models import (
     ModelInstance,
     ModelInstanceWorkload,
+    SGLANG_NATIVE_ROUTER_VERSION,
     member_worker_ids,
 )
 from gpustack.schemas.port_reservations import PortClaimResult
@@ -33,6 +34,7 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
 )
 from gpustack.utils.runtime import is_benchmark_workload, is_cache_service_workload
+from gpustack.utils.sglang_port_layout import SGLANG_KV_EVENTS_BAND, SGLANG_LOAD_BAND
 
 logger = logging.getLogger(__name__)
 
@@ -307,12 +309,20 @@ def model_instance_listener_ports(
     """Return the concrete listener ports assigned to the workload on this worker."""
     workloads = get_model_instance_workloads(instance, worker_id)
     if workloads is not None:
-        return {
-            port
-            for item in workloads
-            if item.name == name
-            for port in _managed_workload_listener_ports(item)
-        }
+        item = next((w for w in workloads if w.name == name), None)
+        if item is None:
+            return set()
+        ports = _managed_workload_listener_ports(item)
+        # Auto can reserve event bands even for a legacy Engine that never
+        # binds them. Only exclude listeners owned by the retiring workload.
+        if (
+            item.component
+            and item.component.router_version == SGLANG_NATIVE_ROUTER_VERSION
+        ):
+            for key in (SGLANG_KV_EVENTS_BAND, SGLANG_LOAD_BAND):
+                if band := (instance.named_ports or {}).get(key):
+                    ports.update(range(band.base, band.base + band.count))
+        return ports
     if instance.worker_id == worker_id:
         return set(instance.ports or []) | ({instance.port} if instance.port else set())
     servers = instance.distributed_servers

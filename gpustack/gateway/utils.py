@@ -1,9 +1,11 @@
 import asyncio
+import ipaddress
 import re
 import logging
 import copy
 import math
-from contextlib import asynccontextmanager
+import random
+from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
@@ -18,15 +20,23 @@ from typing import (
     Any,
     Literal,
     Callable,
+    Awaitable,
     Set,
     AsyncIterator,
     Mapping,
 )
-from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_fixed,
+    wait_random_exponential,
+)
+from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlmodel import col, select
 from starlette.datastructures import Headers
-from gpustack.config.config import Config
+from gpustack.config.config import Config, get_global_config
 from gpustack.gateway.plugins import plugin_entry
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway import ai_proxy_types
@@ -44,16 +54,18 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    ENVOY_RATELIMITED_HEADER,
+    RETRY_ELSEWHERE_HEADER,
     NetworkingIstioIoV1Alpha3Api,
     EnvoyFilter,
     get_ingress_fallback_envoyfilter,
+    get_internal_headers_envoyfilter,
 )
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
     ModelInstance,
     ModelInstancePublic,
-    ModelInstanceStateEnum,
     RequestPriorityModeEnum,
     RoleNameEnum,
     RoleSpec,
@@ -82,6 +94,7 @@ from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
     maintenance_inference_path_unavailable,
+    model_instance_assigned_worker_ids,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -98,12 +111,20 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
 from gpustack.utils.network import is_ipaddress
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
 from gpustack.envs import GATEWAY_MIRROR_INGRESS_NAME
+from gpustack.api import auth as api_auth, tenant as api_tenant
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.schemas.principals import PrincipalType
 from gpustack.websocket_proxy.message import ServerInfo, RegisteredClientInfo
+from gpustack.websocket_proxy.proxy_server import ProxyTarget
 
 logger = logging.getLogger(__name__)
 
@@ -443,7 +464,10 @@ def _sglang_engines(engines: List[_Engine], inverted: bool) -> List[_Engine]:
         engine
         for engine in engines
         if engine.family == "sglang"
-        and sglang_low_priority_values_first(engine.parameters, engine.argv) is inverted
+        and sglang_low_priority_values_first(
+            engine.parameters, engine.argv, tokenized=True
+        )
+        is inverted
     ]
 
 
@@ -575,7 +599,7 @@ def _state(engine: _Engine) -> Optional[bool]:
     nothing and GPUStack's own flag is what would turn it on.
     """
     kind = _PRIORITY_ENGINES[engine.family]
-    return kind.state(engine.parameters, engine.argv)
+    return kind.state(engine.parameters, engine.argv, tokenized=True)
 
 
 def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
@@ -1043,6 +1067,28 @@ async_video_regexes: List[Dict[str, str]] = [
     },
 ]
 
+# The follow-ups above as the instance receives them, with the native id.
+_video_job_path = re.compile(r"/v1/videos/[^/]+(?:/content)?")
+
+
+def unavailable_instance_status(method: str, path: str) -> int:
+    """The status for a request whose target instance is not available.
+
+    The gateway picks an instance before the request arrives, and an instance
+    that stops in between leaves requests with a target nobody serves. Another
+    replica can answer them, so they get 503: the gateway re-selects on it and
+    clients retry it. A video job lives only on the instance that created it,
+    so its follow-ups get 404 instead.
+
+    Args:
+        method: The HTTP method.
+        path: The request path as sent to the instance, without a query.
+    """
+    if method.upper() != "POST" and _video_job_path.fullmatch(path):
+        return status.HTTP_404_NOT_FOUND
+    return status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 # The model category of a deployment that serves the OpenAI video protocol
 # (SGLang Diffusion, vLLM-Omni). A route of such a deployment takes part in
 # self-routing video job IDs whether or not generic proxy is on: a follow-up
@@ -1199,6 +1245,14 @@ def model_prefix(model_id: int) -> str:
     return f"{model_id_prefix}{model_id}-"
 
 
+def model_entry_name(model_id: int) -> str:
+    """The upstream a deployment without running replicas has its requests sent to.
+
+    See ``gpustack.server.replicas.cold_start``. No instance has the id 0.
+    """
+    return f"{model_prefix(model_id)}0"
+
+
 def model_instance_prefix(
     model_instance: Union[ModelInstance, ModelInstancePublic],
 ) -> str:
@@ -1218,6 +1272,7 @@ def model_instance_registry(
     model_instance: Union[ModelInstance, ModelInstancePublic],
     worker: Optional[Worker] = None,
     endpoint: Optional[ModelInstanceEndpoint] = None,
+    include_draining: bool = False,
 ) -> Optional[McpBridgeRegistry]:
     if (
         model_instance.distributed_servers
@@ -1225,7 +1280,9 @@ def model_instance_registry(
     ):
         if endpoint is None or not _owns_endpoint(worker, model_instance, endpoint):
             return None
-        if endpoint not in model_instance_endpoints(model_instance):
+        if endpoint not in model_instance_endpoints(
+            model_instance, include_draining=include_draining
+        ):
             return None
         model_instance = model_instance.model_copy(
             update={
@@ -1245,7 +1302,7 @@ def model_instance_registry(
         elif worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return _worker_tunnel_proxy_registry(worker, name)
     address = model_instance.worker_advertise_address or model_instance.worker_ip
-    if address is None or address == "" or model_instance.port is None:
+    if not _is_valid_worker_endpoint(address, model_instance.port):
         return None
     domain = address
     port = model_instance.port
@@ -1263,6 +1320,34 @@ def model_instance_registry(
     )
 
 
+def _is_valid_worker_address(address: Optional[str]) -> bool:
+    if not address:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+    except URLSecurityError:
+        return False
+    return True
+
+
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if port is None or not _is_valid_worker_address(address):
+        return False
+    try:
+        validate_port(port, field_name="worker port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
 ) -> McpBridgeRegistry:
@@ -1276,7 +1361,7 @@ def _worker_reserve_proxy_registry(
     Returns ``None`` if the worker has no resolvable address or port.
     """
     address = worker.advertise_address or worker.ip
-    if address is None or address == "" or worker.port is None:
+    if not _is_valid_worker_endpoint(address, worker.port):
         return None
     domain = address
     port = worker.port
@@ -1530,6 +1615,7 @@ def diff_registries(
     desired: List[McpBridgeRegistry],
     to_delete_prefix: Optional[str] = None,
     to_delete_names: Optional[List[str]] = None,
+    to_keep_names: Optional[Set[str]] = None,
 ) -> Tuple[bool, List[McpBridgeRegistry]]:
     desired_map = {
         reg.name: idx for idx, reg in enumerate(desired) if reg.name is not None
@@ -1542,10 +1628,14 @@ def diff_registries(
         if name not in desired_map:
             # delete registries that match the delete prefix or an exact name.
             # ``name`` is Optional[str]; a nameless entry matches nothing and
-            # is kept as unrelated.
-            if name is not None and (
-                (to_delete_prefix is not None and name.startswith(to_delete_prefix))
-                or name in to_delete_name_set
+            # is kept as unrelated, and so is one the caller asked to keep.
+            if (
+                name is not None
+                and name not in (to_keep_names or ())
+                and (
+                    (to_delete_prefix is not None and name.startswith(to_delete_prefix))
+                    or name in to_delete_name_set
+                )
             ):
                 need_update = True
             else:
@@ -1664,6 +1754,259 @@ async def hold_shared_object_lock(
             raise
 
 
+async def _read_mcp_bridge(
+    client: NetworkingHigressIoV1Api, namespace: str, name: str
+) -> Optional[McpBridge]:
+    try:
+        data = await client.get_mcpbridge(namespace, name)
+    except ApiException as e:
+        if e.status != 404:
+            raise
+        return None
+    bridge = await asyncio.to_thread(McpBridge.model_validate, data)
+    if bridge.spec is None:
+        bridge.spec = McpBridgeSpec()
+    return bridge
+
+
+# The one route that names every upstream of the bridge, see
+# _name_upstreams.
+upstreams_ingress_name = "gpustack-upstreams"
+_UPSTREAMS_MATCHER = "higress.io/regex-match-header-x-gpustack-upstreams"
+# Text after the end of the text. Envoy refuses the whole route table over an
+# expression it cannot read, so this has to stay one that every version takes.
+_MATCHES_NOTHING = "$a"
+_UPSTREAMS_WRITES = 10
+_UPSTREAMS_TIDY_SECONDS = 600.0
+_UPSTREAMS_FIRST_TIDY_SECONDS = 60.0
+# Namespaces where the Server was told that it may not write the route.
+_refused_upstreams: Set[str] = set()
+
+
+def _service_names(registries: Optional[Iterable[McpBridgeRegistry]]) -> Set[str]:
+    return {
+        r.get_service_name_with_port() for r in registries or [] if r.name and r.type
+    }
+
+
+def _upstreams_namespace(gateway_namespace: str) -> str:
+    """Where the routes of this GPUStack are. A gateway in another namespace reads
+    them there too, but the Server may not write ingresses next to it."""
+    cfg = get_global_config()
+    return (cfg.get_namespace() if cfg else None) or gateway_namespace
+
+
+def _upstreams_ingress(namespace: str, names: Set[str]) -> k8s_client.V1Ingress:
+    server = next(
+        (n for n in sorted(names) if n.startswith(("gpustack.", "gpustack-worker."))),
+        "gpustack.static:80",
+    )
+    cfg = get_global_config()
+    # Every share but the Server's is 0: that keeps the upstream in use, and
+    # leaves it out of what Envoy may choose from.
+    destinations = [f"100% {server}"]
+    destinations += [f"0% {name}" for name in sorted(names - {server})]
+    # Higress takes only one of two routes with the same path and condition. The
+    # namespace keeps those of several GPUStacks behind one gateway apart.
+    path = wrap_route(f"/{upstreams_ingress_name}/{namespace}", "Exact")
+    return k8s_client.V1Ingress(
+        api_version="networking.k8s.io/v1",
+        kind="Ingress",
+        metadata=k8s_client.V1ObjectMeta(
+            name=upstreams_ingress_name,
+            labels=managed_labels,
+            annotations={
+                _DESTINATION_ANNOTATION: "\n".join(destinations),
+                _UPSTREAMS_MATCHER: _MATCHES_NOTHING,
+            },
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=cfg.gateway_ingress_class if cfg else "higress",
+            rules=[
+                k8s_client.V1IngressRule(
+                    http=k8s_client.V1HTTPIngressRuleValue(paths=[path])
+                )
+            ],
+        ),
+    )
+
+
+def _upstream_names(ingress: Optional[k8s_client.V1Ingress]) -> Set[str]:
+    annotations = (ingress.metadata.annotations if ingress else None) or {}
+    lines = annotations.get(_DESTINATION_ANNOTATION, "").splitlines()
+    return {line.split()[-1] for line in lines if line.strip()}
+
+
+def _is_same_route(one: k8s_client.V1Ingress, other: k8s_client.V1Ingress) -> bool:
+    def facts(ingress: k8s_client.V1Ingress) -> Tuple[Any, ...]:
+        annotations = ingress.metadata.annotations or {}
+        return (
+            annotations.get(_DESTINATION_ANNOTATION),
+            annotations.get(_UPSTREAMS_MATCHER),
+            ingress.spec.ingress_class_name,
+            [p.path for r in ingress.spec.rules or [] if r.http for p in r.http.paths],
+        )
+
+    return facts(one) == facts(other)
+
+
+async def _read_upstreams_ingress(
+    api: k8s_client.NetworkingV1Api, namespace: str
+) -> Optional[k8s_client.V1Ingress]:
+    try:
+        return await api.read_namespaced_ingress(
+            name=upstreams_ingress_name, namespace=namespace
+        )
+    except ApiException as e:
+        if e.status != 404:
+            raise
+        return None
+
+
+async def _write_upstreams_ingress(
+    api: k8s_client.NetworkingV1Api,
+    namespace: str,
+    existing: Optional[k8s_client.V1Ingress],
+    names: Set[str],
+) -> None:
+    """Store the names, unless the route was written since ``existing`` was read."""
+    body = _upstreams_ingress(namespace, names)
+    if existing is None:
+        await api.create_namespaced_ingress(namespace=namespace, body=body)
+    elif not _is_same_route(existing, body):
+        body.metadata.resource_version = existing.metadata.resource_version
+        await api.replace_namespaced_ingress(
+            name=upstreams_ingress_name, namespace=namespace, body=body
+        )
+
+
+@contextmanager
+def _upstreams_ingress_may_be_refused(namespace: str):
+    """Go on without the route where the Server has no right to it."""
+    try:
+        yield
+        _refused_upstreams.discard(namespace)
+    except ApiException as e:
+        if e.status not in (401, 403):
+            raise
+        if namespace not in _refused_upstreams:
+            logger.warning(
+                "No permission for ingress %s in namespace %s: status %s. The gateway"
+                " may keep the old address of an upstream that no route names.",
+                upstreams_ingress_name,
+                namespace,
+                e.status,
+            )
+        _refused_upstreams.add(namespace)
+
+
+async def _edit_upstream_names(
+    client: NetworkingHigressIoV1Api,
+    gateway_namespace: str,
+    edit: Callable[[Set[str]], Awaitable[Set[str]]],
+) -> None:
+    """Change the names of the route. After a conflict ``edit`` decides again, from
+    what is stored by then."""
+    namespace = _upstreams_namespace(gateway_namespace)
+    api = client.ingress_api
+    with _upstreams_ingress_may_be_refused(namespace):
+        for attempt in range(_UPSTREAMS_WRITES):
+            try:
+                async with hold_shared_object_lock(
+                    "Ingress", namespace, upstreams_ingress_name
+                ):
+                    existing = await _read_upstreams_ingress(api, namespace)
+                    names = await edit(_upstream_names(existing))
+                    await _write_upstreams_ingress(api, namespace, existing, names)
+                return
+            except ApiException as e:
+                if e.status != 409 or attempt == _UPSTREAMS_WRITES - 1:
+                    raise
+            await asyncio.sleep(random.uniform(0, 0.05) * attempt)
+
+
+async def _name_upstreams(
+    client: NetworkingHigressIoV1Api, gateway_namespace: str, needed: Set[str]
+) -> None:
+    """Have the gateway follow the address of these upstreams, used or not.
+
+    The control plane of Higress (``onlyPushRouteCluster``, on by default) does
+    not tell Envoy of a new address while no route names the upstream, and does
+    not make up for it when an existing route turns to it: Envoy then asks the
+    old address. Many upstreams have no route for a while, such as the entry of
+    a deployment that has replicas at the moment.
+
+    One ingress therefore names them all. No request can meet its condition, and
+    if one did, it would only reach the Server, like any other without a route.
+
+    This only adds. A name without an upstream does no harm, and only
+    tidy_upstream_names takes one away.
+    """
+
+    async def add(names: Set[str]) -> Set[str]:
+        return names | needed
+
+    await _edit_upstream_names(client, gateway_namespace, add)
+
+
+async def tidy_upstream_names(
+    client: NetworkingHigressIoV1Api,
+    gateway_namespace: str,
+    unused: Set[str],
+    bridge_name: str = default_mcp_bridge_name,
+) -> Set[str]:
+    """Take away the names whose upstreams are gone, and add missing ones.
+
+    Args:
+        unused: The names without an upstream at the last look. Only those that
+            still have none go: the others may be of a Server that writes the
+            bridge next.
+
+    Returns:
+        The names without an upstream at this look.
+    """
+    idle: Set[str] = set()
+
+    async def live_names() -> Set[str]:
+        bridge = await _read_mcp_bridge(client, gateway_namespace, bridge_name)
+        return _service_names(bridge.spec.registries if bridge else None)
+
+    async def tidy(names: Set[str]) -> Set[str]:
+        nonlocal idle
+        live = await live_names()
+        idle = names - live
+        return live | (idle - unused)
+
+    await _edit_upstream_names(client, gateway_namespace, tidy)
+    # An upstream may have come back before its name went. One that comes later
+    # than this look is seen by its writer, who looks after writing the bridge.
+    await _name_upstreams(client, gateway_namespace, await live_names())
+    return idle
+
+
+async def keep_upstream_names_tidy(
+    cfg: Config,
+    first: float = _UPSTREAMS_FIRST_TIDY_SECONDS,
+    interval: float = _UPSTREAMS_TIDY_SECONDS,
+) -> None:
+    """The loop of the leading Server around tidy_upstream_names. It never ends."""
+    from gpustack.gateway import get_async_k8s_config
+
+    unused: Set[str] = set()
+    async with k8s_client.ApiClient(get_async_k8s_config(cfg=cfg)) as api_client:
+        client = NetworkingHigressIoV1Api(api_client)
+        await asyncio.sleep(first)
+        while True:
+            try:
+                unused = await tidy_upstream_names(
+                    client, cfg.gateway_namespace, unused
+                )
+            except Exception as e:
+                unused = set()
+                logger.warning("Cannot tidy ingress %s: %s", upstreams_ingress_name, e)
+            await asyncio.sleep(interval)
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_mcp_bridge(
     client: NetworkingHigressIoV1Api,
@@ -1675,19 +2018,55 @@ async def ensure_mcp_bridge(
     desired_proxies: List[McpBridgeProxy] = None,
     to_delete_proxies_prefix: Optional[str] = None,
     to_delete_proxies_names: Optional[List[str]] = None,
+    to_keep_names: Optional[Set[str]] = None,
 ):
-    # Merge against the latest snapshot. Lock one attempt so another writer
-    # can make progress during retry backoff.
+    """Bring one caller's share of the bridge up to date.
+
+    Every deployment and provider has its upstreams in the same object, so a
+    write is a read-modify-write of everybody's entries. The API server built
+    into the all-in-one image accepts several writes of the same revision when
+    they arrive together, and all but one of them are lost. Writers of this
+    process therefore take turns, from the first read on.
+    """
+
+    before: Set[str] = set()
+
+    def update(bridge: McpBridge) -> bool:
+        nonlocal before
+        before = _service_names(bridge.spec.registries)
+        registry_need_update, registry_list = diff_registries(
+            existing=bridge.spec.registries or [],
+            desired=desired_registries,
+            to_delete_prefix=to_delete_prefix,
+            to_delete_names=to_delete_names,
+            to_keep_names=to_keep_names,
+        )
+        proxy_need_update = False
+        proxy_list = bridge.spec.proxies or []
+        if desired_proxies is not None:
+            proxy_need_update, proxy_list = diff_proxies(
+                existing=bridge.spec.proxies or [],
+                desired=desired_proxies,
+                to_delete_prefix=to_delete_proxies_prefix,
+                to_delete_names=to_delete_proxies_names,
+            )
+        if not registry_need_update and not proxy_need_update:
+            return False
+        registry_list.sort(key=lambda r: r.name or "")
+        proxy_list.sort(key=lambda r: r.name or "")
+        bridge.spec.registries = registry_list
+        bridge.spec.proxies = proxy_list
+        return True
+
     async with hold_shared_object_lock(MCP_BRIDGE_KIND, namespace, mcp_bridge_name):
-        existing_bridge = None
-        try:
-            mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
-            existing_bridge = McpBridge.model_validate(mcpbridge_dict)
-        except ApiException as e:
-            if e.status != 404:
-                raise
-        if existing_bridge is None:
-            mcpbridge_body = McpBridge(
+        bridge = await _read_mcp_bridge(client, namespace, mcp_bridge_name)
+        needs_write = bridge is None or await asyncio.to_thread(update, bridge)
+        if not needs_write:
+            await _name_upstreams(client, namespace, before)
+            return
+        if bridge is None:
+            before = set()
+            body = McpBridge(
                 metadata={
                     "name": mcp_bridge_name,
                     "namespace": namespace,
@@ -1697,43 +2076,17 @@ async def ensure_mcp_bridge(
                     registries=desired_registries, proxies=desired_proxies
                 ),
             )
-            await client.create_mcpbridge(
-                namespace=namespace,
-                body=mcpbridge_body,
-            )
-            logger.info(
-                f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}."
-            )
+            write, done = partial(client.create_mcpbridge, body=body), "Created"
         else:
-            registry_need_update, registry_list = diff_registries(
-                existing=existing_bridge.spec.registries or [],
-                desired=desired_registries,
-                to_delete_prefix=to_delete_prefix,
-                to_delete_names=to_delete_names,
-            )
-            proxy_need_update = False
-            proxy_list = existing_bridge.spec.proxies or []
-            if desired_proxies is not None:
-                proxy_need_update, proxy_list = diff_proxies(
-                    existing=existing_bridge.spec.proxies or [],
-                    desired=desired_proxies,
-                    to_delete_prefix=to_delete_proxies_prefix,
-                    to_delete_names=to_delete_proxies_names,
-                )
-
-            if registry_need_update or proxy_need_update:
-                registry_list.sort(key=lambda r: r.name or "")
-                proxy_list.sort(key=lambda r: r.name or "")
-                existing_bridge.spec.registries = registry_list
-                existing_bridge.spec.proxies = proxy_list
-                await client.edit_mcpbridge(
-                    name=mcp_bridge_name,
-                    namespace=namespace,
-                    body=existing_bridge,
-                )
-                logger.info(
-                    f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
-                )
+            body = bridge
+            write = partial(client.edit_mcpbridge, name=mcp_bridge_name, body=body)
+            done = "Updated"
+        after = _service_names(body.spec.registries)
+        await _name_upstreams(client, namespace, before | after)
+        await write(namespace=namespace)
+        logger.info(f"{done} MCP Bridge {mcp_bridge_name} in namespace {namespace}.")
+        # The leading Server may have taken a name away that was unused so far.
+        await _name_upstreams(client, namespace, after)
 
 
 # Higress' spelling of the TLS version enum on an Ingress: dots, not the
@@ -1813,6 +2166,41 @@ def gateway_tls_annotations() -> Dict[str, str]:
     return annotations
 
 
+# When the gateway may send a request again. An engine must not work on the same
+# request twice, and once a request was sent nobody knows whether it began. So
+# only what never left the gateway counts: no connection was made, or the
+# upstream turned the stream away unprocessed. A 502 or 503 does not count, that
+# is also how a Worker reports an engine that broke off.
+#
+# Higress has no word for this. Its "error" and "timeout" stand for any 5xx, a
+# broken connection included. What follows "http_" is handed to Envoy's retry_on
+# as it is, though, which is how Envoy's own conditions get there. Without
+# "non_idempotent" a POST would not be sent again in any case.
+_RETRY_BEFORE_SENDING = "non_idempotent,http_connect-failure,http_refused-stream"
+
+# With other Servers behind the gateway there is one more case: a Server that
+# stops hands back the requests it holds, and says of each that no engine had it.
+# Envoy takes the name of that header from the request. The gateway adds it after
+# it dropped what the client sent, and does not pass it on.
+#
+# Envoy believes whoever answers, whatever the status. So this is only for routes
+# that lead nowhere but to Servers, see ``cold_start.may_ask_another_server``: an
+# engine or a provider that sent the header would be given the request again.
+#
+# More than one retry may be needed to reach the other Server: Envoy avoids the one
+# that failed only for a few draws, and prefers whoever has the fewest requests.
+_RETRY_ANNOTATION = "higress.io/proxy-next-upstream"
+_RETRIES_ANNOTATION = "higress.io/proxy-next-upstream-tries"
+_RETRIES = "2"
+_RETRY_ELSEWHERE = {
+    _RETRIES_ANNOTATION: "5",
+    _RETRY_ANNOTATION: f"{_RETRY_BEFORE_SENDING},http_retriable-headers",
+    "higress.io/request-header-control-add": (
+        f"x-envoy-retriable-header-names {RETRY_ELSEWHERE_HEADER}"
+    ),
+}
+
+
 def generate_model_ingress(
     ingress_name: str,
     namespace: str,
@@ -1825,21 +2213,31 @@ def generate_model_ingress(
     extra_annotations: Optional[Dict[str, str]] = None,
     ingress_class_name: str = "higress",
     tls_protocol_annotations: Optional[Dict[str, str]] = None,
+    retry_elsewhere: bool = False,
 ) -> k8s_client.V1Ingress:
-    retry_policies = "error,timeout,http_503,http_502,non_idempotent"
     matcher_op = "exact"
     annotations = {
         "higress.io/rewrite-target": "/$1$3",
         "higress.io/destination": destinations,
         "higress.io/ignore-path-case": 'true',
-        "higress.io/proxy-next-upstream-tries": '2',
-        "higress.io/proxy-next-upstream": retry_policies,
+        _RETRIES_ANNOTATION: _RETRIES,
+        _RETRY_ANNOTATION: _RETRY_BEFORE_SENDING,
+        # What an upstream says to the gateway or the Activator about retries is
+        # not for clients. Envoy has read it by the time the route removes it.
+        "higress.io/response-header-control-remove": ",".join(
+            (
+                ENVOY_RATELIMITED_HEADER,
+                RETRY_ELSEWHERE_HEADER,
+            )
+        ),
         **higress_http_header_matcher(matcher_op, "x-higress-llm-model", route_name),
         # Copied off the anchor Ingress, not read from the environment: these
         # routes share a TLS listener with it, so a bound set on one and not the
         # other is a bound Higress may or may not end up applying.
         **(tls_protocol_annotations or {}),
     }
+    if retry_elsewhere:
+        annotations.update(_RETRY_ELSEWHERE)
     if extra_annotations is not None:
         annotations.update(extra_annotations)
     metadata = k8s_client.V1ObjectMeta(
@@ -2031,11 +2429,14 @@ def model_instances_registry_list(
     model_instances: List[Union[ModelInstance, ModelInstancePublic]],
     workers: Optional[Dict[int, Worker]] = None,
     downstream_model_name: Optional[str] = None,
+    include_draining: bool = False,
 ) -> DestinationTupleList:
     registries: DestinationTupleList = []
     for model_instance in model_instances:
         if get_model_instance_workloads(model_instance) is not None:
-            endpoints = model_instance_endpoints(model_instance)
+            endpoints = model_instance_endpoints(
+                model_instance, include_draining=include_draining
+            )
             instance_registries = []
             for endpoint in endpoints:
                 worker = (workers or {}).get(endpoint.worker_id)
@@ -2045,7 +2446,10 @@ def model_instances_registry_list(
                     continue
                 instance_registries.append(
                     model_instance_registry(
-                        model_instance, worker=worker, endpoint=endpoint
+                        model_instance,
+                        worker=worker,
+                        endpoint=endpoint,
+                        include_draining=include_draining,
                     )
                 )
             # Maintenance withdraws only its API; invalid ownership or runtime
@@ -2068,7 +2472,7 @@ def model_instances_registry_list(
 def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
     return (
         worker is not None
-        and not maintenance_inference_path_unavailable(worker)
+        and worker.deleted_at is None
         and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
         and worker.get_proxy_address() is None
     )
@@ -2080,21 +2484,22 @@ def _pending_tunnel_workload_service_names(
 ) -> Set[str]:
     endpoint_names: Set[str] = set()
     has_pending_tunnel = False
-    for endpoint in model_instance_endpoints(model_instance):
+    endpoints = model_instance_endpoints(
+        model_instance, include_draining=True
+    ) or _prospective_model_instance_endpoints(model_instance)
+    for endpoint in endpoints:
         worker = (workers or {}).get(endpoint.worker_id)
         owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
-        if owns_endpoint and maintenance_inference_path_unavailable(worker):
-            continue
-        if owns_endpoint and _is_pending_tunnel_worker(worker):
+        if not owns_endpoint:
+            return set()
+        if _is_pending_tunnel_worker(worker):
             has_pending_tunnel = True
             endpoint_names.add(f"{endpoint.registry_name}.static")
             continue
-        registry = model_instance_registry(
-            model_instance, worker=worker, endpoint=endpoint
-        )
-        if registry is None:
+        name = _prospective_registry_service_name(endpoint, workers)
+        if name is None:
             return set()
-        endpoint_names.add(registry.get_service_name())
+        endpoint_names.add(name)
     return endpoint_names if has_pending_tunnel else set()
 
 
@@ -2102,19 +2507,17 @@ def pending_tunnel_service_names(
     model_instances: List[Union[ModelInstance, ModelInstancePublic]],
     workers: Optional[Dict[int, Worker]] = None,
 ) -> Set[str]:
-    """Return service names for RUNNING instances on TUNNEL workers whose
-    tunnel proxy address is not yet populated.
+    """Return service names for instances on TUNNEL workers whose tunnel
+    proxy address is not yet populated.
 
-    A worker restarting into tunnel mode updates ``proxy_mode`` before its
-    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
-    deployment's static service names in ai-proxy across that window avoids
-    stripping upstream credential injection while routing transitions onto
-    the tunnel proxy.
+    A worker restarting, entering maintenance, or disconnecting in tunnel mode
+    can clear ``proxy_address`` while its instances are in any lifecycle state.
+    Keeping the deployment's static service names in ai-proxy across that
+    window avoids stripping upstream credential injection while routing
+    transitions onto or off the tunnel proxy.
     """
     names: Set[str] = set()
     for model_instance in model_instances:
-        if model_instance.state != ModelInstanceStateEnum.RUNNING:
-            continue
         if get_model_instance_workloads(model_instance) is not None:
             names.update(
                 _pending_tunnel_workload_service_names(model_instance, workers)
@@ -2124,6 +2527,95 @@ def pending_tunnel_service_names(
         if _is_pending_tunnel_worker(worker):
             names.add(f"{model_instance_prefix(model_instance)}.static")
     return names
+
+
+_DESTINATION_ANNOTATION = "higress.io/destination"
+
+
+@retry(
+    retry=retry_if_exception(lambda e: isinstance(e, ApiException) and e.status == 409),
+    stop=stop_after_attempt(5),
+    wait=wait_random_exponential(multiplier=0.05, max=1),
+    reraise=True,
+)
+async def add_model_ingress_destinations(
+    ingress_name: str,
+    namespace: str,
+    destinations: DestinationTupleList,
+    networking_api: k8s_client.NetworkingV1Api,
+    only_if: Optional[Callable[[], Awaitable[bool]]] = None,
+    retry_elsewhere: bool = False,
+) -> bool:
+    """Add the upstreams a route is about to name to its existing ingress,
+    keeping the ones it names now. Returns whether the ingress was written.
+
+    The gateway builds an upstream cluster only once an ingress refers to it
+    (Higress ``onlyPushRouteCluster``), while the LB plugin picks a cluster
+    by name from its own rule. A rule that names a new replica before the
+    ingress does sends requests to a cluster that does not exist yet: an
+    empty 503, ``cluster_not_found``. Called before the rule is written;
+    ``ensure_model_ingress`` afterwards settles the exact list, so a
+    replica that went away leaves the ingress only after the rule. The
+    weights written here are even and do not route anything: the LB
+    plugin's cluster_header choice displaces them. ``only_if`` is asked
+    only when there is something to write, and nothing is written unless it
+    holds.
+
+    Without ``retry_elsewhere`` the same write takes that retry off the route,
+    also when no upstream is missing: the rule may send requests to a backup
+    that the ingress does not name. The retry is only ever added by
+    ``ensure_model_ingress``, once nothing else is named any more.
+    """
+    async with hold_shared_object_lock("Ingress", namespace, ingress_name):
+        try:
+            existing: k8s_client.V1Ingress = (
+                await networking_api.read_namespaced_ingress(
+                    name=ingress_name, namespace=namespace
+                )
+            )
+        except ApiException as e:
+            if e.status == 404:
+                return False
+            raise
+        metadata = existing.metadata or k8s_client.V1ObjectMeta()
+        annotations = dict(metadata.annotations or {})
+        current = [
+            line.split(None, 1)[1].strip()
+            for line in annotations.get(_DESTINATION_ANNOTATION, "").splitlines()
+            if len(line.split(None, 1)) == 2
+        ]
+        wanted = [
+            registry.get_service_name_with_port() for _, _, registry in destinations
+        ]
+        missing = [name for name in dict.fromkeys(wanted) if name not in current]
+        loses_retry = not retry_elsewhere and any(
+            annotations.get(key) == value for key, value in _RETRY_ELSEWHERE.items()
+        )
+        if not (missing or loses_retry) or (
+            only_if is not None and not await only_if()
+        ):
+            return False
+        if missing:
+            names = list(dict.fromkeys(current + missing))
+            percentages = hamilton_calculate_weight([(1, len(names))])
+            annotations[_DESTINATION_ANNOTATION] = "\n".join(
+                f"{percentage}% {name}" for percentage, name in zip(percentages, names)
+            )
+        if loses_retry:
+            for key in _RETRY_ELSEWHERE:
+                annotations.pop(key, None)
+            annotations[_RETRY_ANNOTATION] = _RETRY_BEFORE_SENDING
+            annotations[_RETRIES_ANNOTATION] = _RETRIES
+        metadata.annotations = annotations
+        existing.metadata = metadata
+        await networking_api.replace_namespaced_ingress(
+            name=ingress_name, namespace=namespace, body=existing
+        )
+        logger.info(
+            f"Prepared model ingress {ingress_name} for its LB rule, "
+            f"added upstreams: {', '.join(missing) or 'none'}"
+        )
+        return True
 
 
 def _prospective_model_instance_endpoints(
@@ -2193,19 +2685,62 @@ def _prospective_registry_service_name(
     endpoint: ModelInstanceEndpoint,
     workers: Optional[Dict[int, Worker]],
 ) -> Optional[str]:
-    """Resolve an endpoint's service name from its worker's proxy identity."""
+    """Resolve an endpoint's ai-proxy service name from its worker's proxy identity.
+
+    Retains service names across maintenance and disconnected tunnel states so
+    ai-proxy does not strip upstream credentials during withdrawal or recovery.
+    """
     worker = (workers or {}).get(endpoint.worker_id)
-    if worker is None or maintenance_inference_path_unavailable(worker):
+    if worker is None or worker.deleted_at is not None:
         return None
     name = endpoint.registry_name
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+        return f"{name}.static"
     if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
         registry = _worker_reserve_proxy_registry(worker, name)
         return registry.get_service_name() if registry is not None else None
-    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
-        registry = _worker_tunnel_proxy_registry(worker, name)
-        return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
-    if not address:
+    if not _is_valid_worker_endpoint(address, endpoint.port):
+        return None
+    return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+
+
+def _legacy_ai_proxy_service_name(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Optional[str]:
+    """Resolve a legacy instance's ai-proxy service name.
+
+    Retains credentials across maintenance, disconnected tunnels, and
+    pre-port scheduling or initialization states while preserving host and
+    port security validation.
+    """
+    worker = (
+        (workers or {}).get(model_instance.worker_id)
+        if model_instance.worker_id is not None
+        else None
+    )
+    if worker is not None and worker.deleted_at is not None:
+        worker = None
+    name = model_instance_prefix(model_instance)
+    if worker is not None:
+        if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+            return f"{name}.static"
+        if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
+            registry = _worker_reserve_proxy_registry(worker, name)
+            if registry is not None:
+                return registry.get_service_name()
+            address = worker.advertise_address or worker.ip
+            if worker.port is None and _is_valid_worker_address(address):
+                return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+            return None
+    address = model_instance.worker_advertise_address or model_instance.worker_ip
+    if not address and worker is not None:
+        address = worker.advertise_address or worker.ip
+    if model_instance.port is not None:
+        if not _is_valid_worker_endpoint(address, model_instance.port):
+            return None
+    elif not _is_valid_worker_address(address):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 
@@ -2232,6 +2767,43 @@ def prospective_model_instance_service_names(
     return names
 
 
+def model_instances_ai_proxy_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Resolve all ai-proxy service names for a deployment's instances.
+
+    Unlike ``model_instances_registry_list`` (which governs live routing and
+    McpBridge upstreams), this retains service names across maintenance,
+    disconnected tunnel workers, draining teardown, and pre-port legacy
+    initialization so upstream credential injection is not stripped while
+    requests may still reach or begin reaching an instance.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if get_model_instance_workloads(model_instance) is not None:
+            endpoints = list(_prospective_model_instance_endpoints(model_instance))
+            seen_keys = {
+                (endpoint.worker_id, endpoint.registry_name) for endpoint in endpoints
+            }
+            for endpoint in model_instance_endpoints(
+                model_instance, include_draining=True
+            ):
+                key = (endpoint.worker_id, endpoint.registry_name)
+                if key not in seen_keys:
+                    endpoints.append(endpoint)
+                    seen_keys.add(key)
+            for endpoint in endpoints:
+                service_name = _prospective_registry_service_name(endpoint, workers)
+                if service_name is not None:
+                    names.add(service_name)
+            continue
+        service_name = _legacy_ai_proxy_service_name(model_instance, workers)
+        if service_name is not None:
+            names.add(service_name)
+    return names
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_model_ingress(
     ingress_name: str,
@@ -2244,6 +2816,7 @@ async def ensure_model_ingress(
     included_generic_route: Optional[bool] = False,
     included_proxy_route: Optional[bool] = False,
     extra_annotations: Optional[Dict[str, str]] = None,
+    retry_elsewhere: bool = False,
 ):
     """
     Ensure the model ingress resource in Kubernetes matches the desired state.
@@ -2259,94 +2832,145 @@ async def ensure_model_ingress(
         tls_secret_name (Optional[str]): TLS secret name for HTTPS ingress.
         included_generic_route (bool): Whether to include a generic '/' route for fallback traffic. Used in worker gateway.
         included_proxy_route (bool): Whether to include a proxy route for model traffic (e.g., /model/proxy/{model_name}). Used in server gateway.
+        retry_elsewhere (bool): Whether another Server may take what one that stops hands back.
     """
-    if event_type == EventType.DELETED or not destinations:
+    async with hold_shared_object_lock("Ingress", namespace, ingress_name):
+        if event_type == EventType.DELETED or not destinations:
+            try:
+                await networking_api.delete_namespaced_ingress(
+                    name=ingress_name, namespace=namespace
+                )
+                logger.info(
+                    f"Deleted model ingress {ingress_name} for model route {route_name}"
+                )
+            except ApiException as e:
+                if e.status != 404:
+                    logger.error(f"Failed to delete ingress {ingress_name}: {e}")
+            return
+
+        expected_destinations = '\n'.join(
+            [
+                f"{persentage}% {registry.get_service_name_with_port()}"
+                for persentage, _, registry in destinations
+            ]
+        )
         try:
-            await networking_api.delete_namespaced_ingress(
-                name=ingress_name, namespace=namespace
-            )
-            logger.info(
-                f"Deleted model ingress {ingress_name} for model route {route_name}"
+            existing_ingress: Optional[k8s_client.V1Ingress] = (
+                await networking_api.read_namespaced_ingress(
+                    name=ingress_name, namespace=namespace
+                )
             )
         except ApiException as e:
             if e.status != 404:
-                logger.error(f"Failed to delete ingress {ingress_name}: {e}")
-        return
-
-    expected_destinations = '\n'.join(
-        [
-            f"{persentage}% {registry.get_service_name_with_port()}"
-            for persentage, _, registry in destinations
-        ]
-    )
-    try:
-        existing_ingress: Optional[k8s_client.V1Ingress] = (
-            await networking_api.read_namespaced_ingress(
-                name=ingress_name, namespace=namespace
-            )
+                logger.error(f"Failed to get ingress {ingress_name}: {e}")
+                return
+            existing_ingress = None
+        anchor = await mirror_from_anchor_ingress(
+            network_v1_client=networking_api,
+            gateway_namespace=namespace,
+            target_ingress_name=GATEWAY_MIRROR_INGRESS_NAME,
         )
-    except ApiException as e:
-        if e.status != 404:
-            logger.error(f"Failed to get ingress {ingress_name}: {e}")
-            return
-        existing_ingress = None
-    anchor = await mirror_from_anchor_ingress(
-        network_v1_client=networking_api,
-        gateway_namespace=namespace,
-        target_ingress_name=GATEWAY_MIRROR_INGRESS_NAME,
-    )
-    hostname, tls = anchor.hostname, anchor.tls
-    expected_ingress = generate_model_ingress(
-        ingress_name=ingress_name,
-        route_name=route_name,
-        namespace=namespace,
-        destinations=expected_destinations,
-        hostname=hostname,
-        tls=tls,
-        included_generic_route=included_generic_route,
-        included_proxy_route=included_proxy_route,
-        extra_annotations=extra_annotations,
-        ingress_class_name=ingress_class_name,
-        tls_protocol_annotations=anchor.tls_protocol_annotations,
-    )
-
-    if existing_ingress is None:
-        await networking_api.create_namespaced_ingress(
+        hostname, tls = anchor.hostname, anchor.tls
+        expected_ingress = generate_model_ingress(
+            ingress_name=ingress_name,
+            route_name=route_name,
             namespace=namespace,
-            body=expected_ingress,
+            destinations=expected_destinations,
+            hostname=hostname,
+            tls=tls,
+            included_generic_route=included_generic_route,
+            included_proxy_route=included_proxy_route,
+            extra_annotations=extra_annotations,
+            ingress_class_name=ingress_class_name,
+            tls_protocol_annotations=anchor.tls_protocol_annotations,
+            retry_elsewhere=retry_elsewhere,
         )
-        logger.info(
-            f"Created model ingress {ingress_name} for model route {route_name}"
-        )
-    else:
-        is_equal = mcp_ingress_equal(
-            existing=existing_ingress, expected=expected_ingress
-        )
-        if not is_equal:
-            existing_ingress.spec = expected_ingress.spec
-            metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
-            metadata.annotations = metadata.annotations or {}
-            expected_higress_keys = set()
-            for key, value in (expected_ingress.metadata.annotations or {}).items():
-                if key.startswith("higress.io"):
-                    metadata.annotations[key] = value
-                    expected_higress_keys.add(key)
-            to_delete = [
-                key
-                for key in metadata.annotations.keys()
-                if key.startswith("higress.io") and key not in expected_higress_keys
-            ]
-            for key in to_delete:
-                del metadata.annotations[key]
 
-            await networking_api.replace_namespaced_ingress(
-                name=ingress_name,
+        if existing_ingress is None:
+            await networking_api.create_namespaced_ingress(
                 namespace=namespace,
-                body=existing_ingress,
+                body=expected_ingress,
             )
             logger.info(
-                f"Updated model ingress {ingress_name} for model route {route_name}"
+                f"Created model ingress {ingress_name} for model route {route_name}"
             )
+        else:
+            is_equal = mcp_ingress_equal(
+                existing=existing_ingress, expected=expected_ingress
+            )
+            if not is_equal:
+                existing_ingress.spec = expected_ingress.spec
+                metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
+                metadata.annotations = metadata.annotations or {}
+                expected_higress_keys = set()
+                for key, value in (expected_ingress.metadata.annotations or {}).items():
+                    if key.startswith("higress.io"):
+                        metadata.annotations[key] = value
+                        expected_higress_keys.add(key)
+                to_delete = [
+                    key
+                    for key in metadata.annotations.keys()
+                    if key.startswith("higress.io") and key not in expected_higress_keys
+                ]
+                for key in to_delete:
+                    del metadata.annotations[key]
+
+                await networking_api.replace_namespaced_ingress(
+                    name=ingress_name,
+                    namespace=namespace,
+                    body=existing_ingress,
+                )
+                logger.info(
+                    f"Updated model ingress {ingress_name} for model route {route_name}"
+                )
+
+
+def _comparable_wasm_plugin_spec(spec: Optional[WasmPluginSpec]) -> Dict[str, Any]:
+    """A spec as the gateway stores it, for telling whether a write changes it.
+
+    The gateway drops an empty ``matchRules`` list when it stores the CR, so
+    a spec rendered with no route rules never compares equal to the one read
+    back. Treated as different, every reconcile rewrote the CR unchanged, and
+    each rewrite made the gateway push its configuration again.
+    """
+    dumped = spec.model_dump(exclude_none=True) if spec else {}
+    if dumped.get("matchRules") == []:
+        dumped.pop("matchRules")
+    return dumped
+
+
+def _prepare_wasm_plugin_action(
+    data: Optional[Dict[str, Any]],
+    name: str,
+    namespace: str,
+    spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
+    labels: Dict[str, str],
+) -> Tuple[Literal["noop", "create", "edit"], Optional[WasmPlugin]]:
+    """Validate, diff, and compare a WasmPlugin spec off the event loop."""
+    current_plugin = WasmPlugin.model_validate(data) if data is not None else None
+    current_spec = getattr(current_plugin, "spec", None)
+    expected = spec_diff(copy.deepcopy(current_spec))
+    if expected is None:
+        return "noop", None
+    if current_plugin is None:
+        return (
+            "create",
+            WasmPlugin(
+                metadata={
+                    "name": name,
+                    "namespace": namespace,
+                    "labels": labels,
+                },
+                spec=expected,
+            ),
+        )
+    if match_labels(current_plugin.metadata.get("labels", {}), labels):
+        comparable_current = _comparable_wasm_plugin_spec(current_plugin.spec)
+        comparable_expected = _comparable_wasm_plugin_spec(expected)
+        if comparable_current != comparable_expected:
+            current_plugin.spec = expected
+            return "edit", current_plugin
+    return "noop", None
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
@@ -2357,57 +2981,63 @@ async def ensure_wasm_plugin(
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
 ):
-    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
-        labels = copy.deepcopy(managed_labels)
-        if extra_labels:
-            labels.update(extra_labels)
-        current_plugin = None
+    """Create or edit a WasmPlugin so that it matches what ``spec_diff`` renders.
+
+    Many callers own a share of the same object, so a write is a
+    read-modify-write of everybody's entries. The API server built into the
+    all-in-one image accepts several writes of the same revision when they
+    arrive together, and all but one of them are lost. Writers of this process
+    therefore take turns, from the first read on. A write carries the revision
+    that was read, so one of another process in between is refused with 409 and
+    the retry starts over from what that process wrote. Two that arrive in the
+    same moment are not refused, so every write is looked up once more and
+    repeated if it is gone.
+    """
+    labels = copy.deepcopy(managed_labels)
+    if extra_labels:
+        labels.update(extra_labels)
+
+    async def read() -> Optional[Dict[str, Any]]:
         try:
-            data: Dict[str, Any] = await api.get_wasmplugin(
-                namespace=namespace, name=name
-            )
-            current_plugin = WasmPlugin.model_validate(data)
+            return await api.get_wasmplugin(namespace=namespace, name=name)
         except ApiException as e:
-            if e.status == 404:
-                current_plugin = None
-            else:
+            if e.status != 404:
                 raise
-        current_spec = getattr(current_plugin, 'spec', None)
-        expected = spec_diff(copy.deepcopy(current_spec))
-        if expected is None:
-            # No owner can author this CR's spec (e.g. a capability whose
-            # module is unavailable): an absent CR stays absent rather than
-            # being created with an empty spec.
+            return None
+
+    async def prepare(data: Optional[Dict[str, Any]]):
+        return await asyncio.to_thread(
+            _prepare_wasm_plugin_action, data, name, namespace, spec_diff, labels
+        )
+
+    async def confirm(written: Any):
+        # Two writes of the same moment end up with the same new revision, so
+        # only the content tells which of them was kept.
+        if not isinstance(written, dict):
             return
-        if current_plugin is None:
-            wasm_plugin_body = WasmPlugin(
-                metadata={
-                    "name": name,
-                    "namespace": namespace,
-                    "labels": labels,
-                },
-                spec=expected,
-            )
-            await api.create_wasmplugin(
+        stored = await read()
+        if stored is not None and stored == written:
+            return
+        if (await prepare(stored))[0] != "noop":
+            raise RuntimeError(f"Another write replaced the one of WasmPlugin {name}")
+
+    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
+        action, body = await prepare(await read())
+        if action == "create" and body is not None:
+            written = await api.create_wasmplugin(
                 namespace=namespace,
-                body=wasm_plugin_body,
+                body=body,
             )
+            await confirm(written)
             logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
-        elif match_labels(current_plugin.metadata.get("labels", {}), labels):
-            current_spec = (
-                current_plugin.spec.model_dump(exclude_none=True)
-                if current_plugin.spec
-                else {}
+        elif action == "edit" and body is not None:
+            written = await api.edit_wasmplugin(
+                namespace=namespace,
+                name=name,
+                body=body,
             )
-            expected_spec = expected.model_dump(exclude_none=True) if expected else {}
-            if current_spec != expected_spec:
-                current_plugin.spec = expected
-                await api.edit_wasmplugin(
-                    namespace=namespace,
-                    name=name,
-                    body=current_plugin,
-                )
-                logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+            await confirm(written)
+            logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
 
 
 async def cleanup_model_mapper(
@@ -2536,6 +3166,7 @@ async def ensure_model_mcp_bridge(
     namespace: str,
     cluster_id: int,
     workers: Optional[Dict[int, Worker]] = None,
+    extra_registries: Optional[List[McpBridgeRegistry]] = None,
 ) -> List[McpBridgeRegistry]:
     desired_registry: List[McpBridgeRegistry] = []
     to_delete_prefix: Optional[str] = model_prefix(model_id)
@@ -2543,9 +3174,9 @@ async def ensure_model_mcp_bridge(
         desired_registry = [
             registry
             for _, _, registry in model_instances_registry_list(
-                model_instances, workers
+                model_instances, workers, include_draining=True
             )
-        ]
+        ] + list(extra_registries or [])
     await ensure_mcp_bridge(
         client=networking_higress_api,
         namespace=namespace,
@@ -2570,6 +3201,10 @@ class AnchorIngressSettings:
     hostname: Optional[str] = None
     tls: Optional[List[V1IngressTLS]] = None
     tls_protocol_annotations: Dict[str, str] = dataclass_field(default_factory=dict)
+    # One entry per rule of the anchor, None for a rule without a host: the
+    # exact set of hosts (and host-less rules) a sibling Ingress has to serve
+    # to shadow the anchor on one path without widening what the anchor exposes.
+    hosts: List[Optional[str]] = dataclass_field(default_factory=list)
 
 
 async def mirror_from_anchor_ingress(
@@ -2611,10 +3246,11 @@ async def mirror_from_anchor_ingress(
     spec = getattr(ingress, 'spec', None)
     tls = getattr(spec, 'tls', None)
     hostname = None
+    hosts: List[Optional[str]] = []
     for rule in getattr(spec, 'rules', None) or []:
-        if rule.host:
+        hosts.append(getattr(rule, 'host', None))
+        if rule.host and hostname is None:
             hostname = rule.host
-            break
     anchor_annotations = getattr(metadata, 'annotations', None) or {}
     tls_protocol_annotations = {
         key: anchor_annotations[key]
@@ -2625,6 +3261,148 @@ async def mirror_from_anchor_ingress(
         hostname=hostname,
         tls=tls,
         tls_protocol_annotations=tls_protocol_annotations,
+        hosts=hosts,
+    )
+
+
+# The server's /v2 API route: a sibling of the anchor Ingress on one path, so
+# the gateway builds that route's filter chain without the inference Wasm
+# plugins.
+#
+# Every Worker watch stream to the server rides the anchor's ``/`` route, and
+# Envoy creates a context per request in every Wasm plugin in the chain. A
+# context pins the VM generation it was created in, and Higress' proactive
+# rebuild refuses to reclaim a generation that still has a live context -- so
+# for as long as the stream stays open, that worker thread's old VMs pile up.
+# A route-level ``FilterConfig{disabled: true}`` keeps a plugin out of the
+# chain entirely: no context, nothing pinned. Higress 2.2.8 (Envoy 1.36) is
+# the first release whose gateway honors it; older builds carry the field but
+# were never verified to act on it.
+API_ROUTE_PATH = "/v2"
+API_INGRESS_SUFFIX = "-api"
+API_ENVOYFILTER_SUFFIX = "-disable-wasm"
+MINIMUM_HIGRESS_VERSION = (2, 2, 8)
+# The label the Higress chart stamps on everything it deploys.
+HIGRESS_VERSION_LABEL = "app.kubernetes.io/version"
+# The plugins the /v2 route keeps. ext-auth answers for the gateway token and
+# API keys, and the header transformer strips the identity headers a client
+# must never be able to assert. The MCP provider is kept too: its source is
+# not in this repository, so "inert on /v2" could not be verified here, and
+# one more context is the cheaper mistake. Every other plugin the server
+# publishes is inert on /v2 (it matches model-route paths) and costs a context
+# per request for nothing. Literals, because ext_auth imports this module;
+# tests pin the two to the names the plugin builders return.
+WATCH_ISOLATION_RETAINED_PLUGINS = frozenset(
+    {"gpustack-llm-ext-auth", "gpustack-header-transformer", "gpustack-mcp-provider"}
+)
+
+
+def api_ingress_name() -> str:
+    return f"{GATEWAY_MIRROR_INGRESS_NAME}{API_INGRESS_SUFFIX}"
+
+
+def api_envoyfilter_name() -> str:
+    return f"{api_ingress_name()}{API_ENVOYFILTER_SUFFIX}"
+
+
+def api_route_name(cfg: Config) -> str:
+    """The Istio route name of the /v2 Ingress: namespaced when the Ingress
+    lives outside the gateway's namespace, bare otherwise (Higress qualifies
+    an Ingress name with its namespace only in the former case)."""
+    if cfg.get_namespace() == cfg.gateway_namespace:
+        return api_ingress_name()
+    return f"{cfg.get_namespace()}/{api_ingress_name()}"
+
+
+def disableable_watch_isolation_plugins(plugin_names: Iterable[str]) -> List[str]:
+    """The published WasmPlugin resource names the /v2 route turns off.
+
+    ``plugin_names`` are the resource names the server publishes (not the
+    manifest names), so the mapping from one to the other -- ext-auth and the
+    router are published under different names than their modules -- has
+    already happened. Sorted, so the EnvoyFilter spec is the same whatever
+    order the publication pass produced.
+    """
+    return sorted(
+        {name for name in plugin_names if name not in WATCH_ISOLATION_RETAINED_PLUGINS}
+    )
+
+
+def parse_higress_version(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """``2.2.8`` or ``v2.2.8`` as ``(2, 2, 8)``; None for anything else.
+
+    A pre-release or build suffix (``2.2.8-rc.1``) is accepted and ignored.
+    """
+    if not value:
+        return None
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def higress_supports_watch_isolation(version: str) -> bool:
+    parsed = parse_higress_version(version)
+    return parsed is not None and parsed >= MINIMUM_HIGRESS_VERSION
+
+
+def generate_api_ingress(
+    name: str,
+    namespace: str,
+    registry: McpBridgeRegistry,
+    ingress_class_name: str,
+    hosts: List[Optional[str]],
+    tls: Optional[List[V1IngressTLS]],
+    tls_protocol_annotations: Mapping[str, str],
+) -> k8s_client.V1Ingress:
+    """The /v2 Ingress: one ``Prefix`` rule per rule of the anchor.
+
+    Higress turns ``pathType: Prefix`` on a path other than ``/`` into an exact
+    match on the path plus a prefix match on ``<path>/``, so ``/v2`` covers
+    ``/v2`` and ``/v2/...`` and leaves ``/v2x`` to the anchor. Being longer,
+    it wins over the anchor's ``/`` route.
+
+    The backend and the ``higress.io/destination`` annotation are the anchor's
+    own McpBridge route, so both Ingresses deliver to the same place and differ
+    only in the filter chain. Hosts, TLS and the TLS protocol bounds are the
+    anchor's, read off it by the caller: the two share a listener.
+    """
+    if not hosts:
+        raise ValueError("hosts must not be empty")
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **tls_protocol_annotations,
+    }
+    rules = [
+        k8s_client.V1IngressRule(
+            host=host,
+            http=k8s_client.V1HTTPIngressRuleValue(
+                paths=[
+                    k8s_client.V1HTTPIngressPath(
+                        path=API_ROUTE_PATH,
+                        path_type="Prefix",
+                        backend=k8s_client.V1IngressBackend(
+                            resource=get_default_mcpbridge_ref()
+                        ),
+                    )
+                ]
+            ),
+        )
+        for host in hosts
+    ]
+    return k8s_client.V1Ingress(
+        metadata=k8s_client.V1ObjectMeta(
+            name=name,
+            namespace=namespace,
+            annotations=annotations,
+            labels=managed_labels,
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=ingress_class_name,
+            rules=rules,
+            tls=tls,
+        ),
     )
 
 
@@ -2767,6 +3545,38 @@ async def cleanup_orphaned_fallback_filters(
     )
 
 
+internal_headers_filter_name = "gpustack-internal-headers"
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
+async def ensure_internal_headers_filter(
+    namespace: str, networking_istio_api: NetworkingIstioIoV1Alpha3Api
+) -> bool:
+    """Have the gateway drop its own internal headers from clients' requests.
+
+    Returns:
+        Whether it does. The gateway may not know EnvoyFilters yet, or not yet
+        let GPUStack write them.
+    """
+    name = internal_headers_filter_name
+    expected = get_internal_headers_envoyfilter(name, namespace, {**managed_labels})
+    try:
+        await networking_istio_api.create_envoyfilter(namespace, expected)
+        return True
+    except ApiException as e:
+        if e.status in (403, 404):
+            return False
+        if e.status != 409:
+            raise
+    existing = EnvoyFilter.model_validate(
+        await networking_istio_api.get_envoyfilter(namespace, name)
+    )
+    if existing.spec != expected.spec:
+        existing.spec = expected.spec
+        await networking_istio_api.edit_envoyfilter(namespace, name, existing)
+    return True
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_fallback_filter(
     event_type: EventType,
@@ -2790,13 +3600,23 @@ async def ensure_fallback_filter(
     namespace-qualified when the ingress lives outside the gateway namespace.
     """
     if event_type == EventType.DELETED:
-        await cleanup_fallback_filters(
-            namespace=namespace,
-            expected_names=[],
-            networking_istio_api=networking_istio_api,
-            cleanup_prefix=ingress_name,
-            reason="event deleted",
-        )
+        try:
+            found = EnvoyFilter.model_validate(
+                await networking_istio_api.get_envoyfilter(
+                    namespace=namespace, name=ingress_name
+                )
+            )
+            if not match_labels((found.metadata or {}).get("labels"), managed_labels):
+                return
+            await networking_istio_api.delete_envoyfilter(
+                name=ingress_name, namespace=namespace
+            )
+            logger.info(
+                f"Deleted event deleted fallback filter {ingress_name} in namespace {namespace}."
+            )
+        except ApiException as e:
+            if e.status != 404:
+                raise
         return
     existing_filter = None
     try:
@@ -3434,6 +4254,7 @@ def compare_and_append_proxy_match_rules(
     expected_rules: List[WasmPluginMatchRule],
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
+    preserve_existing_services: bool = False,
 ) -> List[WasmPluginMatchRule]:
     """Merge ``expected_rules`` into the existing list.
 
@@ -3444,22 +4265,55 @@ def compare_and_append_proxy_match_rules(
     per-deployment service-only rule, or the older per-route ingress-keyed
     one, which is how a legacy entry retires in the same write). Rules of
     providers nobody owns are never touched.
+
+    When ``preserve_existing_services`` is True, owned rules are merged
+    additively: existing matched service names are unioned onto the matching
+    expected rule (and an existing owned rule with no replacement in
+    ``expected_rules`` is retained) so pre-route-update writes never strip
+    credentials from services that routes may still target.
     """
-    to_keep_config = []
+    to_keep_config: List[WasmPluginMatchRule] = []
     owned = owned_provider_ids or set()
+    expected_provider_ids = {
+        provider_id
+        for provider_id in map(_match_rule_provider_id, expected_rules)
+        if provider_id is not None
+    }
+    preserved_services_by_provider: Dict[str, Set[str]] = {}
     for rule in existing_rules:
         provider_id: Optional[str] = _match_rule_provider_id(rule)
-        if (
-            provider_id is not None
-            and operating_id_prefix is not None
-            and provider_id.startswith(operating_id_prefix)
-        ):
+        is_owned = provider_id is not None and (
+            (
+                operating_id_prefix is not None
+                and provider_id.startswith(operating_id_prefix)
+            )
+            or provider_id in owned
+        )
+        if not is_owned:
+            to_keep_config.append(rule)
             continue
-        if provider_id is not None and provider_id in owned:
-            continue
-        to_keep_config.append(rule)
+        if preserve_existing_services:
+            if provider_id in expected_provider_ids:
+                preserved_services_by_provider.setdefault(provider_id, set()).update(
+                    rule.service or []
+                )
+            else:
+                to_keep_config.append(rule)
 
-    return_rules = expected_rules.copy()
+    return_rules: List[WasmPluginMatchRule] = []
+    for rule in expected_rules:
+        provider_id = _match_rule_provider_id(rule)
+        extra_services = (
+            preserved_services_by_provider.get(provider_id)
+            if preserve_existing_services and provider_id is not None
+            else None
+        )
+        if extra_services:
+            merged_services = sorted(set(rule.service or []) | extra_services)
+            return_rules.append(rule.model_copy(update={"service": merged_services}))
+        else:
+            return_rules.append(rule)
+
     return_rules.extend(to_keep_config)
     return_rules.sort(key=_match_rule_sort_key)
     return return_rules
@@ -3495,58 +4349,42 @@ async def cleanup_ai_proxy_config(
     ) -> bool:
         return _match_rule_provider_id(rule) in kept_provider_ids
 
-    # The same ai-proxy CR the model, provider and route reconcilers write
-    # through ensure_wasm_plugin, so it takes the same lock: a cleanup that
-    # read the CR before one of those writes and replaced it afterwards would
-    # drop that write.
-    async with hold_shared_object_lock(
-        WASM_PLUGIN_KIND, namespace, gpustack_ai_proxy_name
-    ):
-        try:
-            extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
-            ai_proxy_data = await extensions_api.get_wasmplugin(
-                namespace=namespace,
-                name=gpustack_ai_proxy_name,
-            )
-            existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
-            default_config = existing_plugin.spec.defaultConfig or {}
-            current_providers = default_config.get("providers", [])
-            filtered_providers = [
-                p
-                for p in current_providers
-                if p.get("id") and p.get("id") in ids_to_keep
-            ]
-            default_config["providers"] = filtered_providers
-            # The operator's whitelisted settings ride this write too, so removing
-            # one from config.yaml is recycled even if no model event reconciles
-            # the CR afterwards.
-            apply_ai_proxy_override(default_config, cfg)
-            existing_plugin.spec.defaultConfig = default_config
-            filtered_provider_ids = {
-                p.get("id") for p in filtered_providers if p.get("id") is not None
-            }
-            filtered_rules = []
-            for rule in existing_plugin.spec.matchRules or []:
-                if should_keep_rule(rule, filtered_provider_ids):
-                    filtered_rules.append(rule)
-                else:
-                    logger.info(
-                        f"Removing ai proxy rule with provider "
-                        f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
-                        "as its route, deployment or provider no longer exists."
-                    )
-            existing_plugin.spec.matchRules = filtered_rules
-            await extensions_api.edit_wasmplugin(
-                namespace=namespace,
-                name=gpustack_ai_proxy_name,
-                body=existing_plugin,
-            )
-        except k8s_client.ApiException as e:
-            logger.error(
-                f"Failed to cleanup gpustack AI proxy wasmplugin "
-                f"{gpustack_ai_proxy_name}: {e}"
-            )
-            raise
+    def spec_diff(current_spec: Optional[WasmPluginSpec]) -> Optional[WasmPluginSpec]:
+        if current_spec is None:
+            return None
+        default_config = current_spec.defaultConfig or {}
+        filtered_providers = [
+            p
+            for p in default_config.get("providers", [])
+            if p.get("id") and p.get("id") in ids_to_keep
+        ]
+        default_config["providers"] = filtered_providers
+        # The operator's whitelisted settings ride this write too, so removing
+        # one from config.yaml is recycled even if no model event reconciles
+        # the CR afterwards.
+        apply_ai_proxy_override(default_config, cfg)
+        current_spec.defaultConfig = default_config
+        filtered_provider_ids = {p["id"] for p in filtered_providers}
+        filtered_rules = []
+        for rule in current_spec.matchRules or []:
+            if should_keep_rule(rule, filtered_provider_ids):
+                filtered_rules.append(rule)
+            else:
+                logger.info(
+                    f"Removing ai proxy rule with provider "
+                    f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
+                    "as its route, deployment or provider no longer exists."
+                )
+        current_spec.matchRules = filtered_rules
+        return current_spec
+
+    async with k8s_client.ApiClient(k8s_config) as client:
+        await ensure_wasm_plugin(
+            api=ExtensionsHigressIoV1Api(client),
+            name=gpustack_ai_proxy_name,
+            namespace=namespace,
+            spec_diff=spec_diff,
+        )
 
 
 # Generic-proxy router plugin: defaultConfig.aliasNameMapping is a flat
@@ -3656,7 +4494,20 @@ async def cleanup_mcpbridge_registry(
     workers: List[Worker],
     namespace: str,
     k8s_config: k8s_client.Configuration,
+    model_ids: Iterable[int] = (),
+    entry_upstream: Optional[McpBridgeRegistry] = None,
 ):
+    """Drop the upstreams of providers, deployments and instances that are gone.
+
+    Args:
+        model_ids: The deployments that exist. Their entries for requests that
+            wait for a replica stay: this runs before plugins are loaded, and
+            on Servers that do not lead, so it cannot tell which of them are in
+            use. The controller drops the ones that are not.
+        entry_upstream: Where those entries lead from now on. For a gateway that
+            starts together with this Server: whatever they led to besides it,
+            such as an activator, ended with the last start. None leaves them.
+    """
     worker_by_id = {worker.id: worker for worker in workers}
     networking_higress_api = NetworkingHigressIoV1Api(k8s_client.ApiClient(k8s_config))
     # cleanup providers
@@ -3684,15 +4535,26 @@ async def cleanup_mcpbridge_registry(
     desired_registries = [
         registry
         for _, _, registry in model_instances_registry_list(
-            model_instances, worker_by_id
+            model_instances, worker_by_id, include_draining=True
         )
     ]
+    entry_names = {model_entry_name(model_id) for model_id in model_ids}
+    if entry_upstream is not None:
+        bridge = await _read_mcp_bridge(
+            networking_higress_api, namespace, default_mcp_bridge_name
+        )
+        desired_registries += [
+            entry_upstream.model_copy(update={"name": registry.name})
+            for registry in (bridge.spec.registries or [] if bridge else [])
+            if registry.name in entry_names
+        ]
     await ensure_mcp_bridge(
         client=networking_higress_api,
         namespace=namespace,
         mcp_bridge_name=default_mcp_bridge_name,
         desired_registries=desired_registries,
         to_delete_prefix=to_delete_prefix,
+        to_keep_names=entry_names,
     )
 
 
@@ -3703,6 +4565,7 @@ def ai_proxy_diff_spec(
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
     cfg: Optional[Config] = None,
+    preserve_existing_services: bool = False,
 ) -> WasmPluginSpec:
     if current_spec is None:
         return current_spec
@@ -3713,6 +4576,7 @@ def ai_proxy_diff_spec(
         expected_rules=expected_match_rules,
         operating_id_prefix=operating_id_prefix,
         owned_provider_ids=owned_provider_ids,
+        preserve_existing_services=preserve_existing_services,
     )
     # Providers are merged against the *resulting* rules so a deployment
     # provider disappears together with the last rule referencing it.
@@ -3733,20 +4597,22 @@ def ai_proxy_diff_spec(
 
 async def resolve_instance_address_from_model_header(
     headers: Dict[str, str],
+    method: str = "POST",
+    uri: str = "",
 ) -> Tuple[Optional[str], int]:
     """Resolve a model identity; recognized invalid targets never use URI fallback.
 
     Non-model requests retain URI-based routing. Model targets require internal
     credentials and are rechecked against the current endpoints and Worker.
+    A target that cannot serve the request now, whether missing, not visible to
+    the caller or stopped, gets ``unavailable_instance_status``.
     The read session closes before any tunnel connection or response stream.
     """
     destination = Headers(headers).get(router_header_key)
     if not destination or not destination.startswith("model-"):
         return None, 0
-    from gpustack.api.auth import authenticate_worker_by_request_headers
-    from gpustack.schemas.principals import PrincipalType
 
-    principal = await authenticate_worker_by_request_headers(headers)
+    principal = await api_auth.authenticate_worker_by_request_headers(headers)
     if principal is None or principal.kind != PrincipalType.SYSTEM:
         raise HTTPException(
             status_code=403, detail="Model routing requires internal credentials"
@@ -3757,17 +4623,24 @@ async def resolve_instance_address_from_model_header(
         raise HTTPException(
             status_code=404, detail="Invalid model destination"
         ) from exc
+    unavailable_status = unavailable_instance_status(method, urlparse(uri).path)
     async with async_session() as session:
         instance = await ModelInstance.one_by_id(
             session, target.instance_id, refresh=True
         )
-        await _assert_rank_destination_visible(session, principal, instance)
+        await _assert_rank_destination_visible(
+            session, principal, instance, unavailable_status
+        )
         if instance.model_id != target.model_id:
-            raise HTTPException(status_code=404, detail="Model destination not found")
+            raise HTTPException(
+                status_code=unavailable_status, detail="Model destination not found"
+            )
         try:
             endpoint = resolve_model_instance_endpoint(instance, target)
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=unavailable_status, detail=str(exc)
+            ) from exc
         worker = await Worker.one_by_id(session, endpoint.worker_id, refresh=True)
         if (
             worker is None
@@ -3780,69 +4653,302 @@ async def resolve_instance_address_from_model_header(
             or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
-                status_code=404, detail="Destination Worker is unavailable"
+                status_code=unavailable_status,
+                detail="Destination Worker is unavailable",
             )
         await _assert_rank_destination_binding(session, principal, instance, worker)
         return worker.ip, endpoint.port
 
 
-async def _assert_rank_destination_visible(session, principal, instance):
+async def _assert_rank_destination_visible(
+    session, principal, instance, unavailable_status
+):
     """Check tenant visibility before resolving endpoints or Worker state."""
-    from fastapi import Request
-    from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
-
     request = Request({"type": "http", "headers": []})
     try:
-        ctx = await resolve_tenant_context(request, principal, session=session)
-        assert_resource_visible(
+        ctx = await api_tenant.resolve_tenant_context(
+            request, principal, session=session
+        )
+        api_tenant.assert_resource_visible(
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
-        raise HTTPException(status_code=404, detail=exc.message) from exc
+        raise HTTPException(status_code=unavailable_status, detail=exc.message) from exc
     except ForbiddenException as exc:
         raise HTTPException(status_code=403, detail=exc.message) from exc
 
 
 async def _assert_rank_destination_binding(session, principal, instance, worker):
     """Fence model routing to the current internal principal binding."""
-    if principal.worker is not None and (
-        principal.worker.id != worker.id or worker.system_principal_id != principal.id
-    ):
-        raise HTTPException(
-            status_code=403, detail="Destination belongs to another Worker"
-        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != worker.id
+            or worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
     if principal.cluster is not None:
         cluster = await Cluster.one_by_id(session, instance.cluster_id, refresh=True)
         if cluster is None or cluster.system_principal_id != principal.id:
             raise HTTPException(
                 status_code=403, detail="Cluster credential binding changed"
             )
+        return
+    if not api_auth.is_server_token_principal(principal):
+        raise HTTPException(
+            status_code=403, detail="System principal has no worker or cluster binding"
+        )
+
+
+def _same_ip_address(candidate: str, expected: Optional[str]) -> bool:
+    """Compare two IP strings by parsed address, rejecting non-IP values."""
+    if not candidate or not expected:
+        return False
+    try:
+        return ipaddress.ip_address(candidate) == ipaddress.ip_address(expected)
+    except ValueError:
+        return False
+
+
+def _matches_worker_address(host: str, worker: Worker) -> bool:
+    """Whether ``host`` matches one of ``worker``'s registered IP addresses."""
+    return any(
+        _same_ip_address(host, address)
+        for address in (worker.ip, worker.advertise_address)
+        if address
+    )
+
+
+def _distributed_worker_ports(distributed, worker_id: int) -> Set[int]:
+    """Return subordinate and managed-workload ports assigned to ``worker_id``."""
+    ports: Set[int] = set()
+    if distributed is None:
+        return ports
+    for subordinate in distributed.subordinate_workers or []:
+        if subordinate.worker_id == worker_id:
+            ports.update(subordinate.ports or [])
+    for workload in distributed.workloads or []:
+        if workload.worker_id != worker_id:
+            continue
+        component = workload.component
+        if component is not None:
+            ports.update(
+                p for p in (component.api_port, component.metrics_port) if p is not None
+            )
+        ports.update(
+            p.api_port
+            for p in (workload.dp_rank_placements or [])
+            if p.api_port is not None
+        )
+    return ports
+
+
+def _instance_worker_ports(instance: ModelInstance, worker_id: int) -> Set[int]:
+    """Return every serving or control port allocated to ``worker_id`` on ``instance``."""
+    ports: Set[int] = set()
+    if worker_id not in model_instance_assigned_worker_ids(instance):
+        return ports
+    if instance.worker_id == worker_id:
+        if instance.port is not None:
+            ports.add(instance.port)
+        ports.update(instance.ports or [])
+    for band in (instance.named_ports or {}).values():
+        base = getattr(band, "base", None)
+        if base is not None:
+            count = max(getattr(band, "count", 1) or 1, 1)
+            ports.update(range(base, base + count))
+    ports.update(_distributed_worker_ports(instance.distributed_servers, worker_id))
+    return ports
+
+
+async def _allowed_worker_proxy_ports(session, worker: Worker) -> Set[int]:
+    """Return all ports reachable on ``worker`` via a Worker-authenticated proxy hop."""
+    allowed: Set[int] = set()
+    if worker.port is not None:
+        allowed.add(worker.port)
+    stmt = select(ModelInstance).where(
+        ModelInstance.cluster_id == worker.cluster_id,
+        col(ModelInstance.deleted_at).is_(None),
+    )
+    instances = (await session.exec(stmt)).all()
+    for instance in instances:
+        allowed.update(_instance_worker_ports(instance, worker.id))
+    return allowed
+
+
+async def _authorize_model_routed_tunnel(session, principal, target: ProxyTarget):
+    """Verify the tunnel client matched for a model-routed destination belongs to the caller."""
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+        # Leave disconnected tunnels to the proxy's 502 Bad Gateway response.
+        return
+    target_worker = (
+        await session.exec(
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(target.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+        )
+    ).first()
+    if target_worker is None or not _matches_worker_address(target.host, target_worker):
+        raise HTTPException(
+            status_code=403, detail="Tunnel target does not match destination Worker"
+        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != target_worker.id
+            or target_worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
+    if principal.cluster is not None:
+        cluster = await Cluster.one_by_id(
+            session, target_worker.cluster_id, refresh=True
+        )
+        if (
+            cluster is None
+            or cluster.id != principal.cluster.id
+            or cluster.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Cluster"
+            )
+        return
+    raise HTTPException(
+        status_code=403, detail="System principal has no worker or cluster binding"
+    )
+
+
+async def _authorize_worker_uri_target(session, principal, target: ProxyTarget):
+    """Bind non-model URI-routed requests to the Worker's own tunnel and allowed ports."""
+    if principal.worker is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Non-model proxy routing requires a Worker credential",
+        )
+    worker = await Worker.one_by_field(session, "system_principal_id", principal.id)
+    if (
+        worker is None
+        or worker.deleted_at is not None
+        or worker.id != principal.worker.id
+    ):
+        raise HTTPException(
+            status_code=403, detail="Worker credential binding is no longer active"
+        )
+    if not _matches_worker_address(target.host, worker):
+        raise HTTPException(
+            status_code=403, detail="Destination belongs to another Worker"
+        )
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+    elif str(target.client_id) != worker.worker_uuid:
+        raise HTTPException(
+            status_code=403, detail="Tunnel target belongs to another Worker"
+        )
+    if worker.port is not None and target.port == worker.port:
+        return
+    allowed_ports = await _allowed_worker_proxy_ports(session, worker)
+    if target.port not in allowed_ports:
+        raise HTTPException(
+            status_code=403, detail="Target port is not allowed for this Worker"
+        )
+
+
+async def authorize_proxy_request_target(
+    auth_context: Any, target: ProxyTarget
+) -> None:
+    """Enforce caller-to-tunnel binding and port restrictions on forward-proxy requests.
+
+    * The derived gateway token may reach any tunnel target over HTTP (used by
+      the built-in Prometheus scraper).
+    * Model-routed requests (``X-GPUStack-Model-Instance``) have already passed
+      tenant visibility and model/worker binding checks; the matched tunnel
+      client is additionally verified against the caller's worker or cluster.
+    * Non-model HTTP requests require a Worker SYSTEM principal and may only
+      reach that exact Worker's tunnel on its management port or a port
+      allocated to an active ModelInstance on that Worker. Cluster registration
+      tokens are rejected on non-model paths.
+    * ``CONNECT`` is rejected for all non-gateway principals even if enabled.
+    """
+    if not isinstance(auth_context, api_auth.ProxyAuthContext):
+        raise HTTPException(status_code=403, detail="Proxy target authorization failed")
+    if auth_context.is_gateway:
+        if target.routed_by_header:
+            raise HTTPException(
+                status_code=403, detail="Model routing requires internal credentials"
+            )
+        return
+    principal = auth_context.principal
+    if principal is None or principal.kind != PrincipalType.SYSTEM:
+        raise HTTPException(
+            status_code=403, detail="Proxy target requires internal credentials"
+        )
+    if target.method == "CONNECT":
+        raise HTTPException(
+            status_code=403,
+            detail="CONNECT tunneling is not allowed for this credential",
+        )
+    async with async_session() as session:
+        if target.routed_by_header:
+            await _authorize_model_routed_tunnel(session, principal, target)
+            return
+        await _authorize_worker_uri_target(session, principal, target)
 
 
 async def worker_websocket_connect_callback(
     _server: Optional[ServerInfo],
     client: Optional[RegisteredClientInfo],
     proxy_address: Optional[str] = None,
+    expected_proxy_address: Optional[str] = None,
 ) -> None:
     """Update ``worker.proxy_address`` in the database when a tunnel connects or disconnects.
 
     Called by ``MessageServerHandler`` as the ``callback_on_connect`` /
     ``callback_on_disconnect`` hook. On connect, ``proxy_address`` is the
     server-side HTTP proxy URL the gateway should route to; on disconnect it is
-    ``None``, clearing the field so the worker is no longer reachable via tunnel.
+    ``None``, clearing the field only when the stored address still matches
+    ``expected_proxy_address`` so a delayed disconnect on one process or
+    replica cannot erase a newer tunnel registered on another.
 
-    The worker is looked up by matching ``client.client_id`` against
-    ``Worker.worker_uuid``. If no matching worker is found the callback logs an
-    error and returns without modifying the database.
+    The live worker row is looked up by matching ``client.client_id`` against
+    ``Worker.worker_uuid`` with ``deleted_at IS NULL`` under a row lock. If no
+    matching live worker is found the callback logs an error and returns
+    without modifying the database.
     """
     if client is None:
         return
     async with async_session() as session:
-        worker = await Worker.one_by_field(
-            session=session, field="worker_uuid", value=str(client.client_id)
+        stmt = (
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(client.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+            .with_for_update()
         )
+        worker = (await session.exec(stmt)).first()
         if worker is None:
             logger.error(f"Worker with UUID {client.client_id} not found.")
+            return
+        if (
+            expected_proxy_address is not None
+            and worker.proxy_address != expected_proxy_address
+        ):
             return
         if worker.proxy_address == proxy_address:
             return

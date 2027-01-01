@@ -1603,6 +1603,46 @@ def test_static_router_parameters_preserve_values_until_launch(equal, value):
     assert model.roles[-1].backend_parameters == parameters
 
 
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_router_option_rewrite_preserves_remaining_argv(hybrid):
+    from gpustack.schemas.models import PDModeEnum, RoleSpec
+    from gpustack.worker.backends.base import InferenceServer
+    from gpustack.worker.pd_router import apply_managed_router
+
+    role = RoleSpec(
+        name="router",
+        run_command=None if hybrid else "vllm-router --enable-igw",
+        backend_parameters=[
+            "--intra-node-data-parallel-size=2" if hybrid else "--policy=cache_aware",
+            """--model-id='prefix '={"key": "it's"}""",
+            '--chat-template "  text  "',
+            '--api-key ""',
+        ],
+    )
+    model = _pd_model(role)
+    if hybrid:
+        model.disaggregation.mode = PDModeEnum.VLLM_MOONCAKE
+    projected = apply_managed_router(
+        model,
+        "router",
+        peers=PEERS,
+        variables={**VARIABLES, "intra_node_data_parallel_size": 2},
+    )
+    server = SimpleNamespace(
+        _model=projected,
+        _pd_injection=lambda: None,
+        _template_variables=dict,
+        _parameter_format=lambda: None,
+    )
+    assert InferenceServer._flatten_backend_param(server) == [
+        """--model-id=prefix ={"key": "it's"}""",
+        "--chat-template",
+        "  text  ",
+        "--api-key",
+        "",
+    ]
+
+
 def test_static_hybrid_hand_written_router_owns_its_local_dp():
     from gpustack.schemas.models import PDModeEnum, RoleSpec
     from gpustack.worker.pd_router import static_hybrid_router_variables

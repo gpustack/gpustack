@@ -6,7 +6,10 @@ import os
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.base import (
     Allocatable,
@@ -36,6 +39,7 @@ from gpustack.utils.lora_model_source import (
     normalized_lora_list,
 )
 from gpustack.utils.math import largest_power_of_2_leq
+from gpustack.utils.model_env import get_ram_claim_from_model_env
 from gpustack.utils.vllm_topology import manual_dp_enabled
 
 logger = logging.getLogger(__name__)
@@ -829,10 +833,12 @@ async def get_local_model_weight_size(
     if not workers:
         raise FileNotFoundError(f"The specified path '{local_path}' does not exist.")
 
-    async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
-        """Try to get model weight size from a single worker."""
-        try:
-            async with WorkerFilesystemClient() as fs_client:
+    logger.info(f"Probing model weight size across {len(workers)} workers")
+    async with WorkerFilesystemClient() as fs_client:
+
+        async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
+            """Try to get model weight size from a single worker."""
+            try:
                 size = await fs_client.get_model_weight_size(worker, local_path)
                 if isinstance(size, int):
                     logger.info(
@@ -840,19 +846,17 @@ async def get_local_model_weight_size(
                     )
                     return size
                 return None
-        except Exception as e:
-            logger.debug(
-                f"Failed to get model weight size from worker {worker.id}: {e}"
-            )
-            return None
+            except Exception as e:
+                logger.debug(
+                    f"Failed to get model weight size from worker {worker.id}: {e}"
+                )
+                return None
 
-    # Concurrently try all workers and return the first successful result
-    logger.info(f"Broadcasting model weight size request to {len(workers)} workers")
-    tasks = [try_get_size_from_worker(worker) for worker in workers]
-
-    # Use as_completed to get results as they finish
-    for completed_task in asyncio.as_completed(tasks):
-        result = await completed_task
+        result = await probe_workers_until_first(
+            workers,
+            try_get_size_from_worker,
+            lambda r: r is not None,
+        )
         if result is not None:
             return _store_weight_size(cache_key, result)
 
@@ -976,21 +980,6 @@ def ram_not_enough(ram_claim: int, allocatable: Allocatable) -> bool:
     if ram_claim <= 0:
         return False
     return allocatable.ram < ram_claim
-
-
-def get_ram_claim_from_model_env(model: Model) -> Optional[int]:
-    """Read a nonnegative, user-declared RAM requirement in bytes."""
-    value = (getattr(model, "env", None) or {}).get("GPUSTACK_MODEL_RAM_CLAIM")
-    if value is None:
-        return None
-    try:
-        claim = int(value)
-        if claim >= 0:
-            return claim
-    except (ValueError, TypeError):
-        pass
-    logger.warning("Invalid GPUSTACK_MODEL_RAM_CLAIM; using automatic RAM estimation")
-    return None
 
 
 def get_model_ram_claim(model: Model, offloaded_ram: int = 0) -> int:

@@ -97,6 +97,8 @@ class TunnelConnection(IOConnection):
         # Response tracking queue for WebSocket tunnel mode
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._connection_error: Optional[Exception] = None
+        self._closed: bool = False
+        self._eof_sent: bool = False
 
     @property
     def is_pending(self) -> bool:
@@ -161,9 +163,22 @@ class TunnelConnection(IOConnection):
         await self._response_queue.put(data)
         return
 
+    def _signal_eof(self) -> None:
+        if not self._eof_sent:
+            self._eof_sent = True
+            self._response_queue.put_nowait(b"")
+
     # Followings methods are for compatibility with IOConnection interface, used in tunnel function
-    async def close(self) -> None:
+    async def close(self, *, notify_peer: bool = True) -> None:
         """Close connection"""
+        if not notify_peer:
+            self._closed = True
+            self._signal_eof()
+            return
+        if self._closed:
+            self._signal_eof()
+            return
+        self._closed = True
         # Send disconnect message to WebSocket
         logger.trace(
             f"[Tunnel] Closing connection, sending DisconnectMessage, session_id={self.session_id}"
@@ -179,7 +194,7 @@ class TunnelConnection(IOConnection):
             # Unblock pending reads even if the send above did not finish: a
             # send cancelled by a bounded close raises CancelledError, which
             # the clause above does not catch.
-            self._response_queue.put_nowait(b"")
+            self._signal_eof()
 
     async def read(self, _n: int = -1, timeout: float = 3000.0) -> bytes:
         return await asyncio.wait_for(self._response_queue.get(), timeout=timeout)
@@ -237,6 +252,7 @@ async def tunnel(
         Callable[[IOConnection, IOConnection], Coroutine[Any, Any, None]]
     ] = None,
     response_coalesce_seconds: float = 0,
+    initial_send_error_status: int = 502,
 ) -> None:
     """Tunnel data between client and remote connections.
 
@@ -244,16 +260,18 @@ async def tunnel(
     default relay; see ``relay``.
     """
     if request is not None:
-        logger.trace(
-            f"[{name}] client->remote: Sending initial request data through tunnel:\n{request[:500]}..."
-        )
         try:
-            await remote_connection.write(request.encode())
+            data = request.encode()
+            logger.trace(
+                "[%s] client->remote: initial request, %d bytes", name, len(data)
+            )
+            await remote_connection.write(data)
         except Exception as e:
             logger.error(f"[{name}] Error sending initial request data: {e}")
             await remote_connection.close()
             raise HTTPException(
-                status_code=502, detail="Failed to send initial request data"
+                status_code=initial_send_error_status,
+                detail="Failed to send initial request data",
             )
     if response_relay is None:
         response_relay = partial(

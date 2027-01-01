@@ -1,6 +1,10 @@
 import argparse
 
-from gpustack import __benchmark_runner_version__, __operator_version__
+from gpustack import (
+    __benchmark_runner_version__,
+    __higress_version__,
+    __operator_version__,
+)
 
 from gpustack_runtime.cmds import (
     CopyImagesSubCommand,
@@ -15,15 +19,14 @@ from gpustack.config.config import get_image_name
 from gpustack.extension import iter_plugin_classes, Plugin
 from gpustack.utils.envs import get_gpustack_env
 
-# The higress version should be sync with HIGRESS_VERSION in pack/Dockerfile.
-higress_version = "2.2.8"
+higress_version = __higress_version__
 
 # Keep in sync with ALLOY_VERSION / TEMPO_VERSION in pack/Dockerfile and
 # charts/gpustack-chart/templates/{alloy,tempo}.yaml.
 alloy_version = "v1.22.0"
 tempo_version = "2.10.10"
 
-ssh_server_version = "v1.4.0"
+ssh_server_version = "v2.0.0"
 kueue_version = "v0.18.11"
 node_feature_discovery_version = "v0.19.0-gpustack1"
 csi_nfs_driver_version = "v4.13.4"
@@ -37,7 +40,7 @@ topograph_version = "v1.0.0"
 mooncake_version = "0.3.14-cpu"
 model_transfer_version = "v0.1.2"
 modelexpress_server_version = "v0.9.0"
-llm_router_version = "v0.6.4"
+llm_router_version = "v0.6.5"
 envoy_version = "distroless-v1.33.2"
 llm_d_router_disagg_sidecar_version = "v1.1.0"
 python_version = "3.12-alpine"

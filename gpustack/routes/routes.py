@@ -42,11 +42,13 @@ from gpustack.routes import (
     custom_recipes,
     source_probe,
     system_diagnostics,
+    system_settings,
     update,
     user_groups,
     users,
     models,
     openai,
+    worker_logs,
     workers,
     usage,
     usage_details,
@@ -107,7 +109,6 @@ SYSTEM_ROUTES = frozenset(
         ("GET", model_instances.get_model_instance),
         ("GET", model_instances.get_pd_execution_config),
         ("GET", model_instances.get_motor_router_launch_config),
-        ("POST", model_instances.create_model_instance),
         ("PUT", model_instances.update_model_instance),
         ("PUT", model_instances.report_model_instance_workloads),
         ("POST", model_instances.confirm_model_instance_stop),
@@ -137,6 +138,7 @@ SYSTEM_ROUTES = frozenset(
         ("GET", metrics.get_metrics_config),
         ("GET", metrics.get_default_metrics_config),
         ("POST", request_traces.ingest_worker_traces),
+        ("POST", worker_logs.ingest_worker_logs),
     }
 )
 # Cluster credentials serve bootstrap and controller Kubernetes operations.
@@ -246,11 +248,13 @@ v1_base_router.include_router(
     prefix="/my-models",
     tags=["My Models"],
 )
-# BYO cluster: clusters / cloud-credentials / worker-pools live on the
-# user-level router so Org owner / admin can CRUD their own infra. The
-# routes themselves enforce per-row ownership via assert_cluster_writable
-# and friends, so platform-only operations (e.g. set-default) still
-# require is_admin inside the handler.
+# BYO cluster: clusters / worker-pools live on the user-level router so
+# Org members can view visible cluster infrastructure, while mutations
+# enforce per-row ownership via assert_cluster_writable and friends
+# (platform-only operations like set-default still require is_admin).
+# Cloud credentials store provider secrets and bridge directly into cloud
+# APIs, so the entire router is restricted to Org owners and platform
+# admins via _org_management_only.
 v1_base_router.include_router(clusters.router, prefix="/clusters", tags=["Clusters"])
 # Same prefix, separate module: the topology preview is read-only and answers a
 # question about a declaration that has not been saved, which shares nothing
@@ -262,6 +266,7 @@ v1_base_router.include_router(
     cloud_credentials.router,
     prefix="/cloud-credentials",
     tags=["Cloud Credentials"],
+    dependencies=_org_management_only,
 )
 v1_base_router.include_router(
     worker_pools.router, prefix="/worker-pools", tags=["Worker Pools"]
@@ -396,9 +401,10 @@ worker_client_router.add_api_route(
     response_model=inference_backend.RunnerOverrideEntriesPublic,
     tags=["Inference Backend"],
 )
+worker_client_router.include_router(request_traces.worker_trace_router)
 worker_client_router.add_api_route(
-    path="/traces/otlp",
-    endpoint=request_traces.ingest_worker_traces,
+    path="/logs/otlp",
+    endpoint=worker_logs.ingest_worker_logs,
     methods=["POST"],
     include_in_schema=False,
 )
@@ -517,6 +523,12 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        "router": system_settings.router,
+        "prefix": "/system/settings",
+        "tags": ["System Settings"],
+        "include_in_schema": _EXTENDED_API_IN_SCHEMA,
+    },
     {
         "router": system_diagnostics.router,
         "prefix": "/system",
@@ -689,7 +701,7 @@ api_router.include_router(
     prefix="/token-auth",
     include_in_schema=False,
 )
-api_router.include_router(probes.router, tags=["Probes"])
+api_router.include_router(probes.server_router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
 api_router.include_router(

@@ -286,6 +286,13 @@ class TestBuildCandidate:
         assert candidate["targetId"] == "2"
         assert candidate["maxRunningRequests"] == 8
 
+    def test_the_deployment_is_named_only_for_model_targets(self):
+        cluster = "outbound|80||model-7-1.static"
+        named = _build_candidate(cluster, 2, "instance", "m", None, None, model_id=7)
+        assert named["modelId"] == "7"
+        provider = _build_candidate(cluster, 2, "provider", "m", None, None)
+        assert "modelId" not in provider
+
     def test_cluster_name_uses_the_registrys_real_port(self):
         from types import SimpleNamespace
 
@@ -406,7 +413,7 @@ class TestRenderRoute:
                 patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
                 patch.object(reconciler, "_destinations_for_target", destinations),
             ):
-                candidates, _ = asyncio.run(render_route(None, route))
+                candidates, _, _ = asyncio.run(render_route(None, route))
             assert [c["weight"] for c in candidates] == expected
 
     def test_fallback_target_renders_as_fallback_tier(self):
@@ -461,7 +468,7 @@ class TestRenderRoute:
             patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
             patch.object(reconciler, "_destinations_for_target", destinations),
         ):
-            candidates, mappers = asyncio.run(render_route(None, route))
+            candidates, mappers, _ = asyncio.run(render_route(None, route))
 
         assert len(candidates) == 2
         fb = [c for c in candidates if c["targetId"] == "2"]
@@ -473,6 +480,252 @@ class TestRenderRoute:
         assert main[0]["weight"] == 100
         # The fallback target still gets its model rewrite group.
         assert "2" in mappers
+
+    @pytest.mark.parametrize(
+        "codes,expected",
+        [
+            (["5xx"], ["5xx"]),
+            (["4xx"], ["4xx"]),
+            (["4xx", "5xx"], ["4xx", "5xx"]),
+            (["5xx", "4xx", "5xx"], ["4xx", "5xx"]),
+        ],
+    )
+    def test_fallback_codes_ride_the_render(self, codes, expected):
+        # The classes the fallback target declares ride the render as the
+        # tier's re-entry trigger, sorted and deduped, so the sync threads
+        # them into the filter without a second read of the target rows.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        targets = [
+            ModelRouteTarget(
+                id=1,
+                name="main",
+                route_name="r",
+                route_id=1,
+                weight=100,
+                state=TargetStateEnum.ACTIVE,
+            ),
+            ModelRouteTarget(
+                id=2,
+                name="fb",
+                route_name="r",
+                route_id=1,
+                weight=None,
+                state=TargetStateEnum.ACTIVE,
+                fallback_status_codes=codes,
+            ),
+        ]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            rendered = asyncio.run(render_route(None, route))
+
+        assert rendered.fallback_status_codes == expected
+        assert [c["fallback"] for c in rendered.candidates if c.get("fallback")] == [
+            True
+        ]
+
+    @pytest.mark.parametrize(
+        ("proxy_mode", "worker_ip", "advertise_address", "proxy_address", "expected"),
+        [
+            (
+                "direct",
+                "10.0.0.2",
+                None,
+                None,
+                "outbound|80||model-2-10.static",
+            ),
+            (
+                "direct",
+                "10.0.0.2",
+                "worker-direct.internal",
+                None,
+                "outbound|40001||model-2-10.dns",
+            ),
+            (
+                "tunnel",
+                "10.0.0.2",
+                None,
+                "http://10.0.0.1:10161",
+                "outbound|80||model-2-10.static",
+            ),
+        ],
+    )
+    def test_fallback_target_preserves_max_running_requests_across_worker_modes(
+        self, proxy_mode, worker_ip, advertise_address, proxy_address, expected
+    ):
+        # A fallback model target carrying max_running_requests must render in
+        # the fallback tier with maxRunningRequests intact and no weight across
+        # both Direct and Tunnel worker proxy modes.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.gateway.utils import model_instances_registry_list
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+        from gpustack.schemas.config import ModelInstanceProxyModeEnum
+        from gpustack.schemas.models import ModelInstance
+        from gpustack.schemas.workers import Worker
+
+        worker = Worker(
+            id=5,
+            ip=worker_ip,
+            port=10150,
+            advertise_address=advertise_address,
+            proxy_mode=ModelInstanceProxyModeEnum(proxy_mode),
+            proxy_address=proxy_address,
+        )
+        instance = ModelInstance(
+            id=10,
+            model_id=2,
+            model_name="qwen3-0.6b",
+            worker_id=worker.id,
+            worker_ip=worker_ip,
+            worker_advertise_address=advertise_address,
+            port=40001,
+        )
+        provider_reg = SimpleNamespace(
+            port=80, get_service_name=lambda: "provider-1.static"
+        )
+
+        async def destinations(session, target):
+            if target.provider_id is not None:
+                return [(1, "mock-503", provider_reg)]
+            return model_instances_registry_list(
+                [instance],
+                {worker.id: worker},
+                downstream_model_name="qwen3-0.6b",
+            )
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        targets = [
+            ModelRouteTarget(
+                id=1,
+                name="primary-provider",
+                route_name="r",
+                route_id=1,
+                provider_id=1,
+                overridden_model_name="mock-503",
+                weight=100,
+                state=TargetStateEnum.ACTIVE,
+            ),
+            ModelRouteTarget(
+                id=2,
+                name="fallback-model",
+                route_name="r",
+                route_id=1,
+                model_id=2,
+                weight=0,
+                max_running_requests=1,
+                fallback_status_codes=["5xx"],
+                state=TargetStateEnum.ACTIVE,
+            ),
+        ]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            rendered = asyncio.run(render_route(None, route))
+
+        assert rendered is not None
+        assert rendered.fallback_status_codes == ["5xx"]
+        assert rendered.model_mappers == {
+            "1": {"*": "mock-503"},
+            "2": {"*": "qwen3-0.6b"},
+        }
+        by_id = {c["targetId"]: c for c in rendered.candidates}
+        assert by_id["1"] == {
+            "cluster": "outbound|80||provider-1.static",
+            "targetId": "1",
+            "kind": "provider",
+            "modelName": "mock-503",
+            "weight": 100,
+        }
+        assert by_id["2"] == {
+            "cluster": expected,
+            "targetId": "2",
+            "kind": "instance",
+            "modelId": "2",
+            "modelName": "qwen3-0.6b",
+            "maxRunningRequests": 1,
+            "fallback": True,
+        }
+
+    def test_no_rendered_fallback_leaves_the_codes_empty(self):
+        # A fallback target that renders no candidate (UNAVAILABLE, or no
+        # destination) is not in the tier, so its classes must not reach
+        # the trigger; a route without a fallback target renders none.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        def _target(id, **kw):
+            fields = dict(weight=100, state=TargetStateEnum.ACTIVE)
+            fields.update(kw)
+            return ModelRouteTarget(
+                id=id,
+                name=f"t{id}",
+                route_name="r",
+                route_id=1,
+                **fields,
+            )
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        cases = [
+            [_target(1)],
+            [
+                _target(1),
+                _target(
+                    2,
+                    weight=None,
+                    state=TargetStateEnum.UNAVAILABLE,
+                    fallback_status_codes=["5xx"],
+                ),
+            ],
+        ]
+        for targets in cases:
+
+            async def shim(cls, session, field=None, value=None, _targets=targets):
+                return _targets
+
+            with (
+                patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+                patch.object(reconciler, "_destinations_for_target", destinations),
+            ):
+                rendered = asyncio.run(render_route(None, route))
+            assert rendered.fallback_status_codes == []
+            assert not any(c.get("fallback") for c in rendered.candidates)
 
 
 class TestRenderTargetGroups:
@@ -537,7 +790,7 @@ class TestRenderTargetGroups:
         with caplog.at_level(
             logging.WARNING, logger="gpustack.routes.plugins.lb.reconciler"
         ):
-            candidates, _ = self._render(route, targets)
+            candidates, _, _ = self._render(route, targets)
         by_id = {candidate["targetId"]: candidate for candidate in candidates}
         assert by_id["1"]["groups"] == ["vip"]
         assert by_id["2"]["fallback"] is True
@@ -578,7 +831,7 @@ class TestRenderTargetGroups:
             patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
             patch.object(reconciler, "_destinations_for_target", destinations),
         ):
-            candidates, _ = asyncio.run(render_route(None, route))
+            candidates, _, _ = asyncio.run(render_route(None, route))
         weights = {c["targetId"]: c.get("weight") for c in candidates}
         assert weights == {"1": 1, "2": 2, "3": None}
 
@@ -594,7 +847,7 @@ class TestRenderTargetGroups:
             self._target(1, 50, groups=["vip", "long"]),
             self._target(2, 50),
         ]
-        candidates, _ = self._render(route, targets)
+        candidates, _, _ = self._render(route, targets)
         by_id = {candidate["targetId"]: candidate for candidate in candidates}
         assert by_id["1"]["groups"] == ["vip", "long"]
         # Absent means "in no group"; an empty list is not rendered.
@@ -612,7 +865,7 @@ class TestRenderTargetGroups:
         with caplog.at_level(
             logging.WARNING, logger="gpustack.routes.plugins.lb.reconciler"
         ):
-            candidates, _ = self._render(route, targets)
+            candidates, _, _ = self._render(route, targets)
         assert candidates[0]["groups"] == ["vip"]
         assert "ghost" in caplog.text
 
@@ -621,8 +874,73 @@ class TestRenderTargetGroups:
         # are ignored (with a warning), never rendered for the plugin to
         # reject.
         route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
-        candidates, _ = self._render(route, [self._target(1, groups=["vip"])])
+        candidates, _, _ = self._render(route, [self._target(1, groups=["vip"])])
         assert "groups" not in candidates[0]
+
+
+def _status_predicate(body):
+    # The status half of an LB EnvoyFilter's redirect matcher: the first
+    # predicate under its and_matcher, before the plugin-rejection
+    # exclusion. One entry is a single_predicate; two ride an or_matcher.
+    _, redirect_patch = body.spec.configPatches
+    matcher = redirect_patch.patch.value["typed_per_filter_config"][
+        "envoy.filters.http.custom_response"
+    ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    return matcher["predicate"]["and_matcher"]["predicate"][0]
+
+
+class _InMemoryIstioApi:
+    """In-memory Istio EnvoyFilter store backing multi-pass reconcile tests."""
+
+    def __init__(self):
+        self.filters = {}
+
+    async def create_envoyfilter(self, namespace, body):
+        from kubernetes_asyncio.client import ApiException
+
+        name = body.metadata["name"]
+        if name in self.filters:
+            raise ApiException(status=409, reason="exists")
+        self.filters[name] = body.model_dump(by_alias=True, exclude_none=True)
+
+    async def get_envoyfilter(self, namespace, name):
+        from kubernetes_asyncio.client import ApiException
+
+        if name not in self.filters:
+            raise ApiException(status=404, reason="not found")
+        return self.filters[name]
+
+    async def edit_envoyfilter(self, name, namespace, body):
+        self.filters[name] = body.model_dump(by_alias=True, exclude_none=True)
+
+
+def _simulate_gateway_dispatch(envoy_filter_obj, active_rule, first_cluster):
+    """Simulate Envoy + gpustack-lb routing a request whose first dispatch
+    targets ``first_cluster`` (inst-b returns 503, inst-a returns 200)."""
+    from gpustack.routes.plugins.lb import reconciler as rec
+
+    live_filter = rec._probe_live_filter(envoy_filter_obj)
+    cands = [c["cluster"] for c in active_rule["candidates"]]
+    max_reselections = active_rule["maxReselections"]
+    tried = []
+    attempts = []
+    cluster = first_cluster
+    for _ in range(max(live_filter.valve, 1) + 1):
+        status = 503 if cluster.endswith("inst-b.static") else 200
+        attempts.append((cluster, status))
+        if status == 200 or live_filter.trigger != rec.LIVE_503:
+            return status, attempts
+        tried.append(cluster)
+        # Mirrors gpustack-lb's reselectionBudgetFor: tried clusters no
+        # longer in the active pool are not charged against the budget.
+        main_attempts = sum(1 for t in tried if t in cands)
+        if main_attempts > 0 and main_attempts - 1 >= max_reselections:
+            return 503, attempts
+        remaining = [c for c in cands if c not in tried]
+        if not remaining:
+            return 503, attempts
+        cluster = remaining[0]
+    return 503, attempts
 
 
 class _LiveFilterApi:
@@ -630,12 +948,13 @@ class _LiveFilterApi:
     the given shape: absent (404), plain, or a redirect typed by its
     predicate input, carrying the published valve and pool annotation."""
 
-    def __init__(self, state, valve=0, provider=None):
+    def __init__(self, state, valve=0, provider=None, withdraw_after=None):
         self.state = state
         self.valve = valve
         # provider=None leaves the pool annotation off entirely: the
         # pre-annotation reading of an upgraded cluster.
         self.provider = provider
+        self.withdraw_after = withdraw_after
 
     async def get_envoyfilter(self, namespace, name):
         from kubernetes_asyncio.client import ApiException
@@ -643,10 +962,17 @@ class _LiveFilterApi:
         if self.state == "absent":
             raise ApiException(status=404, reason="gone")
         metadata = {}
+        annotations = {}
         if self.provider is not None:
-            metadata["annotations"] = {
-                "gpustack.ai/lb-pool": "provider" if self.provider else "instances"
-            }
+            annotations["gpustack.ai/lb-pool"] = (
+                "provider" if self.provider else "instances"
+            )
+        if self.withdraw_after is not None:
+            annotations["gpustack.ai/lb-redirect-withdraw-after"] = str(
+                self.withdraw_after
+            )
+        if annotations:
+            metadata["annotations"] = annotations
         if self.state == "plain":
             # cluster_header patch only: no custom_response yet.
             return {
@@ -712,14 +1038,18 @@ class TestSyncModelRouteLb:
         meta=None,
         delete=False,
         candidates=None,
+        fallback_codes=None,
         targets=None,
         fresh=None,
         filter_state="absent",
         filter_valve=0,
         filter_provider=None,
+        filter_withdraw_after=None,
         api=None,
         namespace="ns",
         gateway_namespace="ns",
+        now=None,
+        with_scheduler=True,
     ) -> None:
         import asyncio
 
@@ -753,6 +1083,7 @@ class TestSyncModelRouteLb:
         route = ModelRoute(id=1, name="r", targets=0, ready_targets=0, meta=meta)
         envoy_filter_present = []
         filter_names = []
+        filter_bodies = []
 
         async def fake_one_by_id(cls, session, id, **kw):
             # What a fresh read finds once the row is gone: nothing at all,
@@ -771,6 +1102,17 @@ class TestSyncModelRouteLb:
             return (
                 candidates if candidates is not None else [{"cluster": "c"}],
                 {"10": {"*": "m"}},
+                # A fallback candidate the test gave no codes for stands
+                # for a target the UI declared with both classes.
+                (
+                    list(fallback_codes)
+                    if fallback_codes is not None
+                    else (
+                        ["4xx", "5xx"]
+                        if any(c.get("fallback") for c in (candidates or []))
+                        else []
+                    )
+                ),
             )
 
         async def fake_targets(cls, session, field, value, **kw):
@@ -799,9 +1141,11 @@ class TestSyncModelRouteLb:
             reselect=True,
             reentry_status_codes=None,
             pool_has_provider=False,
+            redirect_withdraw_after=None,
         ):
             write_order.append("filter")
             filter_names.append((ingress_name, route_name))
+            filter_withdraw_after_written.append(redirect_withdraw_after)
             envoy_filter_present.append(
                 (
                     present,
@@ -810,6 +1154,24 @@ class TestSyncModelRouteLb:
                     reentry_status_codes,
                 )
             )
+            # The body the real write would render, so a test can read
+            # the predicate the codes produced rather than trust the
+            # argument alone.
+            filter_bodies.append(
+                lb_route_envoy_filter(
+                    name=envoy_filter_name(ingress_name),
+                    namespace=namespace,
+                    route_name=route_name or ingress_name,
+                    ingress_name=ingress_name,
+                    max_internal_redirects=max_internal_redirects,
+                    reselect=reselect,
+                    reentry_status_codes=reentry_status_codes,
+                    pool_has_provider=pool_has_provider,
+                    redirect_withdraw_after=redirect_withdraw_after,
+                )
+                if present
+                else None
+            )
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(
@@ -817,6 +1179,8 @@ class TestSyncModelRouteLb:
         )
         monkeypatch.setattr(rec, "render_route", fake_render)
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
+        if now is not None:
+            monkeypatch.setattr(rec.time, "time", lambda: now)
 
         collector = RouteArtifactCollector()
         # Shared with the fakes so an aborting pass (a raised probe)
@@ -824,9 +1188,15 @@ class TestSyncModelRouteLb:
         self.write_order = []
         self.filter_names = []
         self.flush_crs = []
+        self.filter_bodies = []
+        self.filter_withdraw_after = []
+        self.scheduled = []
         write_order = self.write_order
         filter_names = self.filter_names
         flush_crs = self.flush_crs
+        filter_bodies = self.filter_bodies
+        filter_withdraw_after_written = self.filter_withdraw_after
+        scheduled = self.scheduled
 
         # The restricted flush inside sync_model_route_lb runs for a
         # local collector too (the ordering guarantee); these tests
@@ -843,14 +1213,25 @@ class TestSyncModelRouteLb:
                 session=None,
                 collector=collector,
                 istio_networking_api=api
-                or _LiveFilterApi(filter_state, filter_valve, filter_provider),
+                or _LiveFilterApi(
+                    filter_state,
+                    filter_valve,
+                    filter_provider,
+                    filter_withdraw_after,
+                ),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
+                schedule_reconcile=(
+                    (lambda rid, delay: scheduled.append((rid, delay)))
+                    if with_scheduler
+                    else None
+                ),
             )
         )
         self.write_order = list(write_order)
         self.filter_names = list(filter_names)
+        self.filter_bodies = list(filter_bodies)
         return collector, envoy_filter_present
 
     def _updates(self, collector):
@@ -927,9 +1308,9 @@ class TestSyncModelRouteLb:
         # main-tier budget and a second main CLUSTER to move to -- the
         # plugin dispatches per cluster, so one target's instances are a
         # re-selection pool among themselves. Without a fallback tier the
-        # trigger is the connectivity code 503; with one the builder's
-        # 4xx/5xx classes stand, since entering the tier is those failures'
-        # answer. The valve follows the effective budgets.
+        # trigger is the connectivity code 503; with one the tier's
+        # configured classes stand, since entering the tier is those
+        # failures' answer. The valve follows the effective budgets.
         one = [{"cluster": "c", "targetId": "1"}]
         two = one + [{"cluster": "d", "targetId": "2"}]
         same_target = one + [{"cluster": "e", "targetId": "1"}]
@@ -946,7 +1327,10 @@ class TestSyncModelRouteLb:
                 dict(rendered=True, meta=budget, candidates=two),
                 (True, 3, True, ["503"]),
             ),
-            (dict(rendered=True, candidates=with_fallback), (True, 2, True, None)),
+            (
+                dict(rendered=True, candidates=with_fallback),
+                (True, 2, True, ["4xx", "5xx"]),
+            ),
         ]
         for kwargs, expected in cases:
             _, filters = self._run(monkeypatch, **kwargs)
@@ -1141,9 +1525,9 @@ class TestSyncModelRouteLb:
         assert self.write_order == ["filter", "flush", "filter"]
         # first write: narrow predicate, grown valve (2 + main budget 0
         # (fallback route keeps the drain default off) + 3 fb = 5 > 3);
-        # second write: the class trigger, same ceiling.
+        # second write: the tier's class trigger, same ceiling.
         assert filters[0] == (True, 5, True, ["503"])
-        assert filters[1] == (True, 5, True, None)
+        assert filters[1] == (True, 5, True, ["4xx", "5xx"])
 
     def test_staged_narrowing_keeps_the_larger_valve(self, monkeypatch):
         # Fallback tier removed while the new main budget is smaller: the
@@ -1185,6 +1569,377 @@ class TestSyncModelRouteLb:
         )
         assert self.write_order == ["filter", "flush"]
 
+    def test_contraction_defers_503_redirect_withdrawal_until_deadline(
+        self, monkeypatch
+    ):
+        # Contracting a managed-instance route from two clusters to one
+        # flushes the contracted candidate rule first, keeps the narrow
+        # 503 redirect armed with a deadline annotation so RDS cannot
+        # outpace ECDS, preserves the same deadline on repeat passes
+        # inside the window, and removes the redirect once the deadline
+        # elapses.
+        one = [{"cluster": "a", "targetId": "1"}]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert self._updates(collector)[0].rules[0].config["candidates"] == one
+        assert self._updates(collector)[0].rules[0].config["maxReselections"] == 0
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(10.0))]
+
+        # A repeat reconcile inside the window keeps the original deadline
+        # instead of pushing it out.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1002.5,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(7.5))]
+
+        # Once the settle window elapses, the redirect and its deadline
+        # annotation are removed.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1010.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_contraction_clamps_future_withdraw_deadline(self, monkeypatch):
+        # A recorded deadline further ahead than now + delay (e.g. after a
+        # backward wall-clock step) is clamped so withdrawal still completes
+        # within one settle window.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="2000.000",
+            now=1000.0,
+        )
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(10.0))]
+
+    def test_explicit_zero_reselection_withdraws_without_deferral(self, monkeypatch):
+        # An explicit max_reselections: 0 opts out of re-selection
+        # immediately after the rule flush without scheduling a deferral.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            meta={"lb": {"max_reselections": 0}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_without_scheduler_contraction_does_not_defer(self, monkeypatch):
+        # Deferring withdrawal requires a follow-up scheduler; without one,
+        # contraction withdraws after the rule flush instead of stranding
+        # an unscheduled deadline annotation on the EnvoyFilter.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+            with_scheduler=False,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+
+    @pytest.mark.parametrize(
+        "live_valve,expected_valve",
+        [
+            (4, 4),
+            (0, 3),
+        ],
+    )
+    def test_deferred_withdrawal_preserves_live_valve_and_floors_zero(
+        self, monkeypatch, live_valve, expected_valve
+    ):
+        # Contracting 3 -> 1 keeps the live valve (4) intact so multi-hop
+        # drain chains stay valid; a valveless legacy filter defaults to 3.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=live_valve,
+            now=1000.0,
+        )
+        assert filters == [(True, expected_valve, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+
+    def test_explicit_nonzero_budget_defers_for_instances_not_providers(
+        self, monkeypatch
+    ):
+        # An explicit non-zero max_reselections contracting to a single
+        # managed instance still defers withdrawal; contracting to a
+        # provider withdraws the 503 trigger ahead of the rule instead.
+        one_instance = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one_instance,
+            meta={"lb": {"max_reselections": 1}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+
+        one_provider = [{"cluster": "p", "targetId": "2", "kind": "provider"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one_provider,
+            meta={"lb": {"max_reselections": 1}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+
+    @pytest.mark.parametrize("raw", [None, "not-a-number", "nan", "inf", "-inf"])
+    def test_parse_withdraw_after_ignores_invalid_values(self, raw):
+        from gpustack.routes.plugins.lb.reconciler import (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION,
+            _parse_withdraw_after,
+        )
+
+        annotations = (
+            {LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION: raw} if raw is not None else {}
+        )
+        assert _parse_withdraw_after(annotations) is None
+
+    def test_provider_or_scale_up_clears_deferred_withdrawal(self, monkeypatch):
+        # Joining a provider withdraws the 503 trigger ahead of the rule
+        # and drops the deadline; scaling back to two managed clusters
+        # keeps the 503 trigger active and clears the deadline.
+        with_provider = [
+            {"cluster": "a", "targetId": "1"},
+            {"cluster": "p", "targetId": "2", "kind": "provider"},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_provider,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1001.0,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+        two = [
+            {"cluster": "a", "targetId": "1"},
+            {"cluster": "b", "targetId": "1"},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1001.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_two_to_one_contraction_preserves_reselection_across_stale_wasm_window(
+        self, monkeypatch
+    ):
+        # End-to-end 2 -> 1 contraction under continuous traffic where the
+        # EnvoyFilter RDS update reaches Envoy ahead of the WasmPlugin ECDS
+        # candidate update. While Envoy still runs the two-cluster Wasm
+        # rule (and for any in-flight dispatch to the withdrawn worker B),
+        # the retained 503 redirect re-enters the route and reaches healthy
+        # replica A; once the settle window elapses, the follow-up pass
+        # withdraws the redirect cleanly.
+        import asyncio
+        from types import SimpleNamespace
+
+        from gpustack.gateway import utils as gateway_utils
+        from gpustack.routes.plugins.artifacts import RouteArtifactCollector
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(rec.time, "time", lambda: clock["now"])
+
+        wasm_spec = WasmPluginSpec(matchRules=[])
+        istio_api = _InMemoryIstioApi()
+
+        async def fake_ensure_wasm_plugin(api, name, namespace, spec_diff, **kw):
+            nonlocal wasm_spec
+            wasm_spec = spec_diff(wasm_spec)
+
+        monkeypatch.setattr(
+            gateway_utils, "ensure_wasm_plugin", fake_ensure_wasm_plugin
+        )
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        pool = [
+            {"cluster": "outbound|80||inst-a.static", "targetId": "1"},
+            {"cluster": "outbound|80||inst-b.static", "targetId": "1"},
+        ]
+        scheduled = []
+
+        async def fake_one_by_id(cls, session, id, **kw):
+            return route
+
+        async def fake_render(session, r):
+            return rec.RenderedRoute(list(pool), {"1": {"*": "qwen"}}, [])
+
+        async def fake_targets(cls, session, field, value, **kw):
+            return [
+                SimpleNamespace(
+                    id=1, deleted_at=None, groups=[], fallback_status_codes=None
+                )
+            ]
+
+        monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
+        monkeypatch.setattr(
+            rec.ModelRouteTarget, "all_by_field", classmethod(fake_targets)
+        )
+        monkeypatch.setattr(rec, "render_route", fake_render)
+
+        cfg = SimpleNamespace(
+            gateway_plugin={},
+            gateway_plugin_server_url=None,
+            gateway_mode="external",
+            gateway_namespace="ns",
+            get_namespace=lambda: "ns",
+        )
+        filter_key = envoy_filter_name("ai-route-route-1.internal")
+
+        async def reconcile_once():
+            await sync_model_route_lb(
+                cfg=cfg,
+                session=None,
+                collector=RouteArtifactCollector(),
+                istio_networking_api=istio_api,
+                model_route=route,
+                ingress_name="ai-route-route-1.internal",
+                event_is_delete=False,
+                schedule_reconcile=lambda rid, delay: scheduled.append((rid, delay)),
+            )
+
+        # 1. Steady two-cluster route.
+        asyncio.run(reconcile_once())
+        stale_wasm_rule = dict(wasm_spec.matchRules[0].config)
+        assert [c["cluster"] for c in stale_wasm_rule["candidates"]] == [
+            "outbound|80||inst-a.static",
+            "outbound|80||inst-b.static",
+        ]
+        assert (
+            rec._probe_live_filter(istio_api.filters[filter_key]).trigger
+            == rec.LIVE_503
+        )
+
+        # 2. Worker B is marked unreachable; pool contracts to [A].
+        pool = [pool[0]]
+        asyncio.run(reconcile_once())
+        fresh_wasm_rule = dict(wasm_spec.matchRules[0].config)
+        assert [c["cluster"] for c in fresh_wasm_rule["candidates"]] == [
+            "outbound|80||inst-a.static"
+        ]
+        assert scheduled == [(1, pytest.approx(10.0))]
+
+        # 3. RDS has applied the EnvoyFilter update, while Envoy still
+        # runs the stale [A, B] Wasm rule: a dispatch to B recovers on A.
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            stale_wasm_rule,
+            "outbound|80||inst-b.static",
+        )
+        assert status == 200
+        assert attempts == [
+            ("outbound|80||inst-b.static", 503),
+            ("outbound|80||inst-a.static", 200),
+        ]
+
+        # 4. Envoy loads the contracted [A] Wasm rule; an in-flight call
+        # that started on B still re-enters onto A, and new calls hit A.
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-b.static",
+        )
+        assert status == 200
+        assert attempts == [
+            ("outbound|80||inst-b.static", 503),
+            ("outbound|80||inst-a.static", 200),
+        ]
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-a.static",
+        )
+        assert status == 200
+        assert attempts == [("outbound|80||inst-a.static", 200)]
+
+        # 5. Settle window elapses; the scheduled follow-up removes the
+        # 503 redirect and its deadline annotation.
+        clock["now"] = 1010.0
+        scheduled.clear()
+        asyncio.run(reconcile_once())
+        final_live = rec._probe_live_filter(istio_api.filters[filter_key])
+        assert final_live.trigger == rec.LIVE_PLAIN
+        assert final_live.withdraw_after is None
+        assert scheduled == []
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-a.static",
+        )
+        assert status == 200
+        assert attempts == [("outbound|80||inst-a.static", 200)]
+
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a
         # load-shed with a backoff hint), and the predicate cannot tell
@@ -1209,8 +1964,8 @@ class TestSyncModelRouteLb:
 
     def test_fallback_tier_route_keeps_failover_default(self, monkeypatch):
         # Configuring a fallback tier says the first failure belongs there:
-        # the adaptive budget stays off, the class trigger stands, and an
-        # explicit budget still overrides.
+        # the adaptive budget stays off, the tier's class trigger stands,
+        # and an explicit budget still overrides.
         one = [{"cluster": "c", "targetId": "1"}]
         with_fallback = (
             one
@@ -1222,7 +1977,7 @@ class TestSyncModelRouteLb:
         )
         config = self._updates(collector)[0].rules[0].config
         assert config["maxReselections"] == 0
-        assert filters == [(True, 2, True, None)]
+        assert filters == [(True, 2, True, ["4xx", "5xx"])]
 
         collector, filters = self._run(
             monkeypatch,
@@ -1232,7 +1987,258 @@ class TestSyncModelRouteLb:
         )
         config = self._updates(collector)[0].rules[0].config
         assert config["maxReselections"] == 2
-        assert filters == [(True, 4, True, None)]
+        assert filters == [(True, 4, True, ["4xx", "5xx"])]
+
+    @pytest.mark.parametrize(
+        "codes,expected_names",
+        [
+            (["5xx"], ["5xx_response"]),
+            (["4xx"], ["4xx_response"]),
+            (["4xx", "5xx"], ["4xx_response", "5xx_response"]),
+        ],
+    )
+    def test_fallback_codes_shape_the_rendered_status_predicate(
+        self, monkeypatch, codes, expected_names
+    ):
+        # The tier is entered on the classes its target configured, not on
+        # the builder's 4xx/5xx default: one class renders a single class
+        # predicate (no or_matcher -- Envoy's PredicateList needs two), and
+        # both render the or_matcher in sorted order. The codes reach the
+        # filter as the render returned them.
+        with_fallback = [
+            {"cluster": "c", "targetId": "1"},
+            {"cluster": "f", "targetId": "3", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            fallback_codes=codes,
+        )
+        assert filters == [(True, 2, True, sorted(codes))]
+        status = _status_predicate(self.filter_bodies[0])
+        predicates = status.get("or_matcher", {}).get("predicate") or [status]
+        assert [
+            p["single_predicate"]["input"]["name"] for p in predicates
+        ] == expected_names
+        for p in predicates:
+            assert p["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+                "HttpResponseStatusCodeClassMatchInput"
+            )
+            assert p["single_predicate"]["value_match"] == {
+                "exact": p["single_predicate"]["input"]["name"].split("_")[0]
+            }
+
+    def test_both_classes_render_the_former_default_predicate(self, monkeypatch):
+        # A fallback target set from the UI declares both classes, and the
+        # predicate that renders is the one the builder's default always
+        # produced -- those routes see no change in the filter.
+        with_fallback = [
+            {"cluster": "c", "targetId": "1"},
+            {"cluster": "f", "targetId": "3", "fallback": True},
+        ]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            fallback_codes=["4xx", "5xx"],
+        )
+        former_default = lb_route_envoy_filter(
+            name="gpustack-lb-ai-route-route-1.internal",
+            namespace="ns",
+            route_name="ai-route-route-1.internal",
+            ingress_name="ai-route-route-1.internal",
+            max_internal_redirects=2,
+            reentry_status_codes=None,
+        )
+        assert self.filter_bodies[0].spec == former_default.spec
+
+    def test_fallback_target_with_max_running_requests_syncs_candidate_and_5xx_filter(
+        self, monkeypatch
+    ):
+        # A route with a provider primary and a capped fallback model publishes
+        # the fallback candidate with fallback=True and maxRunningRequests=1
+        # and installs a 5xx re-entry filter that excludes x-gpustack-lb-reject.
+        from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+            LB_REJECTION_HEADER,
+            LB_REJECTION_REASONS,
+        )
+
+        candidates = [
+            {
+                "cluster": "outbound|80||provider-1.static",
+                "targetId": "1",
+                "kind": "provider",
+                "modelName": "mock-503",
+                "weight": 100,
+            },
+            {
+                "cluster": "outbound|80||model-2-10.static",
+                "targetId": "2",
+                "kind": "instance",
+                "modelId": "2",
+                "modelName": "qwen3-0.6b",
+                "maxRunningRequests": 1,
+                "fallback": True,
+            },
+        ]
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=candidates,
+            fallback_codes=["5xx"],
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert config["fallbackMaxReselections"] == 0
+        assert config["candidates"] == candidates
+        assert filters == [(True, 2, True, ["5xx"])]
+
+        cluster_patch, redirect_patch = self.filter_bodies[0].spec.configPatches
+        assert cluster_patch.patch.value == {
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
+        }
+        matcher = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+        status_pred, not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+        assert "or_matcher" not in status_pred
+        assert status_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
+        assert status_pred["single_predicate"]["input"]["typed_config"][
+            "@type"
+        ].endswith("HttpResponseStatusCodeClassMatchInput")
+        excluded = sorted(
+            p["single_predicate"]["value_match"]["exact"]
+            for p in not_lb["not_matcher"]["or_matcher"]["predicate"]
+        )
+        assert excluded == sorted(LB_REJECTION_REASONS)
+        assert "max_inflight" in excluded
+        for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
+            assert (
+                p["single_predicate"]["input"]["typed_config"]["header_name"]
+                == LB_REJECTION_HEADER
+            )
+
+    def test_codes_without_a_rendered_tier_keep_the_connectivity_code(
+        self, monkeypatch
+    ):
+        # The codes are the tier's trigger and nothing else: a route whose
+        # fallback target did not render stays on the exact 503, and a
+        # stripped route has no redirect to carry them.
+        one = [{"cluster": "c", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch, rendered=True, candidates=one, fallback_codes=["5xx"]
+        )
+        assert filters == [(True, None, False, ["503"])]
+        _, filters = self._run(monkeypatch, rendered=False, fallback_codes=["5xx"])
+        assert filters == [(False, None, False, None)]
+
+    def test_narrowing_the_codes_over_a_live_class_filter_follows_the_rule(
+        self, monkeypatch
+    ):
+        # Both classes -> 5xx on a filter that already carries a class
+        # predicate: the live matcher means the published rule already has
+        # the tier, so nothing has to run ahead; the rule lands first and
+        # the narrowed predicate follows. Over the window a 4xx still
+        # drains to the tier for one more moment -- the former behaviour,
+        # never a masked error.
+        with_fallback = [
+            {"cluster": "c", "targetId": "1"},
+            {"cluster": "f", "targetId": "3", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            fallback_codes=["5xx"],
+            filter_state="redirectclass",
+            filter_valve=2,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 2, True, ["5xx"])]
+        status = _status_predicate(self.filter_bodies[0])
+        assert "or_matcher" not in status
+        assert status["single_predicate"]["input"]["name"] == "5xx_response"
+
+    def test_narrowing_the_codes_with_a_growing_valve_runs_ahead(self, monkeypatch):
+        # The same narrowing over a live class filter whose valve grows:
+        # the bigger ceiling must land before the budgets take effect, and
+        # the narrowed predicate may ride with it -- the published rule
+        # carries the tier either way, so a 4xx reaching the client early
+        # is the new configuration arriving, not a coverage hole.
+        with_fallback = [
+            {"cluster": "c", "targetId": "1"},
+            {"cluster": "f", "targetId": "3", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            meta={"lb": {"fallback_max_reselections": 2}},
+            fallback_codes=["5xx"],
+            filter_state="redirectclass",
+            filter_valve=1,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, 4, True, ["5xx"])]
+
+    def test_widening_the_codes_over_a_live_class_filter(self, monkeypatch):
+        # 5xx -> both over a live class filter: widening follows the rule
+        # unless the ceiling grows, exactly like the narrowing -- both
+        # sides of the change sit on a rule that already carries the tier.
+        with_fallback = [
+            {"cluster": "c", "targetId": "1"},
+            {"cluster": "f", "targetId": "3", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            fallback_codes=["4xx", "5xx"],
+            filter_state="redirectclass",
+            filter_valve=2,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 2, True, ["4xx", "5xx"])]
+
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fallback,
+            meta={"lb": {"fallback_max_reselections": 2}},
+            fallback_codes=["4xx", "5xx"],
+            filter_state="redirectclass",
+            filter_valve=1,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, 4, True, ["4xx", "5xx"])]
+
+    def test_503_to_a_tier_with_codes_prewrites_under_the_narrow_code(
+        self, monkeypatch
+    ):
+        # A fallback tier added to a draining 503 route with a growing
+        # ceiling: the prewrite keeps the exact 503 (inert against the
+        # tier-less rule) and only the post-flush write carries the
+        # configured classes, once the tier's candidates are published.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        with_fb = two + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fb,
+            meta={"lb": {"fallback_max_reselections": 3}},
+            fallback_codes=["5xx"],
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush", "filter"]
+        assert filters[0] == (True, 5, True, ["503"])
+        assert filters[1] == (True, 5, True, ["5xx"])
+        prewrite = _status_predicate(self.filter_bodies[0])
+        assert prewrite["single_predicate"]["input"]["name"] == "response_503"
+        target = _status_predicate(self.filter_bodies[1])
+        assert target["single_predicate"]["input"]["name"] == "5xx_response"
 
     def test_explicit_zero_reselection_overrides_the_default(self, monkeypatch):
         # 0 is a decision, not an absence: a four-cluster route that sets
@@ -1430,15 +2436,18 @@ class TestEnvoyFilter:
             route_match = patch.match.routeConfiguration.vhost.route
             assert route_match.name == "ai-route-route-2.internal"
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
         policy = redirect_patch.patch.value["typed_per_filter_config"][
             "envoy.filters.http.custom_response"
         ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
         action = policy["on_match"]["action"]["typed_config"]["value"]
-        # The LB variant: no response-side marker, the re-entry marker as a
-        # request header, the deployment default budget when unset.
+        # The LB variant: no response-side marker, the re-entry marker and
+        # fallback-path restore header on the request side, and the deployment
+        # default budget when unset.
         assert action["max_internal_redirects"] == 10
+        assert "response_headers_to_add" not in action
         assert action["request_headers_to_add"] == [
             {
                 "append": False,
@@ -1446,7 +2455,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
         assert action["only_redirect_upstream_code"] is False
         # A cross-namespace deployment addresses the namespaced Istio
@@ -1475,7 +2491,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
 
     def test_reentry_codes_shape_the_status_predicate(self):
@@ -1563,7 +2586,8 @@ class TestEnvoyFilter:
         )
         (cluster_patch,) = body.spec.configPatches
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
 
 
@@ -1671,23 +2695,192 @@ class TestFilterUpdate:
         )
         assert calls == []
 
+    def test_codes_change_edits_the_live_filter_with_the_narrowed_predicate(
+        self,
+    ):
+        # The live filter carries both classes and the target's codes
+        # narrowed to 5xx: the spec differs, so the filter is edited, and
+        # the body that lands carries the single 5xx class predicate with
+        # no 4xx left anywhere in it.
+        import asyncio
+        import json
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        live = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["4xx", "5xx"],
+        )
+        narrowed = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["5xx"],
+        )
+        assert live.spec != narrowed.spec
+        edited = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return live.model_dump(by_alias=True, exclude_none=True)
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                edited["body"] = body
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                max_internal_redirects=3,
+                reselect=True,
+                reentry_status_codes=["5xx"],
+            )
+        )
+        assert edited["body"].spec == narrowed.spec
+        status = _status_predicate(edited["body"])
+        assert "or_matcher" not in status
+        assert status["single_predicate"]["input"]["name"] == "5xx_response"
+        assert "4xx_response" not in json.dumps(
+            edited["body"].model_dump(by_alias=True, mode="json")
+        )
+
+    def test_withdraw_after_annotation_added_and_cleared_without_spec_change(self):
+        # Recording or clearing the deferred withdrawal deadline must
+        # reconcile even when the filter spec is unchanged, while leaving
+        # unrelated metadata annotations intact.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION,
+            _ensure_envoy_filter,
+        )
+
+        stored = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+        ).model_dump(by_alias=True, exclude_none=True)
+        stored["metadata"]["annotations"]["custom.example/keep"] = "yes"
+        edits = []
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return stored
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                nonlocal stored
+                stored = body.model_dump(by_alias=True, exclude_none=True)
+                edits.append(stored)
+
+        api = _Api()
+        # Stamp the deadline: metadata updates, unrelated key survives.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after="1010.000",
+            )
+        )
+        assert len(edits) == 1
+        assert (
+            stored["metadata"]["annotations"][LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION]
+            == "1010.000"
+        )
+        assert stored["metadata"]["annotations"]["custom.example/keep"] == "yes"
+
+        # Repeating the same deadline is a no-op.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after="1010.000",
+            )
+        )
+        assert len(edits) == 1
+
+        # Clearing the deadline (e.g. scaling back up) removes only the
+        # withdrawal annotation.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after=None,
+            )
+        )
+        assert len(edits) == 2
+        assert (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION
+            not in stored["metadata"]["annotations"]
+        )
+        assert stored["metadata"]["annotations"]["custom.example/keep"] == "yes"
+
 
 class TestStagingDecisionMatrix:
     """The ordering matrix as a pure function: the live filter's trigger,
     published valve and published pool composition against the new
     state's trigger, valve and composition. Outcomes: none (rule-first),
     target (this filter first), ceiling (valve prewrite under the live
-    narrow predicate, target after the flush)."""
+    narrow predicate, target after the flush), defer (rule-first, keep
+    live 503 redirect armed until the settle deadline elapses)."""
 
     def _live(self, trigger, valve=0, provider=False):
         from gpustack.routes.plugins.lb.reconciler import _LiveFilter
 
         return _LiveFilter(trigger, valve, provider)
 
-    def _decision(self, live, new_trigger, new_valve=0, new_has_provider=False):
+    def _decision(
+        self,
+        live,
+        new_trigger,
+        new_valve=0,
+        new_has_provider=False,
+        defer_withdrawal=False,
+    ):
         from gpustack.routes.plugins.lb.reconciler import _staging_decision
 
-        return _staging_decision(live, new_trigger, new_valve, new_has_provider)
+        return _staging_decision(
+            live,
+            new_trigger,
+            new_valve,
+            new_has_provider,
+            defer_withdrawal=defer_withdrawal,
+        )
 
     def test_absent_never_stages(self):
         # The initial switch: candidates must precede cluster_header.
@@ -1731,20 +2924,35 @@ class TestStagingDecisionMatrix:
             self._decision(self._live("redirectclass"), "none", new_has_provider=True)
             == "target"
         )
-        # Narrow coverage stays up while the pool contracts -- unless the
-        # new rule is provider-bearing, where the trigger goes down and
-        # the provider annotation goes up conservatively first (a failed
-        # flush can only over-announce from there, never under-report).
+        # Narrow coverage stays up while the pool contracts -- deferred
+        # when the settle window is active, withdrawn once it elapses --
+        # unless the new rule is provider-bearing, where the trigger goes
+        # down and the provider annotation goes up conservatively first.
         assert self._decision(self._live("redirect503"), "none") == "none"
         assert (
-            self._decision(self._live("redirect503"), "none", new_has_provider=True)
+            self._decision(self._live("redirect503"), "none", defer_withdrawal=True)
+            == "defer"
+        )
+        assert (
+            self._decision(
+                self._live("redirect503"),
+                "none",
+                new_has_provider=True,
+                defer_withdrawal=True,
+            )
+            == "target"
+        )
+        assert (
+            self._decision(self._live("redirectclass"), "none", defer_withdrawal=True)
             == "target"
         )
         assert (
             self._decision(self._live("plain"), "none", new_has_provider=True)
             == "target"
         )
-        assert self._decision(self._live("plain"), "none") == "none"
+        assert (
+            self._decision(self._live("plain"), "none", defer_withdrawal=True) == "none"
+        )
 
 
 class TestGatewayEntriesDegrade:
@@ -2338,7 +3546,7 @@ async def test_rank_candidates_keep_deployment_weight_and_counter_identity(
 
     monkeypatch.setattr(reconciler, '_destinations_for_target', destinations)
     route = ModelRoute(id=1, name='moe')
-    candidates, _ = await reconciler.render_route(None, route)
+    candidates, _, _ = await reconciler.render_route(None, route)
     assert [candidate['weight'] for candidate in candidates] == [100, 50, 50]
     ranks = candidates[1:]
     assert len({candidate['cluster'] for candidate in ranks}) == 2
@@ -2349,14 +3557,14 @@ async def test_rank_candidates_keep_deployment_weight_and_counter_identity(
     assert all(candidate['modelName'] == 'moe:adapter' for candidate in ranks)
     old_keys = {(candidate['cluster'], candidate['targetId']) for candidate in ranks}
     targets[1].id = 3
-    candidates, _ = await reconciler.render_route(None, route)
+    candidates, _, _ = await reconciler.render_route(None, route)
     alias_keys = {
         (candidate['cluster'], candidate['targetId']) for candidate in candidates[1:]
     }
     assert old_keys.isdisjoint(alias_keys)
     assert {key[0] for key in old_keys} == {key[0] for key in alias_keys}
     managed.restart_count += 1
-    candidates, _ = await reconciler.render_route(None, route)
+    candidates, _, _ = await reconciler.render_route(None, route)
     new_keys = {
         (candidate['cluster'], candidate['targetId']) for candidate in candidates[1:]
     }

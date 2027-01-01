@@ -13,8 +13,12 @@ import time
 from typing import List, Optional, Dict, Tuple, Any, Iterator
 from dataclasses_json import dataclass_json
 
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.config.config import get_global_config
+from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
@@ -265,6 +269,17 @@ VALUE_TAKING_BOOL_FLAGS = {
     "--diffusion-fa": "--no-diffusion-fa",
     "-fa": "--no-flash-attn",
 }
+
+
+_GGUF_REMOTE_NETWORK_PROPERTIES = frozenset(
+    {
+        "header",
+        "skip_dns_cache",
+        "skip_proxy",
+        "skip_range_download_detect",
+        "skip_tls_verify",
+    }
+)
 
 
 @dataclass
@@ -616,14 +631,18 @@ class GGUFParserCommandMutableParameters:
         if self.gpu_layers_draft == -1:
             self.gpu_layers_draft = None
 
-    def extend_command(self, command: List[str]):
-        internal_properties = [
+    def extend_command(
+        self, command: List[str], *, include_remote_network_flags: bool = True
+    ):
+        skipped_properties = {
             "backend_version",
-        ]
+        }
+        if not include_remote_network_flags:
+            skipped_properties |= _GGUF_REMOTE_NETWORK_PROPERTIES
 
         for attr_name in [attr.name for attr in dataclasses.fields(self.__class__)]:
-            if attr_name in internal_properties:
-                # Skip internal properties.
+            if attr_name in skipped_properties:
+                # Skip internal or disallowed properties.
                 continue
 
             attr_value = getattr(self, attr_name, None)
@@ -659,7 +678,13 @@ async def _gguf_parser_command(
     # Extend the command with mutable arguments.
     params = GGUFParserCommandMutableParameters(backend_version=model.backend_version)
     params.from_args(model.backend_parameters)
-    params.extend_command(command)
+    include_remote_network_flags = getattr(model, "source", None) in (
+        SourceEnum.HUGGING_FACE,
+        SourceEnum.MODEL_SCOPE,
+    )
+    params.extend_command(
+        command, include_remote_network_flags=include_remote_network_flags
+    )
     # Extend the command with controlled arguments.
     cache_dir = kwargs.get("cache_dir")
     if cache_dir:
@@ -727,10 +752,11 @@ async def _try_parse_on_workers(
 
     worker_errors: Dict[str, str] = {}
 
-    async def try_parse_on_worker(worker: Worker) -> Optional[ModelResourceClaim]:
-        """Try to parse GGUF on a single worker."""
-        try:
-            async with WorkerFilesystemClient() as fs_client:
+    async with WorkerFilesystemClient() as fs_client:
+
+        async def try_parse_on_worker(worker: Worker) -> Optional[ModelResourceClaim]:
+            """Try to parse GGUF on a single worker."""
+            try:
                 output_dict = await fs_client.parse_gguf(
                     worker,
                     model,
@@ -750,22 +776,21 @@ async def _try_parse_on_workers(
                     resource_claim_estimate=claim.estimate,
                     resource_architecture=claim.architecture,
                 )
-        except Exception as e:
-            error_msg = str(e)
-            logger.info(
-                f"Failed to parse GGUF on worker {worker.name} for model "
-                f"{model.name}: {error_msg}"
-            )
-            worker_errors[worker.name] = error_msg
-            return None
+            except Exception as e:
+                error_msg = str(e)
+                logger.info(
+                    f"Failed to parse GGUF on worker {worker.name} for model "
+                    f"{model.name}: {error_msg}"
+                )
+                worker_errors[worker.name] = error_msg
+                return None
 
-    # Concurrently try all workers and return the first successful result
-    tasks = [try_parse_on_worker(worker) for worker in workers]
-
-    # Use as_completed to get results as they finish
-    for completed_task in asyncio.as_completed(tasks):
-        result = await completed_task
-        if result:
+        result = await probe_workers_until_first(
+            workers,
+            try_parse_on_worker,
+            lambda r: r is not None,
+        )
+        if result is not None:
             return result
 
     error_items = list(worker_errors.items())
@@ -1030,7 +1055,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
     Read a file from LOCAL_PATH model by querying workers.
 
     Steps:
-    1. Apply filters (GPU selector, label selector) to reduce broadcast scope
+    1. Apply filters (cluster, GPU selector, label selector, local path) to reduce broadcast scope
     2. Broadcast to filtered workers
 
     Args:
@@ -1056,34 +1081,17 @@ async def read_local_path_file_from_workers(  # noqa: C901
     worker_errors: Dict[str, str] = {}
     missing_workers = set()
 
-    async def try_read_from_worker(worker: Worker) -> Optional[Dict[str, Any]]:
-        """Try to read file from a single worker."""
-        try:
-            async with WorkerFilesystemClient() as filesystem_client:
-                logger.info(f"Trying to read {file_path} from worker {worker.name}")
-                content = await filesystem_client.read_model_config(
-                    worker, fp, missing_ok=missing_ok
-                )
-                if content or (missing_ok and content is not None):
-                    logger.info(
-                        f"Successfully read {file_path} from worker {worker.name}"
-                    )
-                    return content
-                if missing_ok:
-                    missing_workers.add(id(worker))
-                worker_errors[worker.name] = "file not found or empty"
-                return None
-        except Exception as e:
-            error_msg = str(e)
-            logger.info(
-                f"Failed to read {file_path} from worker {worker.name}: {error_msg}"
-            )
-            worker_errors[worker.name] = error_msg
-            return None
-
     # Step 1: Apply filters to reduce broadcast scope
     filtered_workers = workers
     filter_messages = []
+
+    # Scope worker filesystem queries to the model's cluster
+    if getattr(model, "cluster_id", None) is not None:
+        cluster_filter = ClusterFilter(model)
+        filtered_workers, cluster_messages = await cluster_filter.filter(
+            filtered_workers
+        )
+        filter_messages.extend(cluster_messages)
 
     # Apply GPUMatchingFilter
     if model.gpu_selector:
@@ -1108,7 +1116,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
         for msg in filter_messages:
             logger.info(f"Worker filtering for {file_path} read: {msg}")
 
-    # Step 2: Broadcast to filtered workers
+    # Step 2: Probe filtered workers in bounded batches with early stop
     if not filtered_workers:
         if filter_messages:
             shown = filter_messages[:3]
@@ -1126,23 +1134,42 @@ async def read_local_path_file_from_workers(  # noqa: C901
         )
 
     logger.info(
-        f"Broadcasting {file_path} read request to {len(filtered_workers)} filtered workers "
+        f"Probing {file_path} across {len(filtered_workers)} filtered workers "
         f"(reduced from {len(workers)} total workers)"
     )
-    tasks = [
-        asyncio.create_task(try_read_from_worker(worker)) for worker in filtered_workers
-    ]
-    try:
-        for completed_task in asyncio.as_completed(tasks):
-            result = await completed_task
-            if result or (missing_ok and result is not None):
-                return result
-    finally:
-        pending = [t for t in tasks if not t.done()]
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+    async with WorkerFilesystemClient() as filesystem_client:
+
+        async def try_read_from_worker(worker: Worker) -> Optional[Dict[str, Any]]:
+            """Try to read file from a single worker."""
+            try:
+                logger.info(f"Trying to read {file_path} from worker {worker.name}")
+                content = await filesystem_client.read_model_config(
+                    worker, fp, missing_ok=missing_ok
+                )
+                if content or (missing_ok and content is not None):
+                    logger.info(
+                        f"Successfully read {file_path} from worker {worker.name}"
+                    )
+                    return content
+                if missing_ok:
+                    missing_workers.add(id(worker))
+                worker_errors[worker.name] = "file not found or empty"
+                return None
+            except Exception as e:
+                error_msg = str(e)
+                logger.info(
+                    f"Failed to read {file_path} from worker {worker.name}: {error_msg}"
+                )
+                worker_errors[worker.name] = error_msg
+                return None
+
+        result = await probe_workers_until_first(
+            filtered_workers,
+            try_read_from_worker,
+            lambda r: bool(r) or (missing_ok and r is not None),
+        )
+        if result or (missing_ok and result is not None):
+            return result
 
     if missing_ok and len(missing_workers) == len(filtered_workers):
         return None
@@ -1218,6 +1245,14 @@ async def _calculate_from_workers(  # noqa: C901
     # Step 1: Apply worker filters before broadcasting
     filtered_workers = workers
     filter_messages = []
+
+    # Scope worker filesystem queries to the model's cluster
+    if getattr(model, "cluster_id", None) is not None:
+        cluster_filter = ClusterFilter(model)
+        filtered_workers, cluster_messages = await cluster_filter.filter(
+            filtered_workers
+        )
+        filter_messages.extend(cluster_messages)
 
     # Apply GPUMatchingFilter
     if model.gpu_selector:

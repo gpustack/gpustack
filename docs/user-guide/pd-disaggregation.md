@@ -220,18 +220,18 @@ ready members. The configuration-change notice explains that automatic recovery
 is paused.
 
 Scaling changes each role's instance count without restarting the whole group,
-provided no configuration changes are pending. Router behavior depends on
-`router.membership_update` in `pd-modes.yaml`:
+provided no configuration changes are pending. Router behavior depends on the
+selected recipe's `router.membership_update` in `pd-modes.yaml`:
 
-| Policy | Shipped modes | Behavior on scaling or member recovery |
+| Policy | Shipped recipes | Behavior on scaling or member recovery |
 | --- | --- | --- |
-| `dynamic` | vLLM NIXL, SGLang Mooncake/NIXL, vLLM Ascend Mooncake | GPUStack updates the router through its membership API. |
-| `restart` | vLLM Mooncake | GPUStack replaces the router after added GPU members are ready, refreshing startup peers and bootstrap metadata. Removed or restarted members trigger a refresh as soon as both sides have a usable peer. Surviving GPU instances keep running, but service is briefly unavailable and in-flight requests may fail. |
+| `dynamic` | vLLM NIXL (P/D), vLLM Ascend Mooncake (P/D), SGLang Mooncake/NIXL (`SGLang Model Gateway`) | GPUStack updates the router through its membership API. |
+| `restart` | vLLM Mooncake, SGLang Mooncake/NIXL (`sgl-router`, default on SGLang `>=0.5.23`), vLLM NIXL (E/P/D), vLLM Ascend Mooncake (E/P/D) | GPUStack replaces the router after added GPU members are ready, refreshing startup peers and bootstrap metadata. Removed or restarted members trigger a refresh as soon as both sides have a usable peer. Surviving GPU instances keep running, but service is briefly unavailable and in-flight requests may fail. |
 | `manual` | Custom | The operator updates router peers and bootstrap metadata and restarts the router when necessary. |
 
 A static user-supplied Router command uses manual membership management.
 Runtime argument templates follow the policies described above. The deployment form and replica
-editor display the policy from the catalog. Instance deletion also warns when
+editor display the policy of the selected or bound recipe. Instance deletion also warns when
 recovery requires router replacement or operator action.
 
 Static router snapshots include instance identity, restart generation, HTTP

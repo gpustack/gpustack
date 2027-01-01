@@ -4,11 +4,17 @@ translation_status: translated
 
 # Embedding Playground { #embedding-playground }
 
-Embedding Playground 用于测试模型将文本转换为向量嵌入的能力。可以尝试多个文本输入、可视化向量嵌入，并查看集成 API 的代码示例。
+Embedding Playground 用于测试模型将文本（或多模态模型的文本与图片）转换为向量嵌入的能力。可以尝试多个输入、可视化向量嵌入，并查看集成 API 的代码示例。
 
 ## 添加文本 { #add-text }
 
 添加至少两条文本，然后单击 `Submit` 按钮生成向量嵌入。
+
+## 图片输入 { #image-input }
+
+对于多模态向量嵌入模型，每个条目最多可附加一张图片，支持本地上传、剪贴板粘贴或输入图片 URL（支持 `PNG`、`JPG`、`JPEG`、`WEBP`，上限 `1 MB`）。
+
+当任一条目包含图片时，Playground 会按 [多模态向量嵌入](../../integrations/inference-apis.md#multimodal-embeddings) 中的批量 `messages` 格式发送请求（需 vLLM `>= 0.24.0`，或通过 GPUStack 网关调用 SGLang）。
 
 ## 批量输入文本 { #batch-input-text }
 

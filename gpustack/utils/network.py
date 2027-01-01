@@ -4,6 +4,7 @@ import errno
 from functools import lru_cache
 import os
 import random
+import re
 import socket
 import sys
 import time
@@ -66,6 +67,70 @@ def is_ipaddress(ip_str: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+# What the gateway takes for a DNS name. It ignores an upstream with any other,
+# also with a name that is valid in DNS but whose last part has digits or hyphens.
+_GATEWAY_DOMAIN = re.compile(
+    r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}"
+)
+
+
+def _upstream_pairs(addresses: str) -> List[Tuple[str, str]]:
+    return [one.strip().rpartition(":")[::2] for one in addresses.split(",")]
+
+
+def _is_named(host: str) -> bool:
+    return not is_ipaddress(host.strip("[]"))
+
+
+def split_gateway_upstream(addresses: str) -> Tuple[Optional[str], int]:
+    """Tell an upstream of the gateway that has IP addresses from one with names.
+
+    The gateway knows two kinds of upstreams. A static one takes IP addresses,
+    each with its port. A DNS one takes names and one port for all of them.
+
+    Args:
+        addresses: Comma-separated ``host:port`` entries, which
+            ``check_gateway_upstream`` accepts.
+
+    Returns:
+        ``(names, port)`` for DNS names, comma-separated and without ports, and
+        ``(None, 0)`` for IP addresses.
+    """
+    pairs = _upstream_pairs(addresses)
+    if not any(_is_named(host) for host, _ in pairs):
+        return None, 0
+    return ",".join(host for host, _ in pairs), int(pairs[0][1])
+
+
+def check_gateway_upstream(addresses: str) -> None:
+    """Refuse addresses that the gateway has no kind of upstream for.
+
+    It leaves such an upstream out and says so only in its own log.
+
+    Raises:
+        ValueError: With what is wrong with them.
+    """
+    pairs = _upstream_pairs(addresses)
+    for host, port in pairs:
+        if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+            raise ValueError(f"{port!r} is not a port")
+        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+            raise ValueError(f"the IPv6 address {host!r} needs brackets")
+    named = [host for host, _ in pairs if _is_named(host)]
+    if not named:
+        return
+    if len(named) < len(pairs):
+        raise ValueError("IP addresses and DNS names cannot be mixed")
+    for host in named:
+        if not _GATEWAY_DOMAIN.fullmatch(host):
+            raise ValueError(
+                f"the gateway cannot use {host!r}. It needs an IP address, or a full "
+                f"DNS name whose last part has only letters, like lb.example.com"
+            )
+    if len({port for _, port in pairs}) > 1:
+        raise ValueError("DNS names have to share one port")
 
 
 def format_url_host(host: str) -> str:
@@ -616,7 +681,7 @@ def is_offline(
         last_update_ts = max(last_update_ts, int(since.timestamp()))
     now_ts = int(now.timestamp())
 
-    is_offline_flag = (now_ts - last_update_ts) > timeout_seconds
+    is_offline_flag = (now_ts - last_update_ts) >= timeout_seconds
     last_update_str = last_update.strftime("%Y-%m-%d %H:%M:%S UTC")
     return is_offline_flag, last_update_str
 
@@ -627,7 +692,7 @@ def is_heartbeat_offline(
     now: Optional[datetime] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Check whether a worker's last heartbeat is older than ``timeout_seconds``.
+    Check whether a worker's last heartbeat is at least ``timeout_seconds`` old.
 
     Time before this process started observing the cluster does not count as
     silence, so a server restart, upgrade or maintenance window does not make
@@ -642,20 +707,19 @@ def is_heartbeat_offline(
 
 
 def check_registry_reachable(address: str) -> bool:
-    """
-    Check if the registry is reachable.
-    To avoid frequent checks, cache the result for a short period via global lock.
-
-    Returns:
-        bool: True if the registry is reachable, False otherwise.
-    """
-    url = f"{address}/v2/"
+    """Accept a successful registry ping or a Registry V2 auth challenge."""
     try:
-        resp = requests.get(url, timeout=3)
-        reachable = resp.status_code < 500
+        resp = requests.get(f"{address}/v2/", timeout=3)
     except Exception:
-        reachable = False
-    return reachable
+        # Registry discovery is optional at startup, even with an invalid CA bundle.
+        return False
+    if resp.status_code == 401:
+        # Quay serves a valid Registry V2 challenge with an HTML response body.
+        return bool(resp.headers.get("WWW-Authenticate"))
+    if resp.status_code != 200:
+        return False
+    media_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    return media_type != "text/html"
 
 
 @lru_cache(maxsize=1)

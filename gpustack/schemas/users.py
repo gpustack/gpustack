@@ -28,7 +28,7 @@ working unchanged.
 
 import re
 from datetime import datetime
-from typing import ClassVar, List, Optional, Tuple
+from typing import Any, ClassVar, List, Optional, Tuple
 
 from pydantic import (
     AliasChoices,
@@ -36,6 +36,7 @@ from pydantic import (
     Field as PField,
     computed_field,
     field_validator,
+    model_validator,
 )
 from sqlalchemy import Text
 from sqlalchemy.orm import selectinload
@@ -197,7 +198,9 @@ class UserUpdate(UserBase):
 
 class UserSelfUpdate(SQLModel):
     """Schema for users updating their own profile — excludes
-    privileged fields, ``request_priority`` among them.
+    privileged fields (``request_priority``, admin flags) and
+    ``password`` (self-service password changes go through
+    ``POST /auth/update-password``, which verifies the current password).
 
     Wire field name stays ``full_name``; persisted as ``display_name``
     on the Principal row (see :class:`UserBase` for the alias
@@ -213,11 +216,18 @@ class UserSelfUpdate(SQLModel):
     avatar_url: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
     )
-    password: Optional[str] = None
 
-    @field_validator('password')
-    def validate_password(cls, value):
-        return _validate_optional_password(value)
+    @model_validator(mode='before')
+    @classmethod
+    def reject_password(cls, data: Any) -> Any:
+        # Reject callers that send a password to ``PUT /v2/users/me`` rather
+        # than silently returning 200 OK without updating the password.
+        if isinstance(data, dict) and data.get('password'):
+            raise ValueError(
+                'Password cannot be updated via PUT /v2/users/me; '
+                'use POST /auth/update-password instead'
+            )
+        return data
 
 
 class UpdatePassword(SQLModel):

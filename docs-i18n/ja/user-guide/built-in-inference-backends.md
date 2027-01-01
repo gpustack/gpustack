@@ -127,15 +127,46 @@ SGLang Diffusion は画像生成と動画生成にも対応しています。検
 
 ### サポート対象機能 { #supported-features_1 }
 
+!!! note "SGLang 1.0.0 の API とトレースの制限"
+
+    ネイティブの `sgl-router` は `/v1/responses` と `/v1/conversations` に HTTP 501 を返します。通常の DP ルーティングと KV Event Routing を有効にしていない PD ルーティングでは、GPUStack がデフォルトで `--no-tokenizer` を指定するため、`/v1/tokenize` と `/v1/detokenize` は利用できません。`/v1/embeddings` と `/v1/rerank` には非 PD デプロイを使用してください。PD ルーターはどちらにも HTTP 400 を返します。
+
+    `SGLANG_RUST_SERVER=1` でエンジン内蔵の Rust フロントエンドを有効にすると、このフロントエンドは `--enable-trace` を受け付けないため、GPUStack はエンジンのトレースの自動設定をスキップします。リクエストログは引き続き利用できます。
+
 #### データ並列ルーティング { #data-parallel-routing }
 
-PD 分離を使用しない言語モデルでエンジンに複数の DP ランクがある場合、GPUStack はプライマリワーカー上で CPU を使用するルーターを起動します。すべてのランクが 1 つのエンジン API を共有します。
+PD 分離を使用しない言語モデルに複数の DP ランクがある場合、ゲートウェイはまずレプリカを選択します。GPUStack は各レプリカのプライマリワーカー上で CPU ルーターを起動します。すべてのランクが 1 つのエンジン API を共有します。ネイティブの `sgl-router` はルーターの API ポートで `/metrics` を提供します。
 
-- SGLang 1.0 以降の Runner では、単一のワーカーに `--dp-size=2`、GPU が 1 基ずつある 2 つのワーカーに `--tp-size=2 --attn-dp-size=2` を指定します。2 種類の DP オプションは併用できません。旧形式の `--dp-size=N --enable-dp-attention` は `--attn-dp-size=N` に置き換えてください。
-- ネイティブの `sgl-router` のデフォルトは `least_in_flight` です。ランクを順番に選択するには `--policy=round_robin` または `--dp-rank-policy=round_robin` を指定します。ルーターの `/metrics` は API と同じポートを使用します。
-- `cache_aware`、`random`、`power_of_two`、`manual` を使用する場合は、`sglang-router` `0.3.2` を含む SGLang `0.5.23` を選択します。デフォルトは `cache_aware` です。サポートされていないポリシーを明示的に指定すると、GPUStack は設定を拒否します。
+SGLang 1.0 以降の Runner では、単一のワーカーに `--dp-size=2`、1 台または 2 台のワーカーで Attention DP を使う場合は `--tp-size=2 --attn-dp-size=2` を指定します。2 種類の DP オプションは併用できません。旧形式の `--dp-size=N --enable-dp-attention` は `--attn-dp-size=N` に置き換えてください。
 
-ネイティブルーターをデプロイする前に、サーバーと参加するすべてのワーカーをアップグレードしてください。
+GPUStack はバージョンの `entrypoint`、起動コマンド、バックエンドパラメーターの順に DP サイズを読み取ります。同じオプションでは最後の値が優先されます。モデルの `run_command` はバージョンの `run_command` を置き換えます。`--policy` や `--dp-rank-policy` などのルーターオプションはバックエンドパラメーターで指定してください。
+
+カスタムバージョンでは、GPUStack はイメージを Runner カタログと照合します。モデルで明示したイメージが優先されます。イメージを識別できず、コマンドだけで複数ランクを指定した場合は、警告を表示してエンジンにルーティングを任せます。この場合、マネージドルーターのオプションやメトリクスは利用できません。
+
+対応する GPUStack Runner では、`--policy` でエンジンの選択ポリシーを設定します。一致するランクがない場合や複数のランクが同順位の場合は `--dp-rank-policy` でランクを選択します。
+
+- `--policy=session_aware` は、空でない同一の `x-session-id` を持つリクエストをレプリカ内の同じランクに割り当てます。`--session-id-header=session-id` などでヘッダーを変更できるのは、このポリシーのみです。
+- `--policy=cache_aware` は `x-session-id` を優先します。このヘッダーがない場合は、キャッシュ済みのプレフィックスが最も長いランクを優先します。GPUStack はトークナイザーのコピーを読み取り専用でマウントします。モデルディレクトリに通常ファイルの `tokenizer.json` と `tokenizer_config.json` を用意してください。
+- ランクの既定のポリシーは `least_in_flight` です。各ランクを順番に選択するには `--dp-rank-policy=round_robin`、トークン負荷に応じて振り分けるには `--dp-rank-policy=least_tokens` を使用します。負荷レポートがない場合や古い場合は `least_in_flight` にフォールバックします。従来の別名 `--policy=round_robin` と `--policy=least_in_flight` も使用できます。
+
+ネイティブの `cache_aware` と `least_tokens` では、各レプリカを単一のワーカー上で実行する必要があります。GPUStack は各ランクにループバックアドレスの KV イベント用ポートを 1 つ確保します。`least_tokens` を使う場合、キャッシュルーティングが無効でも各ランクに負荷情報用のポートをもう 1 つ確保します。負荷情報用のポートはすべてのインターフェースで待ち受けます。これらのポートへのアクセスを制限し、両方の配信設定を GPUStack に任せてください。
+
+ゲートウェイとルーターで同じキーを使うには、`--dp-size=2 --policy=cache_aware` を指定し、[ポリシールーティング](../tutorials/routing-with-lb-policies.md)で以下のように設定して、各リクエストに `x-session-id: conversation-42` を付けます。ゲートウェイのポリシーによっては、別のキャッシュを持つレプリカに会話が移ることがあります。
+
+```json
+{
+  "plugins": {
+    "session-affinity": {
+      "enabled": true,
+      "sessionKeys": [{"header": "x-session-id"}]
+    }
+  }
+}
+```
+
+`sglang-router` `0.3.2` を含む SGLang `0.5.23` は旧版の `cache_aware` を既定とし、`random`、`power_of_two`、`round_robin`、`manual` にも対応します。互換性のないポリシーを明示的に指定すると、GPUStack は設定を拒否します。
+
+まずサーバーと参加するすべてのワーカーをアップグレードしてください。既存のレプリカはワークロードとポートを維持します。マネージドルーティングを有効にするには、**Restart Model** でレプリカを再作成してください。マネージドルーター付きのマルチランクレプリカを作成または再作成すると、レプリカごとにプライマリワーカーで 1 つのワークロードと 2 GiB の RAM が追加で必要になります。
 
 #### ワーカー間の分散推論（実験的機能） { #distributed-inference-across-workers-experimental_1 }
 

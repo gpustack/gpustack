@@ -352,8 +352,9 @@ def test_text_filters_match_by_glob_or_exactly_and_tags_by_key():
     exact = sql_for(request_path="/v1/chat/completions")
     assert "model_usage_details.request_path = '/v1/chat/completions'" in exact
 
-    # The outcome class is a range on the two-valued code, taken from the
-    # union's projected column, which is the derived one.
+    # The outcome class is a range on the stored status code (200 for a 2xx,
+    # the reported 4xx / 5xx for a failure), taken from the union's projected
+    # column, which is the derived one.
     derived = DERIVED_STATUS_CODE.format(table="model_usage_details")
     assert f"{derived} < 400" in sql_for(status="success")
     assert f"{derived} >= 400" in sql_for(status="failure")
@@ -370,8 +371,10 @@ def test_summary_counts_failures_next_to_the_token_sums():
     query = _build_details_query(admin.user, admin, UsageDetailsListParams(**RANGE))
 
     sql = _sql(query.summary_statement)
-    assert "status_code != 200" in sql
+    assert "!= 200" in sql
     assert "failed_requests" in sql and "total_tokens" in sql
+    assert "GROUP BY model_usage_details.operation" in sql
+    assert "GROUP BY model_usage_details_archive.operation" in sql
 
 
 def test_items_come_out_newest_first_with_a_stable_tie_break():
@@ -443,11 +446,25 @@ def test_meta_takes_only_the_range_and_scope():
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"status_code": 404}, {"perPage": 2000}, {"page": 0}, {"request_id": "  "}],
+    [{"status_code": 999}, {"perPage": 2000}, {"page": 0}, {"request_id": "  "}],
 )
 def test_list_params_reject_what_the_page_cannot_honour(overrides):
     with pytest.raises(ValidationError):
         UsageDetailsListParams(**{**RANGE, **overrides})
+
+
+@pytest.mark.parametrize("status_code", [200, 404, 429, 500, 502, 503])
+def test_list_params_accept_http_status_codes(status_code):
+    params = UsageDetailsListParams(**{**RANGE, "status_code": status_code})
+    assert params.status_code == status_code
+
+
+@pytest.mark.parametrize("status_code", [99, 100, 201, 302, 399, 600, 999])
+def test_list_params_reject_status_codes_the_row_cannot_hold(status_code):
+    # Rows store 200 or a reported 4xx/5xx failure; anything else is
+    # normalized at ingest and could never match the filter.
+    with pytest.raises(ValidationError):
+        UsageDetailsListParams(**{**RANGE, "status_code": status_code})
 
 
 def _row(**overrides):
@@ -481,8 +498,13 @@ def _row(**overrides):
         "prompt_token_count": 10,
         "completion_token_count": 5,
         "prompt_cached_token_count": 1,
-        "image_count": 0,
-        "image_pixel_count": 0,
+        "media_count": 0,
+        "media_pixels": 0,
+        "output_duration_ms": None,
+        "input_duration_ms": None,
+        "input_characters": 0,
+        "media_width": None,
+        "media_height": None,
         "archived": True,
     }
     fields.update(overrides)
@@ -559,8 +581,8 @@ def test_an_image_request_is_metered_in_images_and_pixels():
             operation="image_generation",
             prompt_token_count=0,
             completion_token_count=0,
-            image_count=4,
-            image_pixel_count=4 * 1024 * 1024,
+            media_count=4,
+            media_pixels=4 * 1024 * 1024,
         ),
         {},
     )
@@ -573,15 +595,175 @@ def test_an_image_request_is_metered_in_images_and_pixels():
     assert values["image_count"] == 4
     assert values["image_pixels"] == 4 * 1024 * 1024
 
-    # And the summary sums them over the filtered set like the tokens.
+    # And the summary sums generic physical-unit media columns per table without full
+    # union materialization.
     admin = _admin_ctx()
     sql = _sql(
         _build_details_query(
             admin.user, admin, UsageDetailsListParams(**RANGE)
         ).summary_statement
     )
-    assert "sum(usage_details_rows.image_count), 0) AS image_count" in sql
-    assert "sum(usage_details_rows.image_pixel_count), 0) AS image_pixels" in sql
+    assert "sum(model_usage_details.media_count), 0) AS media_count" in sql
+    assert "sum(model_usage_details.media_pixels), 0) AS media_pixels" in sql
+    assert (
+        "sum(model_usage_details.output_duration_ms), 0) AS output_duration_ms" in sql
+    )
+    assert "sum(model_usage_details.input_duration_ms), 0) AS input_duration_ms" in sql
+    assert "sum(model_usage_details.input_characters), 0) AS input_characters" in sql
+    assert "usage_details_rows" not in sql
+
+
+def test_video_and_audio_requests_are_metered_in_details_and_export():
+    video_item = _build_item(
+        _row(
+            operation="video_generation",
+            prompt_token_count=0,
+            completion_token_count=0,
+            media_count=2,
+            output_duration_ms=10_000,
+            media_width=1280,
+            media_height=720,
+        ),
+        {},
+    )
+    assert video_item.video_count == 2
+    assert video_item.video_seconds == 10.0
+    assert video_item.video_width == 1280
+    assert video_item.video_height == 720
+    video_export = dict(
+        zip(details_export_column_keys(), details_export_row(video_item))
+    )
+    assert video_export["video_count"] == 2
+    assert video_export["video_seconds"] == 10.0
+    assert video_export["video_width"] == 1280
+    assert video_export["video_height"] == 720
+
+    tts_item = _build_item(
+        _row(
+            operation="audio_speech",
+            prompt_token_count=0,
+            completion_token_count=0,
+            input_characters=240,
+        ),
+        {},
+    )
+    assert tts_item.audio_characters == 240
+    assert tts_item.audio_seconds is None
+    tts_export = dict(zip(details_export_column_keys(), details_export_row(tts_item)))
+    assert tts_export["audio_characters"] == 240
+    assert tts_export["audio_seconds"] is None
+
+    stt_item = _build_item(
+        _row(
+            operation="audio_transcription",
+            prompt_token_count=0,
+            completion_token_count=0,
+            input_duration_ms=12_500,
+        ),
+        {},
+    )
+    assert stt_item.audio_characters == 0
+    assert stt_item.audio_seconds == 12.5
+    stt_export = dict(zip(details_export_column_keys(), details_export_row(stt_item)))
+    assert stt_export["audio_characters"] == 0
+    assert stt_export["audio_seconds"] == 12.5
+
+    # Legacy NULL-operation image row with size=auto (media_pixels=0) keeps image_count.
+    legacy_auto_img = _build_item(
+        _row(
+            operation=None,
+            prompt_token_count=0,
+            completion_token_count=0,
+            media_count=3,
+            media_pixels=0,
+            output_duration_ms=None,
+            media_width=None,
+            media_height=None,
+        ),
+        {},
+    )
+    assert legacy_auto_img.image_count == 3
+    assert legacy_auto_img.image_pixels == 0
+    assert legacy_auto_img.video_count == 0
+    legacy_summary = usage_details._summary_from_rows(
+        [
+            SimpleNamespace(
+                operation=None,
+                requests=1,
+                failed_requests=0,
+                input_tokens=0,
+                input_cached_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                media_count=3,
+                media_pixels=0,
+                output_duration_ms=0,
+                input_duration_ms=0,
+                input_characters=0,
+                unknown_output_duration_requests=0,
+                unknown_input_duration_requests=0,
+            )
+        ]
+    )
+    assert legacy_summary.image_count == 3
+    assert legacy_summary.video_count == 0
+
+    # Legacy NULL-operation rows with output_duration_ms=0 (image) and with
+    # width/height + NULL duration (video) classify identically across item and summary.
+    legacy_zero_dur = _build_item(
+        _row(
+            operation=None,
+            prompt_token_count=0,
+            completion_token_count=0,
+            media_count=2,
+            media_pixels=0,
+            output_duration_ms=0,
+            media_width=None,
+            media_height=None,
+        ),
+        {},
+    )
+    assert legacy_zero_dur.image_count == 2
+    assert legacy_zero_dur.video_count == 0
+
+    legacy_dims_video = _build_item(
+        _row(
+            operation=None,
+            prompt_token_count=0,
+            completion_token_count=0,
+            media_count=1,
+            media_pixels=0,
+            output_duration_ms=None,
+            media_width=1280,
+            media_height=720,
+        ),
+        {},
+    )
+    assert legacy_dims_video.image_count == 0
+    assert legacy_dims_video.video_count == 1
+    mixed_legacy_summary = usage_details._summary_from_rows(
+        [
+            SimpleNamespace(
+                operation=None,
+                requests=2,
+                failed_requests=0,
+                input_tokens=0,
+                input_cached_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                media_count=3,
+                media_pixels=0,
+                output_duration_ms=0,
+                input_duration_ms=0,
+                input_characters=0,
+                legacy_video_count=1,
+                unknown_output_duration_requests=0,
+                unknown_input_duration_requests=0,
+            )
+        ]
+    )
+    assert mixed_legacy_summary.image_count == 2
+    assert mixed_legacy_summary.video_count == 1
 
 
 class _Cursor:
@@ -811,8 +993,8 @@ async def test_the_truncation_warning_is_logged_once_an_hour_at_most(
                 "prompt_token_count": None,
                 "completion_token_count": None,
                 "prompt_cached_token_count": None,
-                "image_count": 2,
-                "image_pixel_count": 2048,
+                "media_count": 2,
+                "media_pixels": 2048,
                 "archived": False,
             },
             {},
