@@ -1200,7 +1200,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
     @classmethod
     def convert_without_saving(
         cls, source: Union[dict, SQLModel], update: Optional[dict] = None
-    ) -> SQLModel:
+    ) -> Optional[SQLModel]:
         """
         Convert the source to the model without saving to the database.
         Return None if failed.
@@ -1211,10 +1211,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             if update:
                 for k, v in update.items():
                     setattr(obj, k, v)
-        elif isinstance(source, SQLModel):
-            obj = cls.from_orm(source, update=update)
-        elif isinstance(source, dict):
-            obj = cls.parse_obj(source, update=update)
+        elif isinstance(source, (SQLModel, dict)):
+            obj = cls.model_validate(source, update=update)
+        else:
+            obj = None
         return obj
 
     async def _refresh_related_objects(self, session: AsyncSession):
