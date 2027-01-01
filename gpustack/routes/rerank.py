@@ -26,12 +26,14 @@ class RerankUsage(BaseModel):
 
 
 class RerankResultDocument(BaseModel):
-    text: str
+    # Null for a multimodal document, whose parts are returned beside it.
+    text: Optional[str] = None
 
 
 class RerankResult(BaseModel):
     index: int
-    document: RerankResultDocument
+    # Absent when the request sets ``return_documents`` to false.
+    document: Optional[RerankResultDocument] = None
     relevance_score: float
 
 
