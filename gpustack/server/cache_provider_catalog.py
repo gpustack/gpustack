@@ -162,7 +162,7 @@ async def _get_catalog(
         if revision != _catalog_revision:
             # A fresh session keeps callers' transaction snapshots and pending
             # writes out of the shared catalog.
-            async with async_session() as fresh_session:
+            async with async_session() as fresh_session:  # noperf: checked above
                 providers = await _load_catalog(fresh_session)
             # Keep the revision captured before the query: an invalidation while
             # it is in flight must force the next reader to reload.

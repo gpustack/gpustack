@@ -24,7 +24,7 @@
 # - INCLUDE_INTEL_LIBS: Whether to bundle Intel Level Zero libraries on linux/amd64 (set to false to omit ~65 MB).
 ARG PYTHON_VERSION=3.11
 ARG GPUSTACK_BASE_IMAGE=base
-ARG GPUSTACK_OPERATOR_VERSION=v0.13.4
+ARG GPUSTACK_OPERATOR_VERSION=v0.14.0-rc3
 ARG GPUSTACK_RUNTIME_ROCM_VERSION=7.0.2
 ARG INCLUDE_INTEL_LIBS=true
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
@@ -659,6 +659,15 @@ RUN --mount=type=cache,target=/root/.cache \
 EOF
 
 ## Entrypoint
+
+## Search the host's /usr/lib64 for user-space driver libraries a container
+## runtime bind-mounts there (the Ascend 950 generation's UB family: liburma,
+## libummu). It lands after every vendor directory the sections below declare,
+## so a host file never shadows an image one; the image's own /usr/lib64 stays
+## empty until something mounts there. The guard form keeps an unset value
+## from baking a leading empty entry, which the loader reads as the current
+## working directory.
+ENV LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64"
 
 ## Active all AMD devices detection,
 ## works with (default) ROCm container runtime and privileged mode.

@@ -89,6 +89,16 @@ def _mig_devices_addressable() -> bool:
     return bool(deployers) and deployers[0].allowed_mig_devices
 
 
+def detect_runtime_devices() -> list:
+    """The devices of this node with their usage, as deployments address them."""
+    devs = detect_devices(fast=False) or []
+    # Substitute a MIG-partitioned card with its MIG devices where they are
+    # the deployable ones.
+    if devs and _mig_devices_addressable():
+        devs = expand_mig_devices(devs)
+    return devs
+
+
 class Runtime(GPUDetector):
     """
     Detect GPUs using gpustack-runtime.
@@ -101,14 +111,9 @@ class Runtime(GPUDetector):
         ret: GPUDevicesStatus = []
 
         # Detect devices.
-        devs = detect_devices(fast=False)
+        devs = detect_runtime_devices()
         if not devs:
             return ret
-
-        # Substitute a MIG-partitioned card with its MIG devices where they are
-        # the deployable ones.
-        if _mig_devices_addressable():
-            devs = expand_mig_devices(devs)
 
         # Convert to GPUDevicesInfo.
         for dev in devs:

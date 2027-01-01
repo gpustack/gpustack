@@ -1,7 +1,7 @@
 import logging
 import math
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -127,10 +127,23 @@ def _device_matches_pool(
     return device_norm == product_norm or device_norm.endswith(" " + product_norm)
 
 
+def _allowed_accelerator_index(
+    accelerator: dict, allowed: Mapping[int, str], indexes_by_uuid: Mapping[str, int]
+) -> Optional[int]:
+    """Match Devices status using the IDs or indexes the operator will require."""
+    uuid = accelerator.get("id")
+    if uuid and indexes_by_uuid:
+        return indexes_by_uuid.get(uuid)
+    index = accelerator.get("index")
+    return index if index in allowed else None
+
+
 def _node_serves_claim(
     devices: Optional[dict],
     detail: GPUInstanceTypeDetail,
     profile: Optional[str],
+    allowlist: Optional[Mapping[int, str]] = None,
+    cards_per_member: int = 1,
 ) -> bool:
     """Whether this node's ``Devices`` can take one claim on the pool.
 
@@ -144,9 +157,9 @@ def _node_serves_claim(
       device-manager, so a MIG-enabled card carries no instances until a
       workload asks for one, and a profile that is offered is one that can
       still be created.
-    - some accelerator in the group has room: ``status.groups[].
-      accelerators[].remaining`` above zero. A card already fully claimed
-      reports zero and takes no more.
+    - enough eligible accelerators have room: ``status.groups[].
+      accelerators[].remaining`` above zero. Where the operator allocation is
+      constrained, only cards it is allowed to allocate count toward capacity.
 
     A node with no Devices at all is not a node this cluster manages devices
     for, so it cannot serve the claim.
@@ -157,6 +170,12 @@ def _node_serves_claim(
         group.get("id"): group
         for group in ((devices.get("status") or {}).get("groups") or [])
     }
+    indexes_by_uuid = (
+        {uuid: index for index, uuid in allowlist.items()}
+        if allowlist and all(allowlist.values())
+        else {}
+    )
+    available = set()
     for group in (devices.get("spec") or {}).get("groups") or []:
         if not _device_matches_pool(
             group.get("manufacturer") or "", group.get("name") or "", detail
@@ -175,7 +194,19 @@ def _node_serves_claim(
             continue
         status_group = status_groups.get(group.get("id")) or {}
         for accelerator in status_group.get("accelerators") or []:
-            if accelerator.get("remaining"):
+            if (accelerator.get("remaining") or 0) <= 0:
+                continue
+            if allowlist is not None:
+                index = _allowed_accelerator_index(
+                    accelerator, allowlist, indexes_by_uuid
+                )
+            else:
+                index = accelerator.get("index")
+                if index is None:
+                    index = accelerator.get("id")
+            if index is not None:
+                available.add(index)
+            if len(available) >= cards_per_member:
                 return True
     return False
 
@@ -274,6 +305,20 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             self._messages = [f"No workers have GPUs matching GPU Type '{label}'."]
             return []
 
+        allowlists = self._operator_gpu_allowlists(pool_workers, detail)
+        pool_workers = [
+            worker
+            for worker in pool_workers
+            if worker.id not in allowlists
+            or len(allowlists[worker.id]) >= self._cards_per_member()
+        ]
+        if not pool_workers:
+            self._messages = [
+                f"No workers have enough eligible GPUs matching GPU Type '{label}' "
+                "outside resource reservations."
+            ]
+            return []
+
         # A worker's own inventory says which cards it has, not which slicing
         # modes the cluster enabled on them nor what is left — and on Kubernetes
         # this fit only picks the worker, after which the node-side scheduler
@@ -288,7 +333,13 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             else [
                 w
                 for w in pool_workers
-                if _node_serves_claim(devices_by_node.get(w.name), detail, profile)
+                if _node_serves_claim(
+                    devices_by_node.get(w.name),
+                    detail,
+                    profile,
+                    allowlist=allowlists.get(w.id),
+                    cards_per_member=self._cards_per_member(),
+                )
             ]
         )
         if not matching_workers:
@@ -311,7 +362,8 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
 
         if self._vram_claim <= self._member_vram_capacity():
             return [
-                self._create_candidate(worker, detail) for worker in matching_workers
+                self._create_candidate(worker, detail, allowlists=allowlists)
+                for worker in matching_workers
             ]
 
         if not self._model.distributed_inference_across_workers:
@@ -338,7 +390,11 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         candidates = []
         for i, worker in enumerate(ordered):
             subordinates = (ordered[:i] + ordered[i + 1 :])[: slices_needed - 1]
-            candidates.append(self._create_candidate(worker, detail, subordinates))
+            candidates.append(
+                self._create_candidate(
+                    worker, detail, subordinates, allowlists=allowlists
+                )
+            )
         return candidates
 
     async def _estimate_resource_claims(
@@ -584,6 +640,25 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
                 indexes.append(idx)
         return indexes or None
 
+    def _operator_gpu_allowlists(
+        self, workers: List[Worker], detail: GPUInstanceTypeDetail
+    ) -> Dict[int, Dict[int, str]]:
+        """Constrain the operator on nodes that have GPUs set aside."""
+        allowlists = {}
+        for worker in workers:
+            excluded = self._resource_view.fully_reserved_gpu_indexes(worker)
+            if not excluded:
+                continue
+            allowlists[worker.id] = {
+                device.index: device.uuid or ""
+                for device in worker.status.gpu_devices or []
+                if device.index is not None
+                and device.index >= 0
+                and device.index not in excluded
+                and _device_matches_pool(device.vendor or "", device.name or "", detail)
+            }
+        return allowlists
+
     def _create_slice_claim(self) -> ComputedResourceClaim:
         # The vram key is a placeholder card index: without card-level
         # selection the real index is only known after the device plugin
@@ -598,16 +673,25 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         worker: Worker,
         detail: GPUInstanceTypeDetail,
         subordinate_workers: Optional[List[Worker]] = None,
+        *,
+        allowlists: Optional[Mapping[int, Dict[int, str]]] = None,
     ) -> ModelInstanceScheduleCandidate:
         gpu_type = self._get_worker_gpu_type(worker, detail)
         eligible_by_worker: Dict[int, List[int]] = {}
-        primary_indexes = self._get_worker_pool_gpu_indexes(worker, detail)
-        if primary_indexes is not None:
-            eligible_by_worker[worker.id] = primary_indexes
-        for w in subordinate_workers or []:
-            sub_indexes = self._get_worker_pool_gpu_indexes(w, detail)
-            if sub_indexes is not None:
-                eligible_by_worker[w.id] = sub_indexes
+
+        def claim_for(member: Worker) -> ComputedResourceClaim:
+            allowed = (allowlists or {}).get(member.id)
+            indexes = (
+                sorted(allowed)
+                if allowed is not None
+                else self._get_worker_pool_gpu_indexes(member, detail)
+            )
+            if indexes is not None:
+                eligible_by_worker[member.id] = indexes
+            claim = self._create_slice_claim()
+            claim.operator_gpu_allowlist = allowed
+            return claim
+
         subordinates = [
             ModelInstanceSubordinateWorker(
                 worker_id=w.id,
@@ -617,7 +701,7 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
                 total_gpus=len(w.status.gpu_devices or []),
                 gpu_type=self._get_worker_gpu_type(w, detail),
                 gpu_indexes=None,
-                computed_resource_claim=self._create_slice_claim(),
+                computed_resource_claim=claim_for(w),
             )
             for w in subordinate_workers or []
         ]
@@ -625,7 +709,7 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             worker=worker,
             gpu_indexes=None,
             gpu_type=gpu_type,
-            computed_resource_claim=self._create_slice_claim(),
+            computed_resource_claim=claim_for(worker),
             subordinate_workers=subordinates or None,
             estimated_vram_claim=getattr(self, "_vram_claim", None) or None,
             eligible_gpu_indexes_by_worker=eligible_by_worker or None,

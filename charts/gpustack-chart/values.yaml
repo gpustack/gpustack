@@ -140,6 +140,9 @@ server:
   # the Higress sub-chart off explicitly alongside it:
   #   --set server.enabled=false --set higress-core.enabled=false
   enabled: true
+  # A parent chart can render the named Server template with additional args
+  # and env entries. Disable this render when the parent takes ownership.
+  renderStatefulSet: true
   ingress:
     # example: gpustack.example.com
     hostname: null
@@ -358,6 +361,10 @@ higress-core:
     enablePluginServer: false
     # GPUStack configures routes through Ingress resources.
     enableGatewayAPI: false
+    # Each worker holds 5 long-lived HTTP/1.1 watch streams through the gateway,
+    # so the sub-chart default of 10,000 exhausts the upstream pool at 2,000
+    # workers and rejects heartbeats and API requests with 503.
+    defaultUpstreamConcurrencyThreshold: 100000
     o11y:
       promtail:
         image:
@@ -453,7 +460,9 @@ worker:
   #   nvidia    - NVIDIA GPU; uses global.manufacturers.nvidia.runtimeName (default "nvidia")
   #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
-  #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and /usr/local/Ascend/ascend-toolkit
+  #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and
+  #               /usr/local/Ascend/ascend-toolkit, and uses
+  #               global.manufacturers.ascend.runtimeName (default "ascend")
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex

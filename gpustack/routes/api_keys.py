@@ -47,7 +47,7 @@ from gpustack.schemas.request_priority_classes import (
     lock_request_priority_class,
 )
 from gpustack.schemas.users import User
-from gpustack.server.services import APIKeyService
+from gpustack.server.services import APIKeyService, DeletedApiKeyService
 from gpustack.utils.api_keys import get_masked_api_key_value
 
 router = APIRouter()
@@ -688,6 +688,11 @@ async def delete_api_key(session: SessionDep, ctx: TenantContextDep, id: int):
         raise NotFoundException(message="Api key not found")
 
     try:
+        # The tombstone is written first and left uncommitted; the delete
+        # below commits both. A key is never removed without its identity
+        # being kept for the usage reports still in flight, nor kept for a
+        # key that is still there.
+        await DeletedApiKeyService(session).record([api_key])
         await APIKeyService(session).delete(api_key)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete api key: {e}")

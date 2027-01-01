@@ -8,6 +8,8 @@ from kubernetes_asyncio.client import V1ObjectMeta
 from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel, Field
 
+from gpustack.utils.engine_endpoints import ENGINE_PRIVATE_SEGMENTS
+from gpustack.utils.engine_sleep import ENGINE_SLEEP_MANAGEMENT_PATHS
 from gpustack.utils.network import is_ipaddress
 
 # --- McpBridge Data Structures (Pydantic) ---
@@ -19,6 +21,10 @@ HIGRESS_DEFAULT_CONFIG = Path("/etc/gpustack/data/defaultConfig")
 HIGRESS_CONFIGMAP = "configmaps/higress-config.yaml"
 
 _HCM = "envoy.filters.network.http_connection_manager"
+_HCM_TYPE = (
+    "type.googleapis.com/envoy.extensions.filters.network."
+    "http_connection_manager.v3.HttpConnectionManager"
+)
 _ROUTER = "envoy.filters.http.router"
 _CLUSTER = "gpustack-otlp-traces"
 
@@ -231,11 +237,144 @@ class NetworkingIstioIoV1Alpha3Api:
         )
 
 
+# Request headers that scaling relies on and only the gateway itself writes, for the
+# next pass of a request. A later pass is a redirect inside the gateway, so a client
+# has no business sending them.
+INTERNAL_REQUEST_HEADERS = (
+    # Set by gpustack-lb: the deployment the request counts for.
+    "x-gpustack-lb-origin",
+    "x-higress-fallback-from",
+    # Names the upstream, which can be the entry of a deployment.
+    "x-higress-target-cluster",
+    # Belongs to the route that names all upstreams, which no request may take.
+    "x-gpustack-upstreams",
+)
+
+# Envoy puts this on the requests it creates itself by a redirect, and takes it
+# off what clients send, except those from an address it trusts.
+_REDIRECT_MARK = "x-envoy-internal-route"
+
+
+def _no_internal_addresses() -> Dict[str, Any]:
+    """The ``internal_address_config`` of a listener that trusts no client.
+
+    Envoy also trusts private addresses if the list of trusted ones is empty,
+    and older versions if there is none. So the list names an address nobody
+    has: 192.0.2.1 is reserved for documentation. Every filter that sets this
+    field of the listener sets the same value, so the order in which the gateway
+    applies them does not matter.
+    """
+    return {"cidr_ranges": [{"address_prefix": "192.0.2.1", "prefix_len": 32}]}
+
+
+def get_internal_headers_envoyfilter(
+    name: str, namespace: str, labels: Optional[Dict[str, str]] = None
+) -> EnvoyFilter:
+    """Protect the public model-proxy boundary before plugin and route selection.
+
+    It is the first HTTP filter, so no plugin and no route match sees them. The
+    filter chain runs again for a redirect, whose headers have to stay; only the
+    mark tells the two apart. ``internal_only_headers`` of the route
+    configuration would be the obvious place, but Higress selects routes by
+    scope, and Envoy cleans the headers without knowing the scope yet.
+
+    Envoy keeps the mark on what an address it trusts sends, see
+    ``_no_internal_addresses``.
+    """
+    removals = "\n".join(
+        f'    headers:remove("{header}")' for header in INTERNAL_REQUEST_HEADERS
+    )
+    management_paths = ", ".join(
+        f'["{name}"] = true'
+        for name in sorted(ENGINE_SLEEP_MANAGEMENT_PATHS | ENGINE_PRIVATE_SEGMENTS)
+    )
+    script = (
+        f"local engine_management_paths = {{ {management_paths} }}\n"
+        "local function is_engine_management_path(raw)\n"
+        '  local path = (raw or ""):match("^[^?]*")\n'
+        '  path = path:gsub("%%(%x%x)", function(hex)\n'
+        "    return string.char(tonumber(hex, 16))\n"
+        "  end):lower()\n"
+        "  local parts = {}\n"
+        '  for part in path:gmatch("[^/]+") do\n'
+        '    if part == ".." then\n'
+        "      if #parts > 0 then table.remove(parts) end\n"
+        '    elseif part ~= "." then\n'
+        "      table.insert(parts, part)\n"
+        "    end\n"
+        "  end\n"
+        '  if parts[1] ~= "model" or parts[2] ~= "proxy" then\n'
+        "    return false\n"
+        "  end\n"
+        '  local index = (parts[3] or ""):match("^%d+$") and 4 or 3\n'
+        "  return engine_management_paths[parts[index]] == true\n"
+        "end\n"
+        "function envoy_on_request(handle)\n"
+        "  local headers = handle:headers()\n"
+        '  if is_engine_management_path(headers:get(":path")) then\n'
+        '    handle:respond({[":status"] = "404"}, "Not found")\n'
+        "    return\n"
+        "  end\n"
+        f'  if headers:get("{_REDIRECT_MARK}") ~= "true" then\n'
+        f"{removals}\n"
+        "  end\n"
+        "end\n"
+    )
+    return EnvoyFilter.model_validate(
+        {
+            "metadata": {"name": name, "namespace": namespace, "labels": labels or {}},
+            "spec": {
+                "configPatches": [
+                    _merge_http_filter(
+                        "NETWORK_FILTER",
+                        {"name": _HCM},
+                        {
+                            "name": _HCM,
+                            "typed_config": {
+                                "@type": _HCM_TYPE,
+                                "internal_address_config": _no_internal_addresses(),
+                            },
+                        },
+                    ),
+                    {
+                        "applyTo": "HTTP_FILTER",
+                        "match": {
+                            "context": "GATEWAY",
+                            "listener": {"filterChain": {"filter": {"name": _HCM}}},
+                        },
+                        "patch": {
+                            "operation": "INSERT_FIRST",
+                            "value": {
+                                "name": name,
+                                "typed_config": {
+                                    "@type": (
+                                        "type.googleapis.com/envoy.extensions."
+                                        "filters.http.lua.v3.Lua"
+                                    ),
+                                    "default_source_code": {"inline_string": script},
+                                },
+                            },
+                        },
+                    },
+                ]
+            },
+        }
+    )
+
+
 # The redirect budget a route gets when it carries no LB policy section.
 # A backstop only: the LB plugin ends an exhausted request itself (its
 # budgets ride the matchRule), and this bounds the loop when upstreams keep
 # answering with redirectable statuses.
 DEFAULT_MAX_INTERNAL_REDIRECTS = 10
+
+# Response header telling Envoy not to retry the request on another upstream host.
+# Stripped on the route before returning the response to downstream clients.
+ENVOY_RATELIMITED_HEADER = "x-envoy-ratelimited"
+
+# Response header by which a Server asks for the opposite: it stops, and the
+# request it held was not sent to an engine, so another Server may take it.
+RETRY_ELSEWHERE_HEADER = "x-gpustack-retry-elsewhere"
 
 # Response header the LB plugin sets on its OWN rejection: "this request is
 # final, do not re-enter". The value is the verdict; gpustack-lb's reject.go
@@ -494,14 +633,17 @@ def get_ingress_fallback_envoyfilter(
                     match=object_match,
                     patch=Patch(
                         operation=OperationStringEnum.MERGE,
-                        value=get_4xx_5xx_fallback_value(
-                            ingress_name,
-                            fallback_header,
-                            extra_req_headers,
-                            include_response_headers=include_response_headers,
-                            max_internal_redirects=max_internal_redirects,
-                            fallback_status_codes=fallback_status_codes,
-                        ),
+                        value={
+                            **get_4xx_5xx_fallback_value(
+                                ingress_name,
+                                fallback_header,
+                                extra_req_headers,
+                                include_response_headers=include_response_headers,
+                                max_internal_redirects=max_internal_redirects,
+                                fallback_status_codes=fallback_status_codes,
+                            ),
+                            "response_headers_to_remove": [ENVOY_RATELIMITED_HEADER],
+                        },
                     ),
                 )
             ]
@@ -618,15 +760,12 @@ def get_ingress_tracing_envoyfilter(
         "append_action": "ADD_IF_ABSENT",
     }
     hcm = {
-        "@type": (
-            "type.googleapis.com/envoy.extensions.filters.network."
-            "http_connection_manager.v3.HttpConnectionManager"
-        ),
-        # Treat this public listener as an edge even for private client IPs so
+        "@type": _HCM_TYPE,
+        # No client is internal, not even one with a private IP, so
         # Envoy always assigns a fresh X-Request-Id (avoiding duplicate client
         # IDs collapsing usage records) and strips internal-only headers before
         # extracting trace context.
-        "internal_address_config": {"cidr_ranges": []},
+        "internal_address_config": _no_internal_addresses(),
         # Local replies can leave the filter chain before the gateway plugin runs.
         "local_reply_config": {
             "mappers": [

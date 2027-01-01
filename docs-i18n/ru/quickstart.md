@@ -26,9 +26,9 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
-??? Note "Альтернатива: использовать зеркало реестра контейнеров Quay."
+??? Note "Установка с помощью зеркала Quay"
 
-    Если вы не можете получить образы из Docker Hub или загрузка происходит очень медленно, вы можете использовать наше зеркало реестра контейнеров Quay, указав свой реестр на `quay.io`:
+    Если в материковом Китае Docker Hub недоступен или загрузка идёт медленно, образ сервера можно получить через [зеркало Quay Нанкинского университета](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm).
 
     ```bash
     sudo docker run -d --name gpustack \
@@ -36,8 +36,8 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.io/gpustack/gpustack \
-        --system-default-container-registry quay.io
+        quay.nju.edu.cn/gpustack/gpustack \
+        --system-default-container-registry quay.nju.edu.cn
     ```
 
 Проверьте журналы запуска GPUStack:

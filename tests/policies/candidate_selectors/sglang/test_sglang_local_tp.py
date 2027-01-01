@@ -70,6 +70,8 @@ async def _select(
         workers = [linux_nvidia_4_4080_16gx4()]
     for worker, width in zip(workers, widths):
         worker.system_principal_id = worker.id if bound else None
+        if width > len(worker.status.gpu_devices):
+            worker.status.gpu_devices = linux_nvidia_4_4080_16gx4().status.gpu_devices
         worker.status.gpu_devices = worker.status.gpu_devices[:width]
         if gpu_gib:
             for gpu in worker.status.gpu_devices:
@@ -245,6 +247,7 @@ async def test_sglang_graph_budget_respects_explicit_fraction(
         ({"a": (4, 16), "b": (4, 48)}, None, "pool", {"b": {0, 1, 2, 3}}),
         ({"a": (3, 48), "b": (2, 48)}, 0, "auto", {"a": {1, 2}, "b": {0, 1}}),
         ({"a": (3, 48), "b": (2, 48)}, 0, "pool", {"a": {1, 2}, "b": {0, 1}}),
+        ({"a": (3, 48), "b": (3, 48)}, 0, "pool", {"a": {1, 2}, "b": {0, 1}}),
         ({"a": (4, 48), "b": (4, 48)}, 0, "pinned", None),
     ],
 )
@@ -1221,6 +1224,43 @@ def _stage_pool(widths, per_replica):
         ],
         gpus_per_replica=per_replica,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters",
+    [
+        (None, ["--tp=2", "--pp-size=2"]),
+        ("--model-path {{model_path}} --tp=2 --pp-size=2", []),
+        ("--tp=4 --pp-size=1 --nnodes=1", ["--tp=2", "--pp-size=2", "--nnodes=2"]),
+        (COMMAND, []),
+    ],
+)
+async def test_manual_pipeline_uses_two_of_three_pins_per_worker(
+    config, monkeypatch, catalog, command, parameters
+):
+    pool = _stage_pool([3, 3], 4)
+    original = pool.model_copy(deep=True)
+    candidate, messages, model = await _select(
+        config,
+        monkeypatch,
+        [3, 3],
+        gpu_gib=52,
+        gpu_selector=pool,
+        backend_version="1.0.0",
+        run_command=command,
+        backend_parameters=[*parameters, "--mem-fraction-static=0.5"],
+    )
+    assert candidate, messages
+    assert model.gpu_selector == original
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    [follower] = candidate.subordinate_workers
+    for member in (candidate, follower):
+        assert len(member.gpu_indexes) == 2
+        assert member.computed_resource_claim.vram == {
+            index: 26 << 30 for index in member.gpu_indexes
+        }
+    assert not candidate.overcommit
 
 
 @pytest.mark.asyncio

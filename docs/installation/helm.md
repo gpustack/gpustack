@@ -185,6 +185,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    When installing against an empty OceanBase database for the first time, initial schema migrations can take longer than the default 300-second server startup probe (`server.startupProbe.failureThreshold=30`, `periodSeconds=10`). Raise `server.startupProbe.failureThreshold` (for example to `90`, giving 15 minutes) during the initial install:
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### Enabling HTTPS with a Custom Certificate
 
 Provide the certificate and key contents (PEM) via `server.ingress.tls`. When both are set, the ingress schema becomes HTTPS:

@@ -4,6 +4,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, FiniteFloat
 
+from gpustack.schemas.autoscaling import ModelInstanceSleepStatus
 from gpustack.schemas.model_metrics import (
     MetricDimensions,
     MetricStatus,
@@ -30,6 +31,8 @@ class ResourceAssociation(BaseModel):
     model_name: str
     state: str
     state_message: Optional[str] = None
+    download_progress: Optional[float] = None
+    sleep_status: Optional[ModelInstanceSleepStatus] = None
     role: Optional[str] = None
     backend: Optional[str] = None
     backend_version: Optional[str] = None

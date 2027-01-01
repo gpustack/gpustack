@@ -33,7 +33,9 @@ async def _wal_sqlite_engine(tmp_path, *, pool_size: int = 5):
         poolclass=AsyncAdaptedQueuePool,
         pool_size=pool_size,
         max_overflow=0,
-        pool_timeout=3.0,
+        # Keep well above event loop pauses (e.g. a full GC late in a large test
+        # session), which also expire waiting checkouts. A deadlock never resolves.
+        pool_timeout=10,
     )
 
     @sa_event.listens_for(engine.sync_engine, "connect")

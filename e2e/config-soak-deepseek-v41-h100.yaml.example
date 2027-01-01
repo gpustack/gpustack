@@ -1,0 +1,58 @@
+# Copy to config-soak-deepseek-v41-h100.yaml and point server.url at the
+# GPUStack installed on the 8xH100 VM. The model is deployed manually before
+# the run; the soak attaches to it by name and never modifies it.
+test_mode: connect
+edition: community
+server:
+  url: http://192.0.2.10
+  admin_password: Admin@123
+  verify_ssl: false
+ssh:
+  # Set to the VM to sample host GPU/memory state during the run; leave
+  # empty otherwise. The detector check never runs in existing mode.
+  host: ""
+  port: 22
+gpu:
+  type: nvidia
+  count: 8
+  min_memory_gb: 80
+models:
+  source: huggingface
+  default_model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  deploy_timeout: 7200
+  inference_timeout: 300
+  backend_versions:
+    vLLM: 0.33.0
+test:
+  cleanup: true
+  artifacts_dir: ./e2e-artifacts
+  save_logs_on_failure: true
+soak:
+  duration: 10h
+  warmup: 30m
+  concurrency: 32
+  sample_interval: 30
+  stream_ratio: 0.8
+  abort_ratio: 0.01
+  invalid_ratio: 0.002
+  canary_interval: 300
+  report_dir: test-reports
+  deployment:
+    mode: existing
+    # Name of the model you deployed on the server; every instance of it
+    # must be running when the soak starts.
+    name: deepseek-v4.1-flash
+    # Reference inputs for the manual deployment (used only when mode is
+    # switched to managed):
+    #   repo_id: deepseek-ai/DeepSeek-V4.1-Flash-1017 (source: huggingface)
+    #   backend_parameters: --max-model-len=65536 --trust-remote-code
+    #     --tokenizer-mode=deepseek_v41 --reasoning-parser=deepseek_v41
+    #     --tool-call-parser=deepseek_v41 --enable-auto-tool-choice
+    #     --engram-config={"cpu_offload":true} --max-num-batched-tokens=4096
+    #     --tensor-parallel-size=8 --mm-encoder-tp-mode=data
+    #     --gpu-memory-utilization 0.9
+    #   env: VLLM_ENGINE_READY_TIMEOUT_S=3600, VLLM_USE_V2_MODEL_RUNNER=1,
+    #     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,
+    #     VLLM_USE_RUST_FRONTEND=1
+    #   gpu_selector: gpus_per_replica: 8
+    detector_recovery_timeout: 1800

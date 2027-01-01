@@ -2,18 +2,30 @@ import asyncio
 import logging
 import time
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import Any, Dict, List, Literal, Mapping, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import and_, delete, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlmodel import or_, select
+from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
@@ -31,8 +43,11 @@ from gpustack.schemas.videos import (
     VIDEO_DIMENSION_MAX,
     VIDEO_JOB_EVENT_COMPLETED,
     VIDEO_JOB_EVENT_CREATED,
+    VIDEO_JOB_EVENT_DELIVERED,
     VIDEO_JOB_STATUS_CANCELLED,
+    VIDEO_JOB_STATUS_DELIVERED,
     VIDEO_JOB_STATUS_EXPIRED,
+    VIDEO_JOB_STATUS_FAILED,
     VIDEO_JOB_STATUS_METERED,
     VIDEO_JOB_STATUS_PENDING,
     VIDEO_REQUESTED_COUNT_MAX,
@@ -82,6 +97,10 @@ _has_superseded_details = False
 gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
 _writing_by_id: Dict[str, "ModelUsageMetrics"] = {}
 gateway_buffers_lock = asyncio.Lock()
+# One write at a time, so that the last one of a process can wait for the one that
+# is running instead of cutting it off.
+_flush_lock = asyncio.Lock()
+_reports_closed = False
 
 # Throttle state for the "missing model_route_id" warning. A regressed
 # gateway can emit many such rows per second; collapse to one warning per
@@ -156,17 +175,18 @@ class ModelUsageMetrics(BaseModel):
     # Rollup-only counter populated by ``_rollups_from_details`` for successful
     # media requests whose duration could not be measured (``duration_ms IS NULL``).
     unknown_duration_requests: int = 0
-    # Async video job coordination (``POST /v1/videos`` creation plus
-    # supplementary ``completed`` signals from completed ``GET /v1/videos/{id}``
-    # responses or full non-preview ``GET /v1/videos/{id}/content`` downloads).
-    # Non-success terminal transitions (``failed`` / ``cancelled`` / ``expired``)
-    # remain owned exclusively by ``VideoUsageReconciler``; legacy plugin
-    # ``failed`` / ``cancelled`` literals remain accepted at schema validation
-    # so rolling upgrades never HTTP 422.
+    # Async video job coordination (``POST /v1/videos`` creation, supplementary
+    # ``completed`` signals from completed ``GET /v1/videos/{id}`` responses,
+    # and ``delivered`` markers from full non-preview
+    # ``GET /v1/videos/{id}/content`` downloads). Non-success terminal
+    # transitions (``failed`` / ``cancelled`` / ``expired``) remain owned
+    # exclusively by ``VideoUsageReconciler``; legacy plugin ``failed`` /
+    # ``cancelled`` literals remain accepted at schema validation so rolling
+    # upgrades never HTTP 422.
     video_job_id: Optional[str] = None
     video_origin_job_id: Optional[str] = None
     video_job_event: Optional[
-        Literal["created", "completed", "failed", "cancelled"]
+        Literal["created", "completed", "delivered", "failed", "cancelled"]
     ] = None
     model_instance_id: Optional[int] = None
     # ``completed`` is True iff the gateway saw a 2xx response reach its normal
@@ -224,6 +244,13 @@ class ModelUsageMetrics(BaseModel):
     provider_id: Optional[int] = None
     provider_name: Optional[str] = None
     provider_type: Optional[str] = None
+    # The key's row id as resolved at request time, beside ``access_key``.
+    # Flush reads the key by these two together: an ``access_key`` can be
+    # shared by a deleted key's tombstone and its recreated replacement, and
+    # the id says which one the request used. ``None`` on a report from a
+    # plugin that does not send it yet, and on cookie traffic, where there is
+    # no key at all.
+    api_key_id: Optional[int] = None
     access_key: Optional[str] = None
     # Inference operation type (chat_completion / embedding / rerank / ...).
     # None when the gateway report doesn't carry it; middleware-fed metrics
@@ -519,6 +546,7 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.model,
             metric.user_id,
             metric.access_key,
+            metric.api_key_id,
             metric.organization_id,
             metric.model_route_id,
             metric.cluster_id,
@@ -695,6 +723,7 @@ def _prefer_fallback(current: ModelUsageMetrics, candidate: ModelUsageMetrics) -
         and current.user_id == candidate.user_id
         and current.organization_id == candidate.organization_id
         and current.access_key == candidate.access_key
+        and current.api_key_id == candidate.api_key_id
         and not _has_final_usage(current)
         and _has_final_usage(candidate)
     )
@@ -736,7 +765,16 @@ def _buffer_reports_locked(
     return duplicates
 
 
+class ReportsClosedError(Exception):
+    """This process is about to end and would not write the report any more."""
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
+    """Keep reports until the next flush.
+
+    Raises:
+        ReportsClosedError: None of them was taken.
+    """
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
     # double-counting on caller retry.
@@ -801,6 +839,8 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         prepared.append((detail, request_id))
 
     async with gateway_buffers_lock:
+        if _reports_closed:
+            raise ReportsClosedError("the server is shutting down")
         buffer_duplicate_count = _buffer_reports_locked(prepared)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
@@ -997,6 +1037,43 @@ def _maybe_warn_missing_route_id(
 
 
 async def flush_gateway_metrics():
+    async with _flush_lock:
+        await _flush_buffered_reports()
+
+
+async def close_gateway_metrics(budget_seconds: Optional[float] = None) -> None:
+    """Take no more reports, and write those that were taken.
+
+    A sender is told that a report was taken, and does not send it again. A write
+    that is running is waited for: nobody knows what became of one that was cut
+    off, and writing its reports again could count them twice.
+
+    The reports of a write that is cut off at the end of the time are not written
+    again, as no other write follows.
+
+    Args:
+        budget_seconds: How long the write may take, None for no limit. Nothing is
+            written if no time is left.
+    """
+    global _reports_closed
+    # Whoever adds reports looks at this and adds them without a pause in between.
+    _reports_closed = True
+    try:
+        if budget_seconds is None or budget_seconds > 0:
+            await asyncio.wait_for(flush_gateway_metrics(), budget_seconds)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        left = len(gateway_details_buffer) + len(_writing_by_id)
+        if left:
+            logger.error(
+                "The server ends with %d usage report(s) that may not have been "
+                "written to the database.",
+                left,
+            )
+
+
+async def _flush_buffered_reports() -> None:
     async with gateway_buffers_lock:
         _compact_details_buffer_locked()
         pending_details = gateway_details_buffer.copy()
@@ -1146,6 +1223,31 @@ async def drain_gateway_metrics_flusher(
             "written to the database.",
             unflushed,
         )
+
+
+_USAGE_ROW_FIELDS = (
+    "model_id",
+    "user_id",
+    "provider_id",
+    "provider_name",
+    "provider_type",
+    "model_name",
+    "model_route_id",
+    "access_key",
+    "api_key_id",
+    "operation",
+    "consumer_principal_id",
+    "cluster_id",
+    "date",
+)
+
+
+def _usage_row_order(metric: ModelUsage) -> Tuple[Tuple[bool, str], ...]:
+    """A total order over the daily rows, the same in every Server."""
+    values = (getattr(metric, field) for field in _USAGE_ROW_FIELDS)
+    return tuple(
+        (value is not None, "" if value is None else str(value)) for value in values
+    )
 
 
 # Named lock that serializes rollup writes across processes for the duration
@@ -1491,17 +1593,13 @@ async def _record_video_job_created(
         )
 
 
-async def _complete_video_job(
-    session: AsyncSession, job_key: str, metric: ModelUsageMetrics
-) -> Optional[ModelUsageMetrics]:
-    """Atomically transition a pending or expired ledger row to ``metered``.
+async def _mark_video_job_delivered(session: AsyncSession, job_key: str) -> bool:
+    """Atomically mark a ``pending`` or ``expired`` ledger row as ``delivered``.
 
-    Enforces at-most-once metering: a row marked ``expired`` represents an
-    unknown outcome (no failure row was written), so a late completion report
-    can still transition ``expired -> metered`` cleanly once. If no eligible
-    row exists (already metered, failed, cancelled, unknown, or purged after
-    retention), returns ``None`` without creating a fallback row so post-purge
-    polls can never double-meter.
+    Records that a full non-preview ``GET /v1/videos/{id}/content`` stream was
+    delivered without settling immediately, so ``VideoUsageReconciler`` can
+    still poll upstream for actual output quantities and only fall back to
+    requested parameters if the upstream job is gone/unpollable.
     """
     now = datetime.now(timezone.utc)
     result = await session.exec(
@@ -1512,10 +1610,55 @@ async def _complete_video_job(
                 (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_EXPIRED)
             ),
         )
+        .values(status=VIDEO_JOB_STATUS_DELIVERED, updated_at=now)
+    )
+    updated = (result.rowcount or 0) == 1
+    await session.commit()
+    if not updated:
+        logger.debug(
+            "Video job delivered event did not match a pending/expired row "
+            "(already metered/delivered/terminal or missing key): job_key=%s",
+            job_key,
+        )
+    return updated
+
+
+async def _complete_video_job(
+    session: AsyncSession,
+    job_key: str,
+    metric: ModelUsageMetrics,
+    *,
+    eligible_statuses: Tuple[str, ...] = (
+        VIDEO_JOB_STATUS_PENDING,
+        VIDEO_JOB_STATUS_DELIVERED,
+        VIDEO_JOB_STATUS_EXPIRED,
+    ),
+) -> Optional[ModelUsageMetrics]:
+    """Atomically transition an eligible ledger row to ``metered``.
+
+    Enforces at-most-once metering: a row marked ``delivered`` (full ``/content``
+    downloaded) or ``expired`` (unknown outcome, no failure row written) can
+    still transition cleanly to ``metered`` once. If no eligible row exists
+    (already metered, failed, cancelled, unknown, or purged after retention),
+    returns ``None`` without creating a fallback row so post-purge polls can
+    never double-meter.
+    """
+    now = datetime.now(timezone.utc)
+    result = await session.exec(
+        update(VideoUsageJob)
+        .where(
+            VideoUsageJob.job_key == job_key,
+            VideoUsageJob.status.in_(eligible_statuses),
+        )
         .values(status=VIDEO_JOB_STATUS_METERED, updated_at=now)
     )
     if (result.rowcount or 0) != 1:
         await session.commit()
+        logger.debug(
+            "Video job completion did not match an eligible row "
+            "(already metered/terminal or missing key): job_key=%s",
+            job_key,
+        )
         return None
 
     job = (
@@ -1539,13 +1682,23 @@ async def _terminate_video_job(
     terminal_status: str,
     metric: Optional[ModelUsageMetrics] = None,
 ) -> Optional[ModelUsageMetrics]:
-    """Atomically transition a pending ledger row to a failed/cancelled state."""
+    """Atomically transition an active ledger row to a failed/cancelled state.
+
+    Authoritative upstream ``failed`` may also override a ``delivered`` row so
+    an upstream that returned a non-media 2xx error body on ``/content`` is not
+    billed as a completed video; ``cancelled`` only applies to ``pending`` rows.
+    """
     now = datetime.now(timezone.utc)
+    eligible_statuses = (
+        (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
+        if terminal_status == VIDEO_JOB_STATUS_FAILED
+        else (VIDEO_JOB_STATUS_PENDING,)
+    )
     result = await session.exec(
         update(VideoUsageJob)
         .where(
             VideoUsageJob.job_key == job_key,
-            VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
+            VideoUsageJob.status.in_(eligible_statuses),
         )
         .values(status=terminal_status, updated_at=now)
     )
@@ -1605,8 +1758,8 @@ async def reconcile_video_job_expiry(
             )
             .values(status=VIDEO_JOB_STATUS_EXPIRED, updated_at=now)
         )
-        await session.commit()
         transitioned = (result.rowcount or 0) == 1
+        await session.commit()
     if transitioned:
         _expired_video_jobs_total += 1
         logger.warning(
@@ -1623,12 +1776,52 @@ async def reconcile_video_job_completion(
     job_key: str,
     metric: ModelUsageMetrics,
 ) -> Optional[ModelUsageMetrics]:
-    """Complete a pending or expired async video job from reconciliation."""
+    """Complete a pending, delivered, or expired async video job from reconciliation."""
     sanitized = metric.model_copy()
     _sanitize_media_units(sanitized)
     async with async_session() as session:
         resolved = await _complete_video_job(session, job_key, sanitized)
     if resolved is not None:
+        await accumulate_gateway_metrics([resolved])
+    return resolved
+
+
+async def reconcile_video_job_delivered_fallback(
+    job_key: str,
+    reason: str = "delivered_not_found",
+    completed_at_ms: Optional[int] = None,
+) -> Optional[ModelUsageMetrics]:
+    """Settle a ``delivered`` async video job from its requested ledger parameters.
+
+    Only matches ``status == "delivered"`` so a concurrent actual-quantity
+    completion can never be double-metered and an unconfirmed ``pending`` job
+    is never billed from requested parameters.
+    """
+    fallback_metric = ModelUsageMetrics(
+        model="",
+        completed=True,
+        completed_at=(
+            completed_at_ms
+            if completed_at_ms is not None
+            else int(datetime.now(timezone.utc).timestamp() * 1000)
+        ),
+    )
+    async with async_session() as session:
+        resolved = await _complete_video_job(
+            session,
+            job_key,
+            fallback_metric,
+            eligible_statuses=(VIDEO_JOB_STATUS_DELIVERED,),
+        )
+    if resolved is not None:
+        logger.info(
+            "Settled delivered async video job via requested-parameter fallback: "
+            "job_key=%s reason=%s media_count=%d output_duration_ms=%s",
+            job_key,
+            reason,
+            resolved.media_count,
+            resolved.output_duration_ms,
+        )
         await accumulate_gateway_metrics([resolved])
     return resolved
 
@@ -1661,11 +1854,16 @@ async def process_video_job_event(
     Supported plugin events:
     - ``"created"`` (``POST /v1/videos``): registers a ``pending`` ledger row in
       ``video_usage_jobs``.
+    - ``"delivered"`` (full non-preview ``GET /v1/videos/{id}/content``): marks
+      ``pending`` or ``expired`` -> ``delivered`` without settling immediately,
+      so ``VideoUsageReconciler`` can still poll upstream for actual output
+      quantities and only fall back to requested parameters when the job is
+      gone or unpollable.
     - ``"completed"`` (supplementary signal from completed ``GET /v1/videos/{id}``
-      or full non-preview ``GET /v1/videos/{id}/content``): atomically claims
-      ``pending`` or ``expired`` -> ``metered`` via the same conditional update
-      used by ``VideoUsageReconciler``, guaranteeing at-most-once metering even
-      when a client deletes the job between reconciler polls.
+      responses carrying actual output metadata): atomically claims
+      ``pending``, ``delivered``, or ``expired`` -> ``metered`` via the same
+      conditional update used by ``VideoUsageReconciler``, guaranteeing
+      at-most-once metering even when a client deletes the job between polls.
 
     Non-success terminal events (``"failed"`` / ``"cancelled"``) from gateway
     plugins are always ignored; those states are owned exclusively by
@@ -1685,6 +1883,13 @@ async def process_video_job_event(
     if event == VIDEO_JOB_EVENT_CREATED:
         async with async_session() as session:
             await _record_video_job_created(session, job_key, metric)
+        return None
+
+    if event == VIDEO_JOB_EVENT_DELIVERED:
+        if not metric.completed:
+            return None
+        async with async_session() as session:
+            await _mark_video_job_delivered(session, job_key)
         return None
 
     if event == VIDEO_JOB_EVENT_COMPLETED:
@@ -1715,13 +1920,18 @@ def _is_legacy_async_video_create(item: ModelUsageMetrics) -> bool:
 async def ingest_gateway_metrics(metrics: List[ModelUsageMetrics]) -> None:
     """Ingest gateway usage reports, routing async video events through the ledger."""
     to_accumulate: List[ModelUsageMetrics] = []
-    # Process async video "created" events before "completed" events within the
-    # same batch so rapid create+complete bursts land in order.
+    # Process async video events in lifecycle order within the same batch
+    # (``created`` -> ``delivered`` -> ``completed``) so rapid bursts settle
+    # deterministically and actual-quantity ``completed`` signals supersede
+    # quantity-less ``delivered`` markers.
     created_video_events: List[ModelUsageMetrics] = []
+    delivered_video_events: List[ModelUsageMetrics] = []
     other_video_events: List[ModelUsageMetrics] = []
     for item in metrics:
         if item.video_job_event == VIDEO_JOB_EVENT_CREATED:
             created_video_events.append(item)
+        elif item.video_job_event == VIDEO_JOB_EVENT_DELIVERED:
+            delivered_video_events.append(item)
         elif item.video_job_event is not None:
             other_video_events.append(item)
         elif _is_legacy_async_video_create(item):
@@ -1739,7 +1949,7 @@ async def ingest_gateway_metrics(metrics: List[ModelUsageMetrics]) -> None:
         else:
             to_accumulate.append(item)
 
-    for item in created_video_events + other_video_events:
+    for item in created_video_events + delivered_video_events + other_video_events:
         try:
             resolved = await process_video_job_event(item)
             if resolved is not None:
@@ -1773,23 +1983,25 @@ async def cleanup_expired_video_usage_jobs(
         else max(retention_days * 4, 30)
     )
     pending_cutoff = now - timedelta(days=effective_pending_days)
+    active_statuses = (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
     async with async_session() as session:
         result = await session.exec(
             delete(VideoUsageJob).where(
                 or_(
                     and_(
-                        VideoUsageJob.status != VIDEO_JOB_STATUS_PENDING,
+                        VideoUsageJob.status.notin_(active_statuses),
                         VideoUsageJob.updated_at < terminal_cutoff,
                     ),
                     and_(
-                        VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
+                        VideoUsageJob.status.in_(active_statuses),
                         VideoUsageJob.created_at < pending_cutoff,
                     ),
                 )
             )
         )
+        deleted = int(result.rowcount or 0)
         await session.commit()
-        return int(result.rowcount or 0)
+        return deleted
 
 
 async def create_or_update_model_usage(
@@ -1799,24 +2011,14 @@ async def create_or_update_model_usage(
     # process flushes into it -- the API server and the usage-ingest service
     # each hold their own buffer -- so the read takes the row lock for the
     # transaction; without it two flushes into the same cell lose one side's
-    # counts.
+    # counts. ``api_key_id`` is part of the cell: a deleted key's tombstone
+    # and its same-value recreation resolve to different keys, and their
+    # same-day usage must not merge into the first key's row. A report
+    # without an id matches the rows without one, as with ``access_key``.
     current_usage = await ModelUsage.one_by_fields(
         session=session,
+        fields={field: getattr(metric, field) for field in _USAGE_ROW_FIELDS},
         for_update=True,
-        fields={
-            "model_id": metric.model_id,
-            "user_id": metric.user_id,
-            "provider_id": metric.provider_id,
-            "provider_name": metric.provider_name,
-            "provider_type": metric.provider_type,
-            "model_name": metric.model_name,
-            "model_route_id": metric.model_route_id,
-            "access_key": metric.access_key,
-            "operation": metric.operation,
-            "consumer_principal_id": metric.consumer_principal_id,
-            "cluster_id": metric.cluster_id,
-            "date": metric.date,
-        },
     )
     if current_usage is None:
         await metric.save(session=session, auto_commit=auto_commit)
@@ -1945,18 +2147,94 @@ def _validate_usage_metric(
     return True
 
 
+async def _tombstones_by_access_key(
+    session: AsyncSession, access_keys: Set[str]
+) -> List[DeletedApiKey]:
+    """The tombstones under ``access_keys``, for the same grouping as the
+    live rows: a key deleted before the flush must still resolve."""
+    if not access_keys:
+        return []
+    return (
+        (
+            await session.exec(
+                select(DeletedApiKey).where(DeletedApiKey.access_key.in_(access_keys))
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _keys_by_access_key(
+    api_keys: Sequence[Union[ApiKey, DeletedApiKey]],
+) -> Dict[str, List[Union[ApiKey, DeletedApiKey]]]:
+    """The loaded key rows grouped by access key, tombstones kept apart.
+
+    Built from every row the flush loaded: the live ``api_keys`` rows and
+    the ``deleted_api_keys`` tombstones. A key deleted before the flush is a
+    tombstone, and the report it authenticated must still resolve to it.
+    Rows sharing an access key -- a tombstone and the custom key recreated
+    under its value -- stay separate so ``_resolve_reported_api_key`` can
+    pick by id.
+    """
+    grouped: Dict[str, List[Union[ApiKey, DeletedApiKey]]] = {}
+    for key in api_keys:
+        grouped.setdefault(key.access_key, []).append(key)
+    return grouped
+
+
+def _resolve_reported_api_key(
+    metric: ModelUsageMetrics,
+    api_keys_by_access_key: Dict[str, List[Union[ApiKey, DeletedApiKey]]],
+) -> Optional[Union[ApiKey, DeletedApiKey]]:
+    """The key row a report was authenticated with, tombstones included.
+
+    Several rows can share an ``access_key``: a deleted key is kept as a
+    tombstone (so a report still in flight at flush resolves it) and the same
+    custom value may be recreated as a new row beside it. A report naming the
+    key by id gets exactly that row, live or tombstone. One without an id (an
+    older plugin) gets the live row; with none left, the tombstone with the
+    latest ``deleted_at``, and the highest id breaks a tie: MySQL keeps the
+    column in whole seconds, so two deletes in one second tie, and the
+    higher id is the key created later. The tombstone deleted last is the
+    key that was live most recently, which is the one a report still in
+    flight came from: the same value can be deleted under one Org, recreated
+    under another and deleted again before the flush, and the oldest
+    tombstone would bill the second Org's usage to the first. Taking ``max``
+    over both makes the choice the same on every flush rather than whichever
+    row the database happened to return last.
+
+    ``None`` when the report names no key, or when the row its id points to
+    is gone: a tombstone purged past its retention, or a key deleted before
+    tombstones existed. Nothing is left to resolve to in either case.
+    """
+    if metric.access_key is None:
+        return None
+    rows = api_keys_by_access_key.get(metric.access_key) or []
+    if metric.api_key_id is not None:
+        for row in rows:
+            if row.id == metric.api_key_id:
+                return row
+        return None
+    live = sorted((r for r in rows if r.deleted_at is None), key=lambda r: r.id)
+    if live:
+        return live[0]
+    tombstones = [r for r in rows if r.deleted_at is not None]
+    return max(tombstones, key=lambda r: (r.deleted_at, r.id), default=None)
+
+
 def _build_metric_snapshot(
     metric: ModelUsageMetrics,
     model_by_id: Dict[int, Model],
     provider_by_id: Dict[int, ModelProvider],
     user_by_id: Dict[int, Principal],
-    api_key_by_access_key: Dict[str, ApiKey],
+    api_keys_by_access_key: Dict[str, List[Union[ApiKey, DeletedApiKey]]],
     cluster_names_by_id: Dict[int, str],
     route_name_by_id: Dict[int, str],
     route_owner_by_id: Dict[int, int],
 ) -> dict:
     user = user_by_id.get(metric.user_id)
-    api_key = api_key_by_access_key.get(metric.access_key)
+    api_key = _resolve_reported_api_key(metric, api_keys_by_access_key)
     model = model_by_id.get(metric.model_id)
     provider = provider_by_id.get(metric.provider_id)
     # Route name is resolved from the live table; falls back to None when
@@ -2010,7 +2288,9 @@ def _build_metric_snapshot(
             # "All"-mode key carries ``owner_principal_id = NULL``; leaving
             # the field unset lets the no-Org fallback below attribute the
             # usage to the caller's personal domain instead of writing a
-            # NULL row.
+            # NULL row. A tombstone resolves here like a live row: its
+            # owner is what the request ran as, and that is what the usage
+            # must be billed to.
             if api_key.owner_principal_id is not None:
                 snapshot["consumer_principal_id"] = api_key.owner_principal_id
         if model_route_id is not None:
@@ -2053,15 +2333,18 @@ def _build_metric_snapshot(
     # The raw header is client-controlled, so it must be validated before it
     # becomes an attribution: a spoofed / stale id would silently mis-attribute
     # usage to the wrong (or a non-existent) principal. This branch is therefore
-    # gated on ``api_key is None`` — only the direct (cookie) path validates the
-    # header against ``get_tenant_context`` before stamping the metric (see
-    # ``_resolve_direct_consumer_org`` in ``api/middlewares.py``). The gateway /
-    # api_key path never trusts the raw header: a NULL-owner key leaves
-    # ``consumer_principal_id`` unset (above) and falls through to the
+    # gated on the report naming no key at all — neither an ``access_key`` nor
+    # an ``api_key_id`` — which is only the direct (cookie) path, where the
+    # header was validated against ``get_tenant_context`` before the metric
+    # was stamped (see ``_resolve_direct_consumer_org`` in
+    # ``api/middlewares.py``). The gateway path never trusts the raw header:
+    # a NULL-owner key leaves ``consumer_principal_id`` unset (above), and a
+    # key whose row is gone resolves to nothing; both fall through to the
     # personal-domain fallback below rather than the unvalidated header.
     if (
         "consumer_principal_id" not in snapshot
-        and api_key is None
+        and metric.access_key is None
+        and metric.api_key_id is None
         and metric.organization_id
     ):
         try:
@@ -2075,7 +2358,11 @@ def _build_metric_snapshot(
     #   * OSS regular users (never in an Org; the OSS UI omits the header),
     #   * cookie-authed Playground traffic with no Org header,
     #   * admin / "All"-scope callers whose api_key has a NULL owner (the
-    #     api_key branch above intentionally leaves the field unset for them).
+    #     api_key branch above intentionally leaves the field unset for them),
+    #   * a key with no row and no tombstone: one purged past its retention,
+    #     or deleted before tombstones existed. A deleted principal's keys
+    #     are tombstoned too, so that case is covered.
+    #
     # Recording to the personal domain keeps NULL off new rows and mirrors the
     # read side's self-scope filter (``consumer_principal_id == user.id OR IS
     # NULL``) so the caller sees their own usage. Enterprise Org traffic is
@@ -2102,7 +2389,9 @@ async def _resolve_consumer_info_by_id(
     kind onto ``ModelUsage`` lets the Organization breakdown keep the real name
     after a hard-delete and tag personal (USER) rows — parity with the other
     ``*_name`` denorms. ``name`` (slug) is used, NOT display_name, so the token
-    and resource tabs stay consistent.
+    and resource tabs stay consistent. ``api_keys`` is every row the flush
+    loaded, tombstones included: a report for a deleted key resolves to its
+    tombstone's owner, and that owner needs its display info here too.
     """
     consumer_ids: set = {
         k.owner_principal_id for k in api_keys if k.owner_principal_id is not None
@@ -2130,6 +2419,14 @@ async def _resolve_consumer_info_by_id(
         p.id: (p.name, p.kind.value if hasattr(p.kind, "value") else p.kind)
         for p in consumer_principals
     }
+
+
+async def _add_to_daily_rows(session: AsyncSession, usages: List[ModelUsage]):
+    # The databases without a rollup lock still lock the rows. In one order on
+    # every Server, two flushes that touch the same rows wait for each other
+    # instead of deadlocking.
+    for usage in sorted(usages, key=_usage_row_order):
+        await create_or_update_model_usage(session, usage, auto_commit=False)
 
 
 async def store_usage_metrics(
@@ -2202,6 +2499,9 @@ async def store_usage_metrics(
                         else []
                     ),
                 )
+                # Same set, same session as the live rows: both kinds go into
+                # the grouping, and a report resolves to whichever it names.
+                tombstones = await _tombstones_by_access_key(session, dedup_access_keys)
                 route_name_by_id: Dict[int, str] = {}
                 route_base_model_id_by_id: Dict[int, int] = {}
                 route_owner_by_id: Dict[int, int] = {}
@@ -2224,7 +2524,7 @@ async def store_usage_metrics(
                     }
                 validated_user_ids = {u.id for u in users}
                 user_by_id = {u.id: u for u in users}
-                api_key_by_access_key = {k.access_key: k for k in api_keys}
+                api_keys_by_access_key = _keys_by_access_key([*api_keys, *tombstones])
                 model_by_id = {m.id: m for m in models}
                 lora_targets = await _reported_lora_targets(
                     session, all_metrics, model_by_id, route_name_by_id
@@ -2241,9 +2541,10 @@ async def store_usage_metrics(
                 provider_by_id = {p.id: p for p in providers}
 
                 consumer_info_by_id = await _resolve_consumer_info_by_id(
-                    session, api_keys, all_metrics, users
+                    session, [*api_keys, *tombstones], all_metrics, users
                 )
 
+                usages: List[ModelUsage] = []
                 rollup_dropped = 0
                 for metric in metrics:
                     if not _validate_usage_metric(
@@ -2274,7 +2575,7 @@ async def store_usage_metrics(
                         model_by_id,
                         provider_by_id,
                         user_by_id,
-                        api_key_by_access_key,
+                        api_keys_by_access_key,
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,
@@ -2317,9 +2618,8 @@ async def store_usage_metrics(
                         ),
                         **snapshot,
                     )
-                    await create_or_update_model_usage(
-                        session, model_usage, auto_commit=False
-                    )
+                    usages.append(model_usage)
+                await _add_to_daily_rows(session, usages)
 
                 detail_rows: List[dict] = []
                 detail_dropped = 0
@@ -2352,7 +2652,7 @@ async def store_usage_metrics(
                         model_by_id,
                         provider_by_id,
                         user_by_id,
-                        api_key_by_access_key,
+                        api_keys_by_access_key,
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,

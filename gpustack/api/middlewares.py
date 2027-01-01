@@ -67,6 +67,7 @@ from gpustack.api.auth import (
 
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
+    ReportsClosedError,
     accumulate_gateway_metrics,
 )
 from gpustack.server.services import RevokedSessionService, UserService
@@ -798,6 +799,10 @@ async def record_model_usage(
         # delete; the unified flusher prefers this over re-reading the
         # live model row.
         cluster_id=getattr(model, "cluster_id", None),
+        # The key's row id, beside its access key, so the flush resolves the
+        # key this request used even if it was deleted and recreated under
+        # the same value before then.
+        api_key_id=api_key.id if api_key is not None else None,
         access_key=api_key.access_key if api_key is not None else None,
         operation=operation,
         organization_id=organization_id,
@@ -820,7 +825,11 @@ async def record_model_usage(
         )
     elif operation == OperationEnum.AUDIO_TRANSCRIPTION:
         metric.input_duration_ms = compute_audio_transcription_usage(audio_duration_ms)
-    await accumulate_gateway_metrics([metric])
+    try:
+        await accumulate_gateway_metrics([metric])
+    except ReportsClosedError:
+        # The client gets its answer all the same.
+        logger.warning("A request that ended during the shutdown is not recorded.")
 
 
 # Final image frames without ``finish_reason``; see terminal_image_count.

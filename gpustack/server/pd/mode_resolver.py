@@ -1244,9 +1244,18 @@ def resolve_pd_deployment(  # noqa: C901
             )
             if probe.plan is not None and probe.status != 'mismatch':
                 available_features.append(feature)
+    from gpustack.utils.pd_router_membership import plan_membership_update_policy
+
     result = PDDeploymentResolution(
         status=candidate.status,
         plan=plan,
+        membership_update=(
+            plan_membership_update_policy(
+                plan, router_role=find_role(deployment, 'router')
+            )
+            if plan is not None
+            else None
+        ),
         reasons=candidate.reasons,
         candidates=[item for item, _ in attempts],
         available_features=available_features,

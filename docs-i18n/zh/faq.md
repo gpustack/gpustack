@@ -119,6 +119,14 @@ sudo docker run -d --name gpustack \
 
     仅限测试用途：可在每个 Worker 上设置较大的 `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例如 `99999`）以延迟自动孤儿清理，同时分别指定独立的数据目录、端口和 `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`。超过该宽限期的工作负载仍会被删除，且该配置不适用于生产环境。
 
+### 为什么 GPUStack Server 容器应使用 `--restart unless-stopped` 而不是 `on-failure`？ { #why-should-the-gpustack-server-container-use-restart-unless-stopped-instead-of-on-failure }
+
+使用 Docker 部署 GPUStack Server 时，请配置 `--restart unless-stopped` 或 `--restart always`。当内置网关异常退出（例如因 OOM 或 `SIGKILL` 被终止）时，容器进程管理器会停止其余服务并可能以状态码 `0` 退出容器，而 Docker 的 `on-failure` 策略不会重启退出码为 `0` 的容器。
+
+### 可以在不使用 `--privileged` 的情况下将 Docker Worker 限制为仅可见部分宿主机 GPU 吗？ { #can-i-restrict-a-docker-worker-to-a-subset-of-host-gpus-without-privileged }
+
+不可以。Docker 模式下的 Worker 必须以 `--privileged` 运行并挂载宿主机全部 GPU（`NVIDIA_VISIBLE_DEVICES=all`）。在非特权 Worker 容器中隐藏部分宿主机 GPU，会导致特权推理引擎容器在宿主机启动时出现设备序号错配。如需将模型仅运行在特定 GPU 上，请让 Worker 可见整机全部 GPU，并在部署配置中使用手动 GPU 选择（`gpu_selector`）。
+
 ---
 
 ## 模型管理 { #managing-models }

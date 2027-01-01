@@ -15,6 +15,7 @@ translation_status: translated
 - [Docker](https://docs.docker.com/engine/install/) が必要です。Docker Desktop には**対応していません**。
 - GPUStack ワーカーノードは Linux のみに対応しています。Windows を使用する場合は WSL2 を検討し、Docker Desktop は使用しないでください。macOS は GPUStack ワーカーノードに対応していません。
 - ハードウェアに適した GPU ドライバーとコンテナーツールキットがインストールされていることを確認します。詳細は[インストール要件](./requirements.md)をご覧ください。
+- Docker ワーカーは `--privileged` を付けて起動し、ホストのすべての GPU を公開してください（`NVIDIA_VISIBLE_DEVICES=all`）。非特権ワーカーコンテナーでホストの一部 GPU を隠さないでください。モデルを特定の GPU に限定して実行する場合は、モデルデプロイ時に手動 GPU 選択（`gpu_selector`）を使用してください。
 
 ## GPUStack サーバーのインストール { #install-gpustack-server }
 
@@ -32,6 +33,8 @@ sudo docker run -d --name gpustack \
 !!! note
 
     GPUStack v2 は、すべての GPU デバイスタイプに共通のコンテナーイメージを使用します。
+
+    GPUStack サーバーコンテナーには `--restart on-failure` ではなく、`--restart unless-stopped` または `--restart always` を使用してください。内蔵ゲートウェイが異常終了（OOM や `SIGKILL` など）した場合でも、コンテナーが終了コード `0` で終了することがあり、`on-failure` では自動再起動されません。
 
 ## 起動 { #startup }
 

@@ -4,6 +4,10 @@ translation_status: translated
 
 # 推論 API { #inference-apis }
 
+!!! note
+
+    新しいデプロイ（または Prefill/Decode 分離グループ）が初めて `RUNNING` に遷移してから約 1 秒間は、ゲートウェイが新規作成されたルートと上流クラスターを反映している途中です。この短いウィンドウ内のリクエストは HTTP `503` を返す場合があるため、クライアント側で `503` に対する通常のリトライを行ってください。
+
 ## OpenAI 互換 API { #openai-compatible-apis }
 
 GPUStack は `/v1` エンドポイントで [OpenAI 互換 API](https://platform.openai.com/docs/api-reference) を提供します。

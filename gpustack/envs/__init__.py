@@ -486,6 +486,21 @@ SCHEDULER_GROUP_CANDIDATE_LIMIT = int(
 SCHEDULER_DRAIN_WINDOW_SECONDS = int(
     os.getenv("GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS", 60)
 )
+# How long the successor of a static PD router may take to come up before it is
+# given up. A router loads no weights; what takes long is pulling its image, and
+# the default leaves room for a first pull.
+#
+# A Prefill or Decode that leaves such a group finishes its requests only after
+# the successor serves. Whoever waits for its GPUs may give up earlier than
+# this: GPUs promised to another deployment are promised for the grace period of
+# the leaving member plus a time to confirm the release, a few minutes in all.
+# If the successor takes longer, that promise lapses, the member returns to
+# service, and nothing is interrupted. A shorter timeout does not make such a
+# promise hold. It only retries earlier, and never gets a router up whose image
+# takes longer to pull.
+PD_ROUTER_START_TIMEOUT_SECONDS = max(
+    30, int(os.getenv("GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS", 600))
+)
 # Scale-down scoring weights (relative, normalized in score chain)
 SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE = float(
     os.getenv("GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE", 100)
@@ -549,6 +564,17 @@ GATEWAY_PORT_CHECK_RETRY_COUNT = int(
 
 GATEWAY_MIRROR_INGRESS_NAME = os.getenv(
     "GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME", "gpustack"
+)
+
+# Default upstream circuit-breaker limit (max_connections, max_pending_requests,
+# max_requests) exported to embedded Higress Pilot as
+# DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD. Each worker holds 5 long-lived
+# HTTP/1.1 watch streams through the gateway, so Higress's built-in 10,000
+# threshold exhausts the upstream pool at 2,000 workers. Clamped to >= 1024 so
+# a small typo cannot starve the API upstream cluster.
+GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD = max(
+    1024,
+    int(os.getenv("GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD", 100000)),
 )
 
 # TLS protocol version floor and ceiling for the gateway's HTTPS listeners,

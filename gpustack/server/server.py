@@ -104,6 +104,7 @@ from gpustack.server.lora_model_routes import (
 from gpustack.utils.lora_model_source import normalized_lora_list
 from gpustack.utils.file import write_credential_file
 from gpustack.server.init_db import init_db, get_query_count
+from gpustack.scheduler.policy import SchedulingPolicy
 from gpustack.scheduler.scheduler import Scheduler
 from gpustack.server.settings.container_registry import (
     container_registry,
@@ -118,7 +119,9 @@ from gpustack.server.sources.probe import SourceRefresher
 from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
 from gpustack.server.metrics_collector import (
+    close_gateway_metrics,
     drain_gateway_metrics_flusher,
+    flush_gateway_metrics,
     flush_gateway_metrics_to_db,
 )
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
@@ -155,16 +158,24 @@ from gpustack.gateway.utils import (
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
     authorize_proxy_request_target,
+    keep_upstream_names_tidy,
     resolve_instance_address_from_model_header,
 )
-from gpustack.gateway import get_async_k8s_config, initialize_gateway
+from gpustack.gateway import (
+    get_async_k8s_config,
+    get_gpustack_higress_registry,
+    initialize_gateway,
+)
+from gpustack.gateway.plugin_refresh import refresh_http_wasm_plugins
 from gpustack.gateway.plugins import verify_published_plugin_modules
 from gpustack.envs import (
     GATEWAY_PORT_CHECK_INTERVAL,
     GATEWAY_PORT_CHECK_RETRY_COUNT,
     DEFAULT_CLUSTER_KUBERNETES,
 )
+from gpustack.server.coordinator import leadership
 from gpustack.server.coordinator import LocalCoordinator
+from gpustack.server.replicas.engine_sleep import driver as engine_sleep_driver
 from gpustack.server.coordinator.cache import preload_cache
 from gpustack.server.coordinator.models import (
     external_topics,
@@ -289,7 +300,8 @@ class _ExternalSubprocess:
 
 # Bounded graceful shutdown timings for the API Server process. Together with
 # the 2.0s DB flush budget inside lifespan, the drain fits inside gpustack-stop's
-# bounded wait before bundled PostgreSQL stops.
+# bounded wait before bundled PostgreSQL stops. Handing back the requests that wait
+# for a replica takes its time from what requests in flight have.
 _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2
 _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS = 2.5
 _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.0
@@ -312,13 +324,16 @@ class Server:
         self._coordinator = None
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
+        self._leader_upstream_names_task = None
         self._benchmark_monitoring_archiver_task = None
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
         self._gateway_metrics_drain_task: Optional[asyncio.Task] = None
+        self._gateway_metrics_deadline = 0.0
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._uvicorn_serve_task: Optional[asyncio.Task] = None
         self._pid_file: Optional[Path] = None
+        self._gateway_plugin_refresh_task: Optional[asyncio.Task] = None
 
     @property
     def all_processes(self):
@@ -478,14 +493,34 @@ class Server:
         try:
             server = create_managed_uvicorn_server(config)
             self._uvicorn_server = server
+            # Tells whoever holds requests that the Server is about to stop.
+            app.state.http_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
             self._create_async_task(self._check_gateway_startup(server))
+            # Kept outside ``_async_tasks`` so cancelling it at the start of
+            # ``_graceful_shutdown`` does not abort ``asyncio.gather`` before
+            # waiting requests are handed back and buffered usage is flushed.
+            self._gateway_plugin_refresh_task = asyncio.create_task(
+                self._refresh_gateway_plugins(server)
+            )
 
             await asyncio.gather(*self._async_tasks)
         finally:
             if gc_tuned:
                 gc.unfreeze()
                 gc.set_threshold(*prev_gc_threshold)
+            await self._cancel_gateway_plugin_refresh()
+            await engine_sleep_driver.close()
+
+    async def _cancel_gateway_plugin_refresh(self):
+        task = self._gateway_plugin_refresh_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -512,6 +547,30 @@ class Server:
             raise
         except Exception as e:
             logger.warning(f"Gateway startup check failed to complete: {e}")
+
+    async def _refresh_gateway_plugins(self, server: uvicorn.Server):
+        """Background refresh for HTTP-fetched WasmPlugins after startup.
+
+        Waits until the local HTTP server is accepting requests, then verifies
+        that bundled HTTP plugin URLs return the expected digest consecutively
+        before stamping ``spec.sha256`` onto managed WasmPlugin CRs. Never
+        blocks or fails server startup, and stops cleanly on shutdown.
+        """
+        if self._config.gateway_mode not in (
+            GatewayModeEnum.external,
+            GatewayModeEnum.incluster,
+        ):
+            return
+        try:
+            while not server.started:
+                if server.should_exit:
+                    return
+                await asyncio.sleep(0.05)
+            await refresh_http_wasm_plugins(self._config)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Background gateway plugin refresh failed: {e}")
 
     def _start_default_registry_checker(self):
         registration.determine_default_registry(effective_registry(self._config))
@@ -580,10 +639,33 @@ class Server:
 
     def _start_scheduler(self):
         """Start the scheduler and return the task."""
-        scheduler = Scheduler(self._config)
+        scheduler = Scheduler(self._config, policy=self._scheduling_policy())
         task = self._create_supervised_task("Scheduler", scheduler.start)
         logger.debug("Scheduler started.")
         return task
+
+    def _scheduling_policy(self) -> Optional[SchedulingPolicy]:
+        """The policy a plugin offers, if any.
+
+        A plugin that fails to build one ends the process like a failing leader
+        task: scheduling without it would hand out what it withholds.
+        """
+        for name, ctx in getattr(self._app.state, "plugin_contexts", {}).items():
+            if ctx.plugin_cls is None or plugin_needs_instantiation(ctx.plugin_cls):
+                continue
+            try:
+                policy = ctx.plugin_cls.scheduling_policy(ctx)
+            except Exception:
+                logger.critical(
+                    "Failed to build the scheduling policy of plugin %s, exiting "
+                    "for restart",
+                    name,
+                    exc_info=True,
+                )
+                os._exit(1)
+            if policy is not None:
+                return policy
+        return None
 
     def _start_controllers(self):
         """Start all controllers and return the list of tasks."""
@@ -710,16 +792,22 @@ class Server:
         self._pid_file = None
 
     async def _graceful_shutdown(self) -> None:
-        """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
+        """Hand back waiting requests, end the others, then flush usage."""
+        loop = asyncio.get_running_loop()
+        requests_end = loop.time() + _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        # Written now, so that only the reports of this step are left for its end,
+        # and a slow database has more time for the others.
+        self._create_async_task(flush_gateway_metrics())
         try:
+            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
                 and not self._uvicorn_serve_task.done()
             ):
-                self._uvicorn_server.should_exit = True
+                self._stop_accepting_requests(requests_end)
                 wait_timeout = (
-                    _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+                    max(requests_end - loop.time(), 0)
                     + _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS
                 )
                 try:
@@ -736,12 +824,30 @@ class Server:
                 except Exception:
                     logger.exception("API server exited with error during shutdown")
             await self._drain_gateway_metrics()
+            # A request that was cancelled at the end of its time may have reported
+            # its usage after the drain. Without time left nothing is written: what
+            # the drain had to give up may have reached the database.
+            await close_gateway_metrics(self._gateway_metrics_deadline - loop.time())
         finally:
             self._remove_server_pid_file()
+
+    def _stop_accepting_requests(self, until: float) -> None:
+        """Close the port, and leave the requests in flight the rest of the time."""
+        server = self._uvicorn_server
+        if server.should_exit:
+            return
+        server.config.timeout_graceful_shutdown = max(
+            until - asyncio.get_running_loop().time(), 0
+        )
+        server.should_exit = True
 
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""
         if self._gateway_metrics_drain_task is None:
+            self._gateway_metrics_deadline = (
+                asyncio.get_running_loop().time()
+                + _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS
+            )
             self._gateway_metrics_drain_task = asyncio.create_task(
                 drain_gateway_metrics_flusher(
                     self._gateway_metrics_stop,
@@ -1389,6 +1495,9 @@ class Server:
                 session=session,
                 fields={"deleted_at": None},
             )
+            models = await Model.all_by_fields(
+                session=session, fields={"deleted_at": None}
+            )
             model_instances = await ModelInstance.all_by_fields(
                 session=session,
                 fields={"deleted_at": None},
@@ -1470,6 +1579,12 @@ class Server:
             model_instances=model_instances,
             workers=workers,
             k8s_config=k8s_config,
+            model_ids=[model.id for model in models],
+            entry_upstream=(
+                get_gpustack_higress_registry(self.config)
+                if self.config.gateway_mode == GatewayModeEnum.embedded
+                else None
+            ),
         )
 
     async def _cleanup_ai_proxy_config(self):
@@ -1749,6 +1864,8 @@ class Server:
         if coordinator is None:
             coordinator = LocalCoordinator(self._config)
             logger.debug("Using LocalCoordinator")
+        elif self._config.gateway_mode == GatewayModeEnum.embedded:
+            self._warn_about_embedded_gateway()
 
         self._coordinator = coordinator
         await self._coordinator.start()
@@ -1781,7 +1898,27 @@ class Server:
         await bus.event_bus.start()
         cache_module.set_coordinator(coordinator)
 
+        # Orders of the leader carry the term they were given in
+        leadership.set_coordinator(coordinator)
+
         await self._prepare_jwt_secret_key()
+
+    @staticmethod
+    def _warn_about_embedded_gateway():
+        """Say that servers which share a database need to share a gateway too.
+
+        Every embedded gateway is configured by its own server, and only the
+        leader writes routes. Whether there is another server is not known here:
+        it may be started at any time.
+        """
+        logger.warning(
+            "This server uses the embedded gateway together with a database that "
+            "several servers can share. That is fine for a single server. Do not "
+            "run several servers this way: requests sent to a standby server fail "
+            "with 503, and a former leader answers 404 for newer deployments. For "
+            "several servers, use one gateway for all of them with "
+            "--gateway-mode=external, or --gateway-mode=incluster on Kubernetes."
+        )
 
     async def _preload_change_detector_cache(self):
         if isinstance(self._coordinator, LocalCoordinator):
@@ -1929,6 +2066,9 @@ class Server:
         # grace period as on a fresh process before they count as silence.
         mark_observation_start()
 
+        # Resumes unfinished sleeps and wakes as the controllers meet them.
+        engine_sleep_driver.start(self._coordinator)
+
         # Scheduler
         self._start_scheduler()
 
@@ -1952,6 +2092,11 @@ class Server:
         self._leader_ai_proxy_cleanup_task = asyncio.create_task(
             self._cleanup_ai_proxy_config()
         )
+
+        if self._config.gateway_mode != GatewayModeEnum.disabled:
+            self._leader_upstream_names_task = asyncio.create_task(
+                keep_upstream_names_tidy(self._config)
+            )
 
         # System Load Collector
         self._start_system_load_collector()

@@ -1,12 +1,22 @@
 from gpustack.policies.resource_view import ResourceView
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from gpustack_runtime.deployer import WorkloadPlan
 
+from gpustack.policies.base import Allocated
 from gpustack.policies.candidate_selectors import VGPUResourceFitSelector
+from gpustack.policies.candidate_selectors.instance_type_whole_card_selector import (
+    InstanceTypeWholeCardSelector,
+)
 from gpustack.policies.candidate_selectors.vgpu_resource_fit_selector import (
     _gpu_type_label,
 )
+from gpustack.policies.worker_filters.gpu_schedulability_filter import (
+    candidate_gpus_admitted,
+)
+from gpustack.scheduler.scheduler import apply_candidate_to_instance
 from gpustack.schemas.gpu_instance_types import (
     GPUInstanceType,
     GPUInstanceTypeAcceleratorSlicedDetail,
@@ -15,15 +25,17 @@ from gpustack.schemas.gpu_instance_types import (
     GPUInstanceTypeDetail,
     GPUInstanceTypeStatusPublic,
 )
-from gpustack.schemas.models import GPUTypeSelector
+from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
 from gpustack.utils.resource_usage import parse_quantity_to_mib
+from gpustack.worker.backends import base as backend_base
+from gpustack.worker.backends.custom import CustomServer
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_5_a100_80gx2,
     linux_nvidia_6_a100_80gx2,
     linux_rocm_1_7800_16gx1,
 )
 from tests.utils.mock import mock_async_session
-from tests.utils.model import new_model
+from tests.utils.model import new_model, new_model_instance
 
 _GIB = 1024**3
 
@@ -87,6 +99,7 @@ def make_devices(
     logical_count=None,
     physical_profiles=None,
     remaining=800000,
+    accelerators=None,
     group_id="pool",
 ):
     """One node's ``Devices``, the shape the cluster's operator publishes:
@@ -121,7 +134,11 @@ def make_devices(
                 {
                     "id": group_id,
                     "manufacturer": manufacturer,
-                    "accelerators": [{"index": 0, "remaining": remaining}],
+                    "accelerators": (
+                        [{"index": 0, "remaining": remaining}]
+                        if accelerators is None
+                        else accelerators
+                    ),
                 }
             ]
         },
@@ -141,7 +158,15 @@ def make_vgpu_model(selector: GPUTypeSelector, distributed=False):
 
 
 async def run_selector(
-    config, model, workers, instance_types, vram_claim, devices=None
+    config,
+    model,
+    workers,
+    instance_types,
+    vram_claim,
+    devices=None,
+    *,
+    resource_view=None,
+    whole_cards=None,
 ):
     """``devices`` stands in for the cluster read, keyed by node name. ``None``
     is the "cannot tell" case (no cluster, or the read failed), where the fit
@@ -167,11 +192,165 @@ async def run_selector(
             new=AsyncMock(return_value=devices),
         ),
     ):
-        selector = VGPUResourceFitSelector(
-            config, model, [], resource_view=ResourceView([])
-        )
+        view = resource_view or ResourceView([])
+        if whole_cards is None:
+            selector = VGPUResourceFitSelector(config, model, [], resource_view=view)
+        else:
+            selector = InstanceTypeWholeCardSelector(
+                config, model, [], whole_cards, resource_view=view
+            )
         candidates = await selector.select_candidates(workers)
     return selector, candidates
+
+
+def _worker_with_three_gpus():
+    worker = linux_nvidia_5_a100_80gx2()
+    gpu = worker.status.gpu_devices[0]
+    worker.status.gpu_devices = [
+        gpu.model_copy(update={"index": index, "uuid": f"GPU-{index}"})
+        for index in range(3)
+    ]
+    return worker
+
+
+def _operator_plan(monkeypatch, model, instance, worker):
+    backend = CustomServer.__new__(CustomServer)
+    backend._model = model
+    backend._model_instance = instance
+    backend._worker = worker
+    backend._config = SimpleNamespace(data_dir="/unused")
+    backend._fallback_registry = None
+    monkeypatch.setattr(CustomServer, "_leave_unless_wanted", lambda self: None)
+    monkeypatch.setattr(backend_base, "_is_kubernetes_deployer", lambda: True)
+    monkeypatch.setattr(
+        backend_base, "transform_workload_plan", lambda _config, plan, _fallback: plan
+    )
+    return backend._transform_workload_plan(WorkloadPlan(name="model"))
+
+
+async def _record_instance(model, candidate):
+    instance = new_model_instance(1, "model-1", model.id)
+    assert await apply_candidate_to_instance(
+        None,
+        model,
+        instance,
+        candidate,
+        backend_families={},
+        commit=False,
+        admission={instance.id: instance},
+    )
+    instance.computed_resource_claim = ComputedResourceClaim.model_validate_json(
+        instance.computed_resource_claim.model_dump_json()
+    )
+    return instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whole_cards,percent", [(1, 0), (2, 0), (None, 40)])
+@pytest.mark.parametrize("reserved", [True, False])
+async def test_operator_placement_keeps_reserved_cards_out(
+    config, monkeypatch, whole_cards, percent, reserved
+):
+    model = make_vgpu_model(
+        GPUTypeSelector(
+            type="pool-a100",
+            accelerator_sliced_memory_percentage=percent,
+            accelerator_sliced_cores_percentage=percent,
+        )
+    )
+    worker = _worker_with_three_gpus()
+    view = ResourceView(
+        [], {worker.id: Allocated(ram=0, vram={0: 80 * _GIB})} if reserved else {}
+    )
+    _, [candidate] = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        resource_view=view,
+        whole_cards=whole_cards,
+    )
+    assert candidate_gpus_admitted({worker.id: worker}, model, candidate)
+    instance = await _record_instance(model, candidate)
+    plan = _operator_plan(monkeypatch, model, instance, worker)
+
+    assert instance.gpu_indexes is None
+    assert len(instance.computed_resource_claim.vram) == (whole_cards or 1)
+    assert plan.instance_type == "pool-a100"
+    assert (plan.annotations or {}).get(
+        backend_base.REQUIRED_ACCELERATOR_ANNOTATION
+    ) == ("GPU-1,GPU-2" if reserved else None)
+    assert backend_base.REQUIRED_ACCELERATOR_INDEX not in (plan.annotations or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown_index", [False, True])
+async def test_operator_two_card_placement_needs_two_known_permitted_indexes(
+    config, unknown_index
+):
+    model = make_vgpu_model(GPUTypeSelector(type="pool-a100"))
+    worker = _worker_with_three_gpus()
+    if unknown_index:
+        worker.status.gpu_devices[1].index = None
+    vram = {0: 80 * _GIB} if unknown_index else {0: 80 * _GIB, 1: 80 * _GIB}
+    selector, candidates = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        resource_view=ResourceView([], {worker.id: Allocated(ram=0, vram=vram)}),
+        whole_cards=2,
+    )
+    assert not candidates
+    assert "enough eligible GPUs" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_operator_placement_limits_each_subordinate_to_its_own_cards(
+    config, monkeypatch
+):
+    model = make_vgpu_model(
+        GPUTypeSelector(
+            type="pool-a100",
+            accelerator_sliced_memory_percentage=40,
+            accelerator_sliced_cores_percentage=40,
+        ),
+        distributed=True,
+    )
+    primary = _worker_with_three_gpus()
+    follower = _worker_with_three_gpus()
+    follower.id = primary.id + 1
+    follower.name = f"{primary.name}-follower"
+    follower.status.gpu_devices[0].uuid = None
+    view = ResourceView(
+        [],
+        {
+            primary.id: Allocated(ram=0, vram={0: 80 * _GIB}),
+            follower.id: Allocated(ram=0, vram={1: 80 * _GIB, 2: 80 * _GIB}),
+        },
+    )
+    _, candidates = await run_selector(
+        config,
+        model,
+        [primary, follower],
+        [make_instance_type()],
+        60 * _GIB,
+        resource_view=view,
+    )
+    candidate = next(c for c in candidates if c.worker.id == primary.id)
+    workers = {worker.id: worker for worker in (primary, follower)}
+    assert candidate_gpus_admitted(workers, model, candidate)
+    instance = await _record_instance(model, candidate)
+    [subordinate] = instance.distributed_servers.subordinate_workers
+    assert subordinate.gpu_indexes is None
+    assert _operator_plan(monkeypatch, model, instance, follower).annotations == {
+        backend_base.REQUIRED_ACCELERATOR_INDEX: "0"
+    }
+
+    primary.status.gpu_devices[1].uuid = "GPU-replaced"
+    assert not candidate_gpus_admitted(workers, model, candidate)
 
 
 @pytest.mark.asyncio
@@ -440,6 +619,124 @@ async def test_claim_skips_node_with_nothing_remaining(config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("another_worker", [False, True])
+async def test_an_available_pool_gpu_does_not_make_a_worker_eligible(
+    config, another_worker
+):
+    model = make_vgpu_model(
+        GPUTypeSelector(type="pool-a100", accelerator_sliced_memory_percentage=40)
+    )
+    pooled = _worker_with_three_gpus()
+    pooled.status.gpu_devices = pooled.status.gpu_devices[:2]
+    workers = [pooled]
+    devices = {
+        pooled.name: make_devices(
+            pooled.name,
+            logical_count=128,
+            accelerators=[
+                {"id": "GPU-0", "index": 0, "remaining": 1},
+                {"id": "GPU-1", "index": 1, "remaining": 0},
+            ],
+        )
+    }
+    expected = []
+    if another_worker:
+        other = _worker_with_three_gpus()
+        other.id = pooled.id + 1
+        other.name = "with-capacity"
+        workers.append(other)
+        expected.append(other.id)
+        devices[other.name] = make_devices(other.name, logical_count=128)
+    resource_view = ResourceView([], {pooled.id: Allocated(ram=0, vram={0: 80 * _GIB})})
+
+    _, candidates = await run_selector(
+        config,
+        model,
+        workers,
+        [make_instance_type()],
+        30 * _GIB,
+        devices=devices,
+        resource_view=resource_view,
+    )
+
+    assert [candidate.worker.id for candidate in candidates] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_uuid,status_identity,eligible",
+    [
+        ("GPU-1", {"id": "GPU-1", "index": 7}, True),
+        ("GPU-1", {"id": "GPU-other", "index": 1}, False),
+        ("GPU-1", {"index": 1}, True),
+        (None, {"id": "GPU-1", "index": 1}, True),
+        (None, {"id": "GPU-1"}, False),
+    ],
+)
+async def test_allowlisted_capacity_uses_the_identity_required_by_the_operator(
+    config, worker_uuid, status_identity, eligible
+):
+    model = make_vgpu_model(GPUTypeSelector(type="pool-a100"))
+    worker = _worker_with_three_gpus()
+    worker.status.gpu_devices[1].uuid = worker_uuid
+    resource_view = ResourceView([], {worker.id: Allocated(ram=0, vram={0: 80 * _GIB})})
+
+    _, candidates = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        devices={
+            worker.name: make_devices(
+                worker.name,
+                logical_count=128,
+                accelerators=[{**status_identity, "remaining": 1}],
+            )
+        },
+        resource_view=resource_view,
+        whole_cards=1,
+    )
+
+    assert bool(candidates) is eligible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_card_free", [False, True])
+async def test_multi_card_claim_needs_distinct_allowlisted_cards_with_capacity(
+    config, last_card_free
+):
+    model = make_vgpu_model(GPUTypeSelector(type="pool-a100"))
+    worker = _worker_with_three_gpus()
+    resource_view = ResourceView([], {worker.id: Allocated(ram=0, vram={0: 80 * _GIB})})
+    free = {"id": "GPU-1", "index": 1, "remaining": 1}
+
+    _, candidates = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        devices={
+            worker.name: make_devices(
+                worker.name,
+                logical_count=128,
+                accelerators=[
+                    {"id": "GPU-0", "index": 0, "remaining": 1},
+                    free,
+                    free,
+                    {"id": "GPU-2", "index": 2, "remaining": int(last_card_free)},
+                ],
+            )
+        },
+        resource_view=resource_view,
+        whole_cards=2,
+    )
+
+    assert bool(candidates) is last_card_free
+
+
+@pytest.mark.asyncio
 async def test_claim_skips_worker_the_cluster_reports_no_devices_for(config):
     model = make_vgpu_model(
         GPUTypeSelector(
@@ -645,6 +942,31 @@ async def test_evaluation_spec_with_stamped_cluster(config):
         candidates = await selector.select_candidates(workers)
 
     assert captured["fields"]["cluster_id"] == 42
+    assert len(candidates) == 1
+
+
+@pytest.mark.parametrize("record", ['{"GPU-0": "pool-1"}', "not json"])
+@pytest.mark.asyncio
+async def test_type_selector_ignores_legacy_pool_records(config, record):
+    model = make_vgpu_model(
+        GPUTypeSelector(type="pool-a100", accelerator_sliced_memory_percentage=50)
+    )
+    worker = linux_nvidia_5_a100_80gx2()
+    devices = make_devices(worker.name, logical_count=128)
+    devices["status"]["groups"][0]["accelerators"][0]["id"] = "GPU-0"
+    devices["metadata"]["annotations"] = {
+        "device.gpustack.ai/accelerator.pools": record
+    }
+
+    _, candidates = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        devices={worker.name: devices},
+    )
+
     assert len(candidates) == 1
 
 

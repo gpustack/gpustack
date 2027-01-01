@@ -161,7 +161,11 @@ class _PlatformSearch:
     def query(self) -> str:
         cluster = _CLUSTER_PATTERN.format(
             model=self.model_id,
-            instance=self.instance_id if self.instance_id is not None else _CLUSTER_ID,
+            instance=(
+                self.instance_id
+                if self.instance_id is not None
+                else rf"(0|{_CLUSTER_ID})"
+            ),
         )
         gateway = (
             f'resource.service.name="{_GATEWAY}"&&span.http.method="POST"'

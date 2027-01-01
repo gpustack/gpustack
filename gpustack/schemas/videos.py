@@ -16,12 +16,14 @@ from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX
 VIDEO_SYNC_ENDPOINTS = frozenset({"videos/sync"})
 
 VIDEO_JOB_STATUS_PENDING = "pending"
+VIDEO_JOB_STATUS_DELIVERED = "delivered"
 VIDEO_JOB_STATUS_METERED = "metered"
 VIDEO_JOB_STATUS_FAILED = "failed"
 VIDEO_JOB_STATUS_CANCELLED = "cancelled"
 VIDEO_JOB_STATUS_EXPIRED = "expired"
 
 VIDEO_JOB_EVENT_CREATED = "created"
+VIDEO_JOB_EVENT_DELIVERED = "delivered"
 VIDEO_JOB_EVENT_COMPLETED = "completed"
 
 # Column width of ``video_usage_jobs.job_key`` across MySQL / OceanBase / PG.
@@ -41,10 +43,10 @@ class VideoUsageJob(SQLModel, BaseModelMixin, table=True):
     """Lightweight idempotency ledger for asynchronous video generation tasks.
 
     Tracks the original creator attribution and requested parameters of each
-    ``POST /v1/videos`` job so the leader-only ``VideoUsageReconciler`` (and
-    supplementary gateway ``completed`` signals from status responses or full
-    non-preview ``/content`` downloads) can meter every completed job at most
-    once under its original creator.
+    ``POST /v1/videos`` job so the leader-only ``VideoUsageReconciler`` (with
+    supplementary gateway ``completed`` signals from status responses and
+    ``delivered`` markers from full non-preview ``/content`` downloads) can
+    meter every completed job at most once under its original creator.
     """
 
     __tablename__: ClassVar[str] = "video_usage_jobs"

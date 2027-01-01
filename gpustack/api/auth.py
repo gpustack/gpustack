@@ -88,6 +88,9 @@ SSO_LOGIN_COOKIE_NAME = "gpustack_sso_login"
 SYSTEM_USER_PREFIX = "system/"
 SYSTEM_WORKER_USER_PREFIX = "system/worker/"
 GATEWAY_AUTH_TOKEN_HEADER = "X-GPUStack-Auth-Token"
+# On requests to the entry of a deployment without running replicas and on nothing
+# else, see gpustack.server.replicas.cold_start.
+GATEWAY_ENTRY_TOKEN_HEADER = "X-GPUStack-Entry-Token"
 GATEWAY_HOP_HEADER = "X-GPUStack-Gateway-Hop"
 # Identity the gateway plugin says it has already verified locally, sent
 # *instead of* the credential. Both are request headers a client must never be
@@ -100,6 +103,16 @@ GATEWAY_ASSERTED_KEY_REF_HEADER = "X-GPUStack-Key-Ref"
 # relays it to ai-proxy, which turns it into the engine's scheduling input.
 # Server-produced like the consumer: the gateway strips any client copy.
 GATEWAY_REQUEST_PRIORITY_HEADER = "X-GPUStack-Request-Priority"
+# The id of the API key a ``/token-auth`` caller was authenticated as, for the
+# gateway's token-usage plugin to put on the usage report it sends back
+# (``ModelUsageMetrics.api_key_id``). The id is what tells a deleted key's
+# tombstone from the custom key recreated under the same access key.
+# Server-produced: published on ``/token-auth``, and in the gateway's local
+# auth tables for the routes that never call it. A client copy would let a
+# caller name any key on a report path, so the transformer plugin strips it at
+# 810. Until a token-usage version that removes it before upstream ships, it
+# reaches the model provider, as an integer id.
+GATEWAY_API_KEY_ID_HEADER = "X-GPUStack-Api-Key-Id"
 # The client connection the gateway plugin observed for this request, used to
 # bind an auth-cache marker to it. The server never derives this -- only the
 # plugin can read source.address -- so it embeds whatever the plugin sends at

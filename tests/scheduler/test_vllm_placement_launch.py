@@ -8,7 +8,11 @@ import pytest
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import BackendEnum, GPUSelector, PortBand
 from gpustack.utils.command import find_last_parameter
-from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
+from tests.fixtures.workers.fixtures import (
+    linux_nvidia_4_4080_16gx4,
+    linux_nvidia_12_A40_48gx2,
+    linux_nvidia_19_4090_24gx2,
+)
 from tests.scheduler.test_vllm_version_placement import _find_candidate
 from tests.worker.backends.test_backend import _external_backend
 from tests.worker.backends.test_multinode_topology import _vllm_server
@@ -203,6 +207,102 @@ async def test_managed_lb_uses_backend_override_for_placement_and_launch(
             find_last_parameter(command, "tensor-parallel-size", tokenized=True) == "1"
         )
         assert find_last_parameter(command, "data-parallel-size", tokenized=True) == "2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tp,pcp,dpl,cards,pinned,expected",
+    [
+        (2, None, None, 2, False, None),
+        (2, 2, None, 2, False, None),
+        (2, None, 2, 2, False, None),
+        (2, None, None, 4, False, 4),
+        (1, None, None, 2, False, 2),
+        (2, None, None, 2, True, 2),
+    ],
+)
+async def test_manual_dp_gpu_count_diagnostic_and_controls(
+    config, monkeypatch, tp, pcp, dpl, cards, pinned, expected
+):
+    worker = linux_nvidia_12_A40_48gx2() if cards == 2 else linux_nvidia_4_4080_16gx4()
+    server = _vllm_server(None, worker.id)
+    model = server._model
+    model.env = {"GPUSTACK_MANUAL_DP": "1"}
+    model.backend_parameters = [
+        "--data-parallel-external-lb",
+        "--data-parallel-size",
+        "2",
+    ]
+    if pcp is not None:
+        model.backend_parameters.extend(["--prefill-context-parallel-size", str(pcp)])
+    if dpl is not None:
+        model.backend_parameters.extend(["--data-parallel-size-local", str(dpl)])
+    if pinned:
+        model.gpu_selector = GPUSelector(
+            gpu_ids=[
+                f"{worker.name}:cuda:{gpu.index}" for gpu in worker.status.gpu_devices
+            ],
+            gpus_per_replica=2,
+        )
+    backend = server.inference_backend
+    version = backend.version_configs.root[model.backend_version]
+    version.custom_framework = "cuda"
+    version.run_command = f"serve {{{{model_path}}}} --tensor-parallel-size={tp}"
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    diagnostic = "\n".join(messages)
+    if expected is not None:
+        assert candidate is not None, messages
+        assert len(candidate.gpu_indexes) == expected
+        assert "GPUs per replica" not in diagnostic
+    else:
+        assert candidate is None
+        required = tp * 2 * (pcp or 1)
+        rank_width = tp * (pcp or 1)
+        parallelism_parts = [f"TP={tp}", "DP=2"]
+        if pcp is not None:
+            parallelism_parts.append(f"PCP={pcp}")
+        parallelism_desc = ", ".join(parallelism_parts)
+        (shortfall,) = [
+            message for message in messages if f"requires {required} GPUs" in message
+        ]
+        assert f"requires {required} GPUs per replica ({parallelism_desc})" in shortfall
+        assert "provide only 2 eligible GPUs" in shortfall
+        assert "\n- With GPUSTACK_MANUAL_DP=1, manually select" in shortfall
+        assert "each deployment runs one DP rank" not in shortfall
+        assert f"TP × PP × PCP = {rank_width} GPUs per DP rank" in shortfall
+        assert shortfall.endswith("\n")
+        assert "GiB of VRAM" in diagnostic
+        assert "--gpu-memory-utilization" in diagnostic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["internal", "external", "hybrid", "multi-port-external"]
+)
+async def test_vllm_dp_modes_report_missing_gpu_count(config, monkeypatch, mode):
+    worker = linux_nvidia_19_4090_24gx2()
+    server = _vllm_server(None, worker.id)
+    model = server._model
+    model.backend_parameters = ["--tp=2", "--dp=2"]
+    if mode != "internal":
+        model.backend_parameters.append(f"--data-parallel-{mode}-lb")
+    backend = server.inference_backend
+    backend.version_configs.root[model.backend_version].custom_framework = "cuda"
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    diagnostic = "\n".join(messages)
+    assert candidate is None
+    assert "requires 4 GPUs per replica (TP=2, DP=2)" in diagnostic
+    assert "provide only 2 eligible GPUs" in diagnostic
+    assert "GPUSTACK_MANUAL_DP" not in diagnostic
+    assert "--gpu-memory-utilization" in diagnostic
 
 
 def _launch_argv(server, worker, candidate):

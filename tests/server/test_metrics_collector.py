@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
@@ -21,6 +21,7 @@ from gpustack.server.metrics_collector import (
     _oversized_reported_id_suppressed,
     _oversized_reported_id_warned_at,
     _resolve_metric_datetime,
+    _resolve_reported_api_key,
     _resolve_usage_tokens,
     _validate_usage_metric,
     accumulate_gateway_metrics,
@@ -53,12 +54,17 @@ def _snapshot_for(user, *, organization_id=None):
     )
 
 
-def _snapshot_with_api_key(user, api_key, *, organization_id=None):
+def _snapshot_with_api_key(
+    user, api_key, *, organization_id=None, api_key_id=None, rows=None
+):
     """Run ``_build_metric_snapshot`` for a model-less api_key metric.
-    Mirrors gateway traffic authenticated by an API key."""
+    Mirrors gateway traffic authenticated by an API key. ``rows`` is every
+    key row the flush loaded under that access key (tombstones included);
+    defaults to the one key given."""
     metric = ModelUsageMetrics(
         model="qwen3-0.6b",
         user_id=getattr(user, "id", None),
+        api_key_id=api_key_id,
         access_key=api_key.access_key,
         organization_id=organization_id,
     )
@@ -68,20 +74,31 @@ def _snapshot_with_api_key(user, api_key, *, organization_id=None):
         {},  # model_by_id
         {},  # provider_by_id
         user_by_id,
-        {api_key.access_key: api_key},  # api_key_by_access_key
+        {api_key.access_key: rows if rows is not None else [api_key]},
         {},  # cluster_names_by_id
         {},  # route_name_by_id
         {},  # route_owner_by_id
     )
 
 
-def _api_key(owner_principal_id, *, access_key="ak", id=3, is_custom=False):
+def _api_key(
+    owner_principal_id,
+    *,
+    access_key="ak",
+    id=3,
+    is_custom=False,
+    deleted_at=None,
+    name="key",
+    user_id=5,
+):
     return SimpleNamespace(
         id=id,
-        name="key",
+        name=name,
         access_key=access_key,
         is_custom=is_custom,
         owner_principal_id=owner_principal_id,
+        deleted_at=deleted_at,
+        user_id=user_id,
     )
 
 
@@ -146,6 +163,88 @@ def test_consumer_api_key_path_ignores_org_header():
         user, _api_key(owner_principal_id=None), organization_id="999"
     )
     assert snapshot["consumer_principal_id"] == 7
+
+
+def test_resolver_returns_nothing_for_a_report_naming_no_key():
+    assert _resolve_reported_api_key(ModelUsageMetrics(model="m"), {}) is None
+
+
+def test_resolver_returns_nothing_when_the_named_row_is_gone():
+    """A tombstone purged past its retention, or a key deleted before
+    tombstones existed, leaves a report's id pointing at nothing. The key is
+    then unresolved rather than guessed at another row under the same access
+    key."""
+    rows = {"ak": [_api_key(42, id=5)]}
+    metric = ModelUsageMetrics(model="m", access_key="ak", api_key_id=3)
+    assert _resolve_reported_api_key(metric, rows) is None
+
+
+def test_resolver_with_an_id_takes_that_row_live_or_not():
+    live = _api_key(42, id=5)
+    tombstone = _api_key(None, id=3, deleted_at=datetime(2026, 1, 1))
+    rows = {"ak": [live, tombstone]}
+    by_tombstone = ModelUsageMetrics(model="m", access_key="ak", api_key_id=3)
+    by_live = ModelUsageMetrics(model="m", access_key="ak", api_key_id=5)
+    assert _resolve_reported_api_key(by_tombstone, rows) is tombstone
+    assert _resolve_reported_api_key(by_live, rows) is live
+
+
+def test_resolver_without_an_id_prefers_the_live_row_then_any_tombstone():
+    tombstone = _api_key(42, id=3, deleted_at=datetime(2026, 1, 1))
+    live = _api_key(43, id=5)
+    metric = ModelUsageMetrics(model="m", access_key="ak")
+    assert _resolve_reported_api_key(metric, {"ak": [tombstone, live]}) is live
+    assert _resolve_reported_api_key(metric, {"ak": [tombstone]}) is tombstone
+    assert _resolve_reported_api_key(metric, {"ak": []}) is None
+
+
+def test_resolver_without_an_id_takes_the_tombstone_deleted_last():
+    """With no live row left, the tombstone with the latest ``deleted_at`` is
+    the key that was live most recently -- the one a report still in flight
+    came from -- whichever id it has and whichever order the rows arrive in.
+    The id breaks a tie only between rows deleted at the same instant, and
+    MySQL keeps the column in whole seconds, so the higher id -- the key
+    created later -- is the one taken."""
+    deleted_first = datetime(2026, 9, 11, 12, 0, 1)
+    deleted_last = datetime(2026, 9, 11, 12, 5, 0)
+    metric = ModelUsageMetrics(model="m", access_key="ak")
+
+    higher_id_deleted_last = (
+        _api_key(42, id=3, deleted_at=deleted_first),
+        _api_key(43, id=5, deleted_at=deleted_last),
+    )
+    lower_id_deleted_last = (
+        _api_key(42, id=5, deleted_at=deleted_first),
+        _api_key(43, id=3, deleted_at=deleted_last),
+    )
+    for older, newer in (higher_id_deleted_last, lower_id_deleted_last):
+        for rows in ([older, newer], [newer, older]):
+            assert _resolve_reported_api_key(metric, {"ak": rows}) is newer
+
+    same_instant = _api_key(44, id=9, deleted_at=deleted_last)
+    newer = higher_id_deleted_last[1]
+    assert (
+        _resolve_reported_api_key(metric, {"ak": [same_instant, newer]}) is same_instant
+    )
+
+
+def test_consumer_org_header_is_ignored_when_the_report_names_a_key():
+    """A gateway report carries a client-controlled ``X-Organization-Id``
+    too. Once it names a key -- by access key or by id -- the header is
+    never an attribution, even when the key's row is gone and the usage
+    falls to the caller."""
+    user = SimpleNamespace(id=7, name="admin", kind=PrincipalType.USER, is_admin=True)
+    gone = _api_key(None, id=3)
+    snapshot = _snapshot_with_api_key(
+        user,
+        gone,
+        organization_id="999",
+        api_key_id=3,
+        rows=[],
+    )
+    assert snapshot["consumer_principal_id"] == 7
+    assert "api_key_id" not in snapshot
+    assert snapshot["access_key"] == "ak"
 
 
 @pytest.fixture(autouse=True)
@@ -213,13 +312,31 @@ def test_make_buffer_key():
         completed_at=_FIXED_COMPLETED_AT_MS,
     )
     # Segment order: model_id, provider_id, model, user_id, access_key,
-    # organization_id, model_route_id, cluster_id, operation, date.
-    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
+    # api_key_id, organization_id, model_route_id, cluster_id, operation, date.
+    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc...9...{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_none_fields():
     m = ModelUsageMetrics(model="qwen3-0.6b", completed_at=_FIXED_COMPLETED_AT_MS)
-    assert _make_buffer_key(m) == f"..qwen3-0.6b.......{_FIXED_DATE_ISO}"
+    assert _make_buffer_key(m) == f"..qwen3-0.6b........{_FIXED_DATE_ISO}"
+
+
+def test_make_buffer_key_api_key_id_separates_keys_sharing_an_access_key():
+    """A tombstone and its recreated replacement share an ``access_key`` but
+    are different keys, possibly with different owners: their rollups must
+    not merge in memory, or the merged row is attributed to whichever key
+    the flush resolved last."""
+    base = dict(
+        model="qwen3-0.6b",
+        model_id=1,
+        user_id=2,
+        access_key="abc",
+        completed_at=_FIXED_COMPLETED_AT_MS,
+    )
+    tombstone = _make_buffer_key(ModelUsageMetrics(**base, api_key_id=3))
+    replacement = _make_buffer_key(ModelUsageMetrics(**base, api_key_id=4))
+    legacy = _make_buffer_key(ModelUsageMetrics(**base))
+    assert len({tombstone, replacement, legacy}) == 3
 
 
 def test_make_buffer_key_route_separates_otherwise_identical_metrics():
@@ -956,6 +1073,40 @@ def test_estimate_partial_usage_clamps_input_token_to_at_least_one(monkeypatch):
     )
     _estimate_partial_usage(metric)
     assert metric.input_token == 1
+
+
+@pytest.mark.parametrize("status_code", [400, 404, 429, 500, 503, 504])
+def test_a_refused_request_costs_no_tokens(status_code):
+    # A header-only refusal, and an answer the gateway gave in place of the
+    # engine, are reported with completed=false like a stream that was cut.
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=status_code,
+        request_content_bytes=4096,
+        output_chunk_count=1,
+    )
+    _estimate_partial_usage(metric)
+    assert (metric.input_token, metric.output_token, metric.total_token) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("status_code", [200, None])
+@pytest.mark.parametrize("chunks", [0, 10])
+def test_a_request_the_client_gave_up_is_counted(monkeypatch, status_code, chunks):
+    # The engine worked on it. Without the last message nothing says how much,
+    # and a client that left before the answer began has no status either.
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_BYTES_PER_INPUT_TOKEN", 4)
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_TOKENS_PER_OUTPUT_CHUNK", 1)
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=status_code,
+        request_content_bytes=4096,
+        output_chunk_count=chunks,
+    )
+    _estimate_partial_usage(metric)
+    assert (metric.input_token, metric.output_token) == (1024, chunks)
+    assert metric.total_token == 1024 + chunks
 
 
 # ---------------------------------------------------------------------------

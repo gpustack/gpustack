@@ -25,7 +25,11 @@ def managers(tmp_path, monkeypatch):
     clientset = MagicMock()
     clientset.model_instances.list.return_value = SimpleNamespace(items=[])
     clientset.cache_service_instances.list.return_value = SimpleNamespace(items=[])
-    config = SimpleNamespace(log_dir=str(tmp_path), service_port_range="40032-40063")
+    config = SimpleNamespace(
+        data_dir=str(tmp_path),
+        log_dir=str(tmp_path),
+        service_port_range="40032-40063",
+    )
     reservations = WorkerPortReservations()
     serve = ServeManager(lambda: 1, lambda: clientset, config, reservations)
     cache = CacheServiceManager(

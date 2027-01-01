@@ -1,4 +1,5 @@
-from typing import Optional
+import logging
+from typing import Optional, Tuple
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from sqlmodel import String, cast, func, or_
@@ -22,11 +23,13 @@ from gpustack.api.tenant import (
     assert_resource_visible,
     tenant_list_conditions,
 )
+from gpustack.routes.worker_identity import fetch_worker_names, resolve_worker_name
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import Worker
+from gpustack.server.bus import Event, EventType, is_id_only
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas.model_files import (
@@ -38,6 +41,8 @@ from gpustack.schemas.model_files import (
     ModelFileUpdate,
     ModelFilesPublic,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 _TOKENIZER_FILE_IDENTITY_FIELDS = frozenset(ModelSource.model_fields) | {
@@ -70,9 +75,45 @@ def _has_external_disk_location(
     return source == SourceEnum.LOCAL_PATH or bool((local_dir or "").strip())
 
 
+def _to_model_file_public(
+    model_file: ModelFile,
+    worker_name: Optional[str] = None,
+) -> ModelFilePublic:
+    return ModelFilePublic.model_validate(model_file, from_attributes=True).model_copy(
+        update={"worker_name": worker_name}
+    )
+
+
+async def _hydrate_model_file_event(event: Event) -> None:
+    if event.type == EventType.DELETED:
+        return
+    data = event.data
+    if isinstance(data, dict):
+        if is_id_only(data):
+            return
+        worker_id = data.get("worker_id")
+    else:
+        worker_id = getattr(data, "worker_id", None)
+    worker_name: Optional[str] = None
+    if worker_id is not None:
+        try:
+            worker_name = await resolve_worker_name(worker_id)
+        except Exception as e:
+            logger.warning(
+                f"Failed to resolve worker name for model file watch event "
+                f"(worker_id={worker_id}): {e}"
+            )
+    if isinstance(data, ModelFilePublic):
+        event.data = data.model_copy(update={"worker_name": worker_name})
+    elif isinstance(data, dict):
+        event.data = {**data, "worker_name": worker_name}
+    else:
+        event.data = _to_model_file_public(data, worker_name)
+
+
 async def _authorize_model_file_worker(
     session: AsyncSession, ctx: TenantContext, worker_id: Optional[int]
-) -> Cluster:
+) -> Tuple[Worker, Cluster]:
     if worker_id is None:
         raise InvalidException(message="A target worker is required")
 
@@ -88,7 +129,7 @@ async def _authorize_model_file_worker(
     # Visibility constrains SYSTEM accounts to their cluster; shared access
     # alone does not grant permission to manage files on its workers.
     assert_cluster_writable(ctx, cluster)
-    return cluster
+    return worker, cluster
 
 
 def _model_file_search_clause(search: str):
@@ -152,7 +193,13 @@ async def get_model_files(
             )
 
         return StreamingResponse(
-            tenant_streaming(ModelFile, ctx, fields=fields, filter_func=filter_func),
+            tenant_streaming(
+                ModelFile,
+                ctx,
+                fields=fields,
+                filter_func=filter_func,
+                event_transform=_hydrate_model_file_event,
+            ),
             media_type="text/event-stream",
         )
 
@@ -161,7 +208,7 @@ async def get_model_files(
         extra_conditions.append(_model_file_search_clause(search))
 
     async with async_session() as session:
-        return await ModelFile.paginated_by_query(
+        result = await ModelFile.paginated_by_query(
             session=session,
             fields=fields,
             extra_conditions=extra_conditions,
@@ -169,6 +216,14 @@ async def get_model_files(
             per_page=params.perPage,
             order_by=_normalize_model_file_order_by(params.order_by),
         )
+        worker_names = await fetch_worker_names(
+            session, (item.worker_id for item in result.items)
+        )
+        items = [
+            _to_model_file_public(item, worker_names.get(item.worker_id))
+            for item in result.items
+        ]
+        return ModelFilesPublic(items=items, pagination=result.pagination)
 
 
 def search_model_file_filter(data: ModelFile, search: str) -> bool:
@@ -203,7 +258,8 @@ async def get_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
-    return model_file
+    worker_names = await fetch_worker_names(session, [model_file.worker_id])
+    return _to_model_file_public(model_file, worker_names.get(model_file.worker_id))
 
 
 @router.post(
@@ -213,7 +269,9 @@ async def get_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
 async def create_model_file(
     session: SessionDep, ctx: TenantContextDep, model_file_in: ModelFileCreate
 ):
-    cluster = await _authorize_model_file_worker(session, ctx, model_file_in.worker_id)
+    worker, cluster = await _authorize_model_file_worker(
+        session, ctx, model_file_in.worker_id
+    )
     if (
         _has_external_disk_location(model_file_in.source, model_file_in.local_dir)
         and model_file_in.cleanup_on_delete
@@ -263,7 +321,7 @@ async def create_model_file(
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to create model file: {e}")
 
-    return model_file
+    return _to_model_file_public(model_file, worker.name)
 
 
 @router.put(
@@ -346,7 +404,8 @@ async def update_model_file(
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update model file: {e}")
 
-    return model_file
+    worker_names = await fetch_worker_names(session, [model_file.worker_id])
+    return _to_model_file_public(model_file, worker_names.get(model_file.worker_id))
 
 
 @router.delete(
@@ -415,4 +474,5 @@ async def reset_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update model file: {e}")
 
-    return model_file
+    worker_names = await fetch_worker_names(session, [model_file.worker_id])
+    return _to_model_file_public(model_file, worker_names.get(model_file.worker_id))

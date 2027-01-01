@@ -79,14 +79,14 @@ Zaten harici bir Prometheus/Grafana yığınınız varsa, bunu manuel olarak yap
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` proxy modundaki worker'lara yalnızca sunucunun ileri vekil sunucusu (varsayılan port `30079`) üzerinden erişilebilir ve bu vekil, aktardığı her isteği doğrular. Bu worker'ların ölçümlerini kazanmak için, vekil atlama kimlik bilgisi olarak bir GPUStack API anahtarı (arayüzde oluşturun ve değiştirmeden kopyalayın — üretilen anahtar `gpustack_<access_key>_<secret_key>` biçimindedir) sunan bir iş ekleyin:
+   `tunnel` proxy modundaki worker'lara yalnızca sunucunun ileri vekil sunucusu (varsayılan port `30079`) üzerinden erişilebilir ve bu vekil, aktardığı her isteği doğrular. Bu worker'ların ölçümlerini kazanmak için, vekil atlama kimlik bilgisi olarak bir kümenin kayıt belirtecini sunan bir iş ekleyin. Bu belirteç, worker eklerken arayüzde gösterilen komutta yer alır. Gizli tutun, çünkü bu belirteçle kümeye worker da eklenebilir. Arayüzde oluşturulan API anahtarları 401 ile reddedilir. Varsayılan olan gömülü ağ geçidinde bu bağlantı noktası yalnızca sunucu konteynerinin içinden gelen bağlantıları kabul eder:
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -125,6 +125,10 @@ Tempo, saklama süresi dolan blokları düzenli temizlik sırasında siler. Sakl
 Saklanan blokların kaplayacağı alanı hesaplamak için saniyede alınan iz sayısını, iz başına diskteki ortalama blok baytı ve saniye cinsinden saklama süresiyle çarpın. Örnek hesapta saniyede 10 istek, %100 örnekleme, örneklenen istek başına bir iz ve iz başına diskte 1.000 blok baytı varsayın. Bu, günde yaklaşık 864 MB ve yedi günde yaklaşık 6,05 GB blok alanı demektir. Örnek olarak %50 ek alan ayrıldığında toplam yaklaşık 9,1 GB olur. Gerekli birim kapasitesini ve ek alanı belirlemek için temsili bir iş yükünde iz başına blok baytını ve WAL, blok birleştirme ve silinmeyi bekleyen blokların en yüksek alan kullanımını ölçün.
 
 Dağıtım ayrıntılarındaki `Request Tracing` sekmesi ilk sorguda varsayılan olarak son 24 saatten eşleşen en fazla 20 platform isteğini gösterir. Kuruluş sahipleri ve platform yöneticileri, erişebildikleri modellerin izlerini görüntüleyebilir. Zaman aralığını seçin ve örneğe, HTTP durumuna veya minimum istek süresine göre filtreleyin. Belirli bir isteği bulmak için `X-GPUStack-Request-Id` değerinin tamamını yapıştırın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
+
+`GET /v2/models/{id}/request-traces/capabilities` yanıtında hem `tracing_enabled` hem de `trace_query_configured` değeri `true` olmalıdır. İlki `false` ise iz aktarımını, yalnızca ikincisi `false` ise sunucudaki Tempo sorgu istemcisini ve HTTP uç noktasını (`GPUSTACK_TRACE_QUERY_URL` veya Helm'de `tracing.queryURL`) kontrol edin. Tek başına OTLP alıcısı sorguları yanıtlayamaz.
+
+[Enterprise kaynak havuzlarında](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces) `pool.queue_wait` (GPU bekleme), `pool.drain_previous` (önceki isteklerin tamamlanması) ve `pool.model_switch` (sonraki modelin başlatılması) sürelerini karşılaştırın. Geçiş uzuyorsa örnek başlangıç günlüklerini havuzun geçiş geçmişiyle karşılaştırın. İz sorguları yapılandırılmamış olsa da yetkili kullanıcılar geçmişi görebilir.
 
 Aynı filtrelerle sonuç eklemek için **Daha fazla yükle** düğmesini kullanın. Her tıklama tek bir arama yapar. Yoğun zamanlarda bazı istekler örnekleme girmeyebilir. Yedek modele geçildiğinde iki modelin altında da birer kayıt görünebilir. HTTP 200 alındıktan sonra bağlantısı kesilen bir akış hem **2xx** hem de **Bağlantı kesildi** filtresiyle eşleşebilir. Nihai sonucu, yeniden denemeleri ve kaydedilen Router, Prefill ve Decode span'lerini görmek için istek ayrıntılarını açın. Doğrudan örneğe yapılan çağrılar listede gösterilmez.
 
@@ -385,8 +389,9 @@ Bu ölçümler, metrics_config.yaml'da tanımlandığı gibi çeşitli çalışm
 | gpustack:cluster                            | Info  | Küme bilgisi (kimlik, ad, sağlayıcı).                     |
 | gpustack:cluster_status                     | Gauge | Küme durumu (durum etiketiyle).                            |
 | gpustack:model                              | Info  | Model bilgisi (kimlik, ad, çalışma zamanı, kaynak, kategori).      |
-| gpustack:model_desired_instances            | Gauge | İstenilen model örneği sayısı.                            |
-| gpustack:model_running_instances            | Gauge | Çalışan model örneklerinin sayısı.                            |
+| gpustack:model_desired_instances            | Gauge | Tüm rollerin toplam hedef örnek sayısı. Dağıtım durdurulduğunda sıfırdır. |
+| gpustack:model_running_instances            | Gauge | Yönlendiriciler ve mevcut isteklerini tamamlayan örnekler dahil çalışan örnek sayısı. |
+| gpustack:model_unready_instances            | Gauge | Her rol için hesaplanan hazır örnek açığının toplamı. |
 | gpustack:model_instance_status              | Gauge | Her model örneğinin durumu (durum etiketiyle).             |
 | gpustack:model_instance_restart_count       | Gauge | Model örneği yeniden başlatma sayısı.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Unix zaman damgası saniyesi olarak model örneği en son yeniden başlatma süresi. |

@@ -23,6 +23,7 @@ from gpustack.schemas.model_provider import (
     QwenConfig,
 )
 from gpustack.schemas.videos import (
+    VIDEO_JOB_STATUS_DELIVERED,
     VIDEO_JOB_STATUS_EXPIRED,
     VIDEO_JOB_STATUS_FAILED,
     VIDEO_JOB_STATUS_METERED,
@@ -1376,6 +1377,379 @@ async def test_recent_expired_repolling_covers_all_100_expired_jobs_across_batch
 
         assert len(polled_ids) == 100
         assert len(set(polled_ids)) == 100
+
+
+@pytest.mark.asyncio
+async def test_delivered_job_polls_immediately_and_meters_actual_quantities(
+    monkeypatch,
+):
+    """A ``delivered`` job (from /content without prior status poll) bypasses
+    the grace period, polls upstream for actual quantities, and settles accurately
+    (2 clips x 6s instead of requested 4 clips x 10s)."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key="21:inst-9:vid_deliv_actual",
+                    origin_job_id="vid_deliv_actual",
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    requested_count=4,
+                    requested_duration_ms=10000,
+                    created_at=now - timedelta(seconds=2),  # within 60s grace period
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            await session.commit()
+
+        _stub_instances(monkeypatch)
+
+        async def fake_worker(**_kwargs):
+            payload = {
+                "id": "vid_deliv_actual",
+                "status": "completed",
+                "seconds": 6,
+                "data": [{"url": "a.mp4"}, {"url": "b.mp4"}],
+            }
+            return (SimpleNamespace(status=200), json.dumps(payload).encode())
+
+        monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
+
+        reconciler = VideoUsageReconciler(grace_period_seconds=60.0)
+        transitioned = await reconciler.reconcile_instances_once()
+        assert transitioned == 1
+        assert reconciler.expired_count == 0
+        assert len(metrics_collector.gateway_details_buffer) == 1
+        detail = metrics_collector.gateway_details_buffer[0]
+        assert detail.media_count == 2
+        assert detail.output_duration_ms == 12000
+
+        async with session_factory() as session:
+            row = (
+                await session.exec(
+                    sa_select(VideoUsageJob).where(
+                        VideoUsageJob.job_key == "21:inst-9:vid_deliv_actual"
+                    )
+                )
+            ).scalar_one()
+            assert row.status == VIDEO_JOB_STATUS_METERED
+
+
+@pytest.mark.asyncio
+async def test_delivered_job_deleted_before_poll_falls_back_to_requested_params(
+    monkeypatch,
+):
+    """When a client downloads /content and immediately DELETEs the job,
+    confirmed 404 on a ``delivered`` row settles from requested ledger params
+    rather than expiring unmetered."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key="21:inst-9:vid_deliv_404",
+                    origin_job_id="vid_deliv_404",
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    requested_count=2,
+                    requested_duration_ms=5000,
+                    created_at=now - timedelta(seconds=5),
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            await session.commit()
+
+        _stub_instances(monkeypatch)
+
+        async def fake_worker(**_kwargs):
+            return (SimpleNamespace(status=404), b'{"error":"not found"}')
+
+        monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
+
+        reconciler = VideoUsageReconciler(
+            grace_period_seconds=60.0,
+            missing_confirm_count=2,
+            missing_confirm_window_seconds=120.0,
+        )
+        # First 404 waits for confirmation count and window.
+        assert await reconciler.reconcile_instances_once() == 0
+        assert len(metrics_collector.gateway_details_buffer) == 0
+
+        # Simulate confirmation window elapsed, then second 404 confirms gone
+        # -> settles from requested params (2 x 5s).
+        count, first_seen = reconciler._missing_state["21:inst-9:vid_deliv_404"]
+        reconciler._missing_state["21:inst-9:vid_deliv_404"] = (
+            count,
+            first_seen - 121.0,
+        )
+        assert await reconciler.reconcile_instances_once() == 1
+        assert reconciler.expired_count == 0
+        assert len(metrics_collector.gateway_details_buffer) == 1
+        detail = metrics_collector.gateway_details_buffer[0]
+        assert detail.media_count == 2
+        assert detail.output_duration_ms == 10000
+
+        async with session_factory() as session:
+            row = (
+                await session.exec(
+                    sa_select(VideoUsageJob).where(
+                        VideoUsageJob.job_key == "21:inst-9:vid_deliv_404"
+                    )
+                )
+            ).scalar_one()
+            assert row.status == VIDEO_JOB_STATUS_METERED
+
+
+@pytest.mark.asyncio
+async def test_delivered_job_unsupported_provider_and_unpollable_settle_immediately(
+    monkeypatch,
+):
+    """Delivered jobs on unsupported providers (405/501) or missing origin_job_id
+    settle via requested-parameter fallback instead of expiring unmetered."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key="21:p12:vid_deliv_unsup",
+                    origin_job_id="vid_deliv_unsup",
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    model_id=None,
+                    model_instance_id=None,
+                    provider_id=12,
+                    requested_count=1,
+                    requested_duration_ms=8000,
+                    created_at=now - timedelta(seconds=5),
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            session.add(
+                _job(
+                    job_key="21:p12:vid_deliv_unpollable",
+                    origin_job_id=None,
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    model_id=None,
+                    model_instance_id=None,
+                    provider_id=None,
+                    requested_count=3,
+                    requested_duration_ms=4000,
+                    created_at=now - timedelta(seconds=5),
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(
+            VideoUsageReconciler,
+            "_load_providers",
+            staticmethod(
+                lambda _s, pids: _async_return(
+                    {
+                        pid: SimpleNamespace(
+                            id=pid,
+                            config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+                            api_tokens=["sk-ok"],
+                            proxy_url=None,
+                            deleted_at=None,
+                        )
+                        for pid in pids
+                    }
+                )
+            ),
+        )
+
+        async def fake_provider(url, headers, proxy_url=None, timeout=5.0):
+            return (405, b"method not allowed", None)
+
+        monkeypatch.setattr(
+            video_usage_reconciler, "request_provider_video_status", fake_provider
+        )
+
+        reconciler = VideoUsageReconciler(grace_period_seconds=60.0)
+        transitioned = await reconciler.reconcile_providers_once()
+        assert transitioned == 2
+        assert reconciler.expired_count == 0
+        assert len(metrics_collector.gateway_details_buffer) == 2
+        by_req = {d.request_id: d for d in metrics_collector.gateway_details_buffer}
+        assert by_req["req-21:p12:vid_deliv_unsup"].media_count == 1
+        assert by_req["req-21:p12:vid_deliv_unsup"].output_duration_ms == 8000
+        assert by_req["req-21:p12:vid_deliv_unpollable"].media_count == 3
+        assert by_req["req-21:p12:vid_deliv_unpollable"].output_duration_ms == 12000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upstream_status", ["expired", "cancelled"])
+async def test_delivered_job_upstream_expired_or_cancelled_falls_back_not_failed(
+    monkeypatch,
+    upstream_status,
+):
+    """If upstream marks an already-delivered job as expired or cancelled,
+    reconciler settles from requested params instead of writing a failed row."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        job_key = f"21:inst-9:vid_deliv_up_{upstream_status}"
+        origin_id = f"vid_deliv_up_{upstream_status}"
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key=job_key,
+                    origin_job_id=origin_id,
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    requested_count=1,
+                    requested_duration_ms=7000,
+                    created_at=now - timedelta(seconds=5),
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            await session.commit()
+
+        _stub_instances(monkeypatch)
+
+        async def fake_worker(**_kwargs):
+            return (
+                SimpleNamespace(status=200),
+                json.dumps({"id": origin_id, "status": upstream_status}).encode(),
+            )
+
+        monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
+
+        reconciler = VideoUsageReconciler(grace_period_seconds=60.0)
+        assert await reconciler.reconcile_instances_once() == 1
+        assert reconciler.expired_count == 0
+        assert len(metrics_collector.gateway_details_buffer) == 1
+        detail = metrics_collector.gateway_details_buffer[0]
+        assert detail.completed is True
+        assert detail.media_count == 1
+        assert detail.output_duration_ms == 7000
+
+
+@pytest.mark.asyncio
+async def test_delivered_job_upstream_failed_records_failure_not_metered(
+    monkeypatch,
+):
+    """Explicit upstream ``failed`` overrides a ``delivered`` marker so a
+    non-standard 2xx error body on /content is never billed as a completed video."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key="21:inst-9:vid_deliv_failed",
+                    origin_job_id="vid_deliv_failed",
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    requested_count=2,
+                    requested_duration_ms=5000,
+                    created_at=now - timedelta(seconds=5),
+                    updated_at=now - timedelta(seconds=1),
+                )
+            )
+            await session.commit()
+
+        _stub_instances(monkeypatch)
+
+        async def fake_worker(**_kwargs):
+            return (
+                SimpleNamespace(status=200),
+                json.dumps({"id": "vid_deliv_failed", "status": "failed"}).encode(),
+            )
+
+        monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
+
+        reconciler = VideoUsageReconciler(grace_period_seconds=60.0)
+        assert await reconciler.reconcile_instances_once() == 1
+        assert reconciler.expired_count == 0
+        assert len(metrics_collector.gateway_details_buffer) == 1
+        detail = metrics_collector.gateway_details_buffer[0]
+        assert detail.completed is False
+        assert detail.media_count == 0
+        assert detail.output_duration_ms is None
+
+        async with session_factory() as session:
+            row = (
+                await session.exec(
+                    sa_select(VideoUsageJob).where(
+                        VideoUsageJob.job_key == "21:inst-9:vid_deliv_failed"
+                    )
+                )
+            ).scalar_one()
+            assert row.status == VIDEO_JOB_STATUS_FAILED
+
+
+@pytest.mark.asyncio
+async def test_delivered_job_transient_503_on_aged_row_retries_and_meters_actuals(
+    monkeypatch,
+):
+    """A 25-hour-old row that recently transitioned ``expired -> delivered``
+    measures expiry age from ``updated_at``: a single transient 503 leaves it
+    ``delivered`` so the next poll can still meter actual upstream quantities."""
+    async with _in_memory_db(monkeypatch) as session_factory:
+        now = datetime.now(timezone.utc)
+        async with session_factory() as session:
+            session.add(
+                _job(
+                    job_key="21:inst-9:vid_deliv_retry",
+                    origin_job_id="vid_deliv_retry",
+                    status=VIDEO_JOB_STATUS_DELIVERED,
+                    requested_count=4,
+                    requested_duration_ms=10000,
+                    created_at=now - timedelta(hours=25),
+                    updated_at=now - timedelta(seconds=10),
+                )
+            )
+            await session.commit()
+
+        _stub_instances(monkeypatch)
+        calls = 0
+
+        async def fake_worker(**_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return (SimpleNamespace(status=503), b"service unavailable")
+            payload = {
+                "id": "vid_deliv_retry",
+                "status": "completed",
+                "seconds": 6,
+                "data": [{"url": "a.mp4"}, {"url": "b.mp4"}],
+            }
+            return (SimpleNamespace(status=200), json.dumps(payload).encode())
+
+        monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
+
+        reconciler = VideoUsageReconciler(
+            grace_period_seconds=60.0,
+            expiry_seconds=86400.0,
+        )
+        # First cycle hits 503: must NOT lock in requested params (4 clips / 40s).
+        assert await reconciler.reconcile_instances_once() == 0
+        assert len(metrics_collector.gateway_details_buffer) == 0
+
+        async with session_factory() as session:
+            row = (
+                await session.exec(
+                    sa_select(VideoUsageJob).where(
+                        VideoUsageJob.job_key == "21:inst-9:vid_deliv_retry"
+                    )
+                )
+            ).scalar_one()
+            assert row.status == VIDEO_JOB_STATUS_DELIVERED
+
+        # Backoff clears -> second cycle fetches actuals (2 clips / 12s).
+        reconciler._instance_backoff_until.clear()
+        assert await reconciler.reconcile_instances_once() == 1
+        assert len(metrics_collector.gateway_details_buffer) == 1
+        detail = metrics_collector.gateway_details_buffer[0]
+        assert detail.media_count == 2
+        assert detail.output_duration_ms == 12000
+
+        async with session_factory() as session:
+            row = (
+                await session.exec(
+                    sa_select(VideoUsageJob).where(
+                        VideoUsageJob.job_key == "21:inst-9:vid_deliv_retry"
+                    )
+                )
+            ).scalar_one()
+            assert row.status == VIDEO_JOB_STATUS_METERED
 
 
 async def _async_return(value):

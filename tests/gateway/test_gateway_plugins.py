@@ -20,6 +20,7 @@ from gpustack.gateway.plugins import (
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
@@ -38,6 +39,7 @@ from gpustack.gateway import (
     transformer_plugin,
 )
 from gpustack.gateway.ext_auth import ext_auth_override
+from gpustack.routes.plugins.lb.gateway import LB_FINISHER_PHASE, LB_FINISHER_PRIORITY
 from gpustack.gateway.utils import (
     async_video_regexes,
     fallback_ingress_name,
@@ -453,12 +455,29 @@ class TestTransformerPlugin:
             for header in rule["headers"]
         }
         assert {
+            GATEWAY_API_KEY_ID_HEADER,
             GATEWAY_AUTH_TOKEN_HEADER,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
             GATEWAY_REQUEST_PRIORITY_HEADER,
             GATEWAY_HOP_HEADER,
         } <= removed
+
+    def test_strips_a_client_supplied_key_id_at_810(self):
+        """The key id is the server's to publish on ``/token-auth`` and the
+        token-usage plugin's to copy onto its usage report. A client copy
+        would name any key on a report path, so it goes before ext-auth runs,
+        at the same priority as every other gateway-only header."""
+        spec = self._rules()
+        removed = {
+            header["key"]
+            for rule in spec.defaultConfig["reqRules"]
+            if rule["operate"] == "remove"
+            for header in rule["headers"]
+        }
+
+        assert GATEWAY_API_KEY_ID_HEADER in removed
+        assert spec.priority == 810
 
     @pytest.mark.parametrize(
         ("gateway_mode", "namespace", "gateway_namespace", "expected_ingress"),
@@ -801,6 +820,18 @@ class TestGenericProxyRouterVideo:
         assert result.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
             model_route_ingress_prefix
         ]
+
+
+def test_a_refusal_for_a_path_or_a_key_ends_before_requests_are_counted():
+    # gpustack-lb counts what it refuses as load of the deployment. Requests
+    # that more replicas would not have served must not get that far.
+    cfg = make_cfg("http://127.0.0.1:30080")
+    cfg.gateway_upstream_server_address = "127.0.0.1:30080"
+    cfg.service_discovery_name = "server"
+    for plugin in (generic_proxy_router_plugin, ext_auth_plugin):
+        spec = plugin(cfg=cfg)[1]
+        assert spec.phase == LB_FINISHER_PHASE
+        assert spec.priority > LB_FINISHER_PRIORITY
 
 
 class TestGenericProxyRouterOverride:

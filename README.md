@@ -104,9 +104,9 @@ sudo docker run -d --name gpustack \
 ```
 
 <details>
-<summary>Alternative: Use Quay Container Registry Mirror</summary>
+<summary>Install from a Quay mirror</summary>
 
-If you cannot pull images from `Docker Hub` or the download is very slow, you can use our `Quay.io` mirror by pointing your registry to `quay.io`:
+If Docker Hub is slow or unavailable in mainland China, you can pull the server image through [Nanjing University's Quay mirror](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm).
 
 ```bash
 sudo docker run -d --name gpustack \
@@ -114,8 +114,8 @@ sudo docker run -d --name gpustack \
     --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
-    quay.io/gpustack/gpustack \
-    --system-default-container-registry quay.io
+    quay.nju.edu.cn/gpustack/gpustack \
+    --system-default-container-registry quay.nju.edu.cn
 ```
 </details>
 

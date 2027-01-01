@@ -37,6 +37,7 @@ Notes:
 - Weights and policies are mutually exclusive: every target must carry a weight, or none of them may. A mixed configuration makes the route unavailable — set every target weight to greater than 0, or all to 0.
 - Fallback targets never count as candidates; their weight is ignored by the mode derivation.
 - The mode describes the configuration's shape, not live instance health — an all-weighted route stays `Target Weight` while its instances are down.
+- On weighted routes with `gpustack-higress-plugins >= v0.6.0`, when a target reaches `max_running_requests`, excess requests overflow to a peer target with headroom instead of being rejected immediately.
 
 ### Policy Plugins
 
@@ -90,7 +91,7 @@ Names are resolved when the route is rendered: a target listing a name the route
 
 When a dispatch fails with a retryable status, the request re-enters the route so the LB plugin can move it to a different candidate. Two budgets bound this, one per tier:
 
-- `plugins.lb.max_reselections`: how many times the request may be moved to another **main-tier** candidate. Unset means the adaptive default: on a route **without** a fallback tier, the main pool is drained on retryable failures — one re-selection per cluster, so a transient failure (a scale-up that registered an instance before its cluster is live, an endpoint dying mid-rollout) is absorbed by a healthy peer instead of surfacing the 503 to the client; on a route **with** a fallback tier, unset means 0: the first failure goes straight to the tier, which is what configuring it asks for.
+- `plugins.lb.max_reselections`: how many times the request may be moved to another **main-tier** candidate. Unset allows one dispatch per distinct main-tier cluster, with up to 100 re-selections, when every candidate is managed by GPUStack and the route has no fallback tier. If the route has a fallback tier or an external provider candidate, the default is 0.
 - `plugins.lb.fallback_max_reselections`: how many times it may be moved to another **fallback-tier** candidate after the first one. Unset renders 0: the fallback tier's first target is the whole attempt.
 
 They count re-selections, not retries: a cluster is never dispatched twice, so a pool of three clusters stops at three attempts whatever the budget. An explicit `max_reselections: 0` closes main-tier re-selection even on a route without a fallback tier — the first failure reaches the client (or the fallback tier). The two budgets are counted independently -- spending the main budget never decides whether a fallback target is reached. When both are spent the LB plugin answers with its `no_candidate` 503 on the spot, without further redirects.

@@ -132,6 +132,7 @@ GPUStack 支持通过多种环境变量进行配置。
 
 | 变量                                           | 说明                                                                                                                                                                                                                | 默认值   | 适用对象 |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_UPSTREAM_SERVER_ADDRESS` | 外部网关访问 GPUStack Server 时使用的地址，与 [`--gateway-upstream-server-address`](cli-reference/start.md) 相同。使用 `--gateway-mode=external` 运行多个 Server 时需要设置。 | （空） | Server |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | GPUStack Server 检查内置网关监听端口的间隔，单位为秒。                                                                                                                                        | `2`       | Server     |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | GPUStack Server 检查内置网关监听端口的重试次数。                                                                                                                                                | `300`     | Server     |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | Server 根据数据库重新计算网关本地认证 API key 的频率。绕过 ORM 的删除不会发出事件，因此在公共路由上，此值表示这类已删除 key 最长可能继续生效的时间。 | `30`      | Server     |
@@ -139,6 +140,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_GATEWAY_AUTH_MAX_CR_BYTES`               | Server 写入网关认证插件的 key 表和公共路由规则的字节预算。应低于 etcd 约 1.5 MiB 的对象上限；超出预算的 key 会在每次请求时通过 Server 认证。                | `1100000` | Server     |
 | `GPUSTACK_GATEWAY_TLS_MIN_PROTOCOL_VERSION`        | 网关 HTTPS 监听器接受的最低 TLS 协议版本。可选值为 `TLSv1.0`、`TLSv1.1`、`TLSv1.2`、`TLSv1.3`，其他值会在启动时被拒绝。为空时，Higress 使用默认值，接受 TLS 1.0 和 1.1。在 `incluster` 模式下忽略此设置，详见下文。 | (empty)   | Server     |
 | `GPUSTACK_GATEWAY_TLS_MAX_PROTOCOL_VERSION`        | 上述监听器接受的最高 TLS 协议版本。可选值和适用范围相同，通常无需设置。                                                                                                                                         | (empty)   | Server     |
+| `GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD`  | 传递给内置 Higress Pilot 的默认上游断路器上限（`DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD`，控制 `max_connections`、`max_pending_requests`、`max_requests`）。从 Higress 默认值 `10000` 提高，避免超过 2,000 个 Worker（每个 Worker 维持 5 条长连接 watch）时触发 `503 upstream_cx_overflow`。下限为 `>= 1024`。在 `incluster` 模式下请改用 Helm 的 `higress-core.global.defaultUpstreamConcurrencyThreshold`。 | `100000`  | Server     |
 
 TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的 Ingress，GPUStack 为 LLM 路由生成的每个 Ingress 都从中复制版本上下限。
 在 `incluster` 模式下，该 Ingress 由 Helm chart 管理，应在 chart 中设置 `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion`。
@@ -261,6 +263,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_SCHEDULER_PAIRING_AFFINITY_MAX_SCORE`      | 为分离式部署组中的某个角色扩容时，候选 Worker 上每个相反角色成员可贡献的最高分，用于使 KV 传输保持在同一宿主机内。此值是**下限**，并非最终使用的权重：调度器取此值与评分链中其他评分器分数上限之和加一的较大者，确保无论启用哪些评分器，都遵循“相反角色成员越多越优先，容量用于打破平局”。`0` 作为关闭开关，不会被提高到下限。 | `200`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE`    | 缩减组内某个角色时，同一 Worker 上相反角色成员对该成员保留分数的最大贡献。在所有多余成员都健康、且状态和卸载分数相同的常见情形下，它决定移除对象。应保持**低于 50**，即状态评分器在“启动中”与“运行中”之间的分差；达到或超过该值时，周围有其他成员的启动中成员可能排在独处的健康成员之前，调度器将无法优先删除已异常的成员。`0` 表示仅根据状态和放置分数选择移除对象。 | `20`    | Server     |
 | `GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS`            | 缩容的组成员从路由器注册表移除后继续运行的时长。此值不是进程退出宽限时间，而是供仍从该成员获取 KV cache 的解码任务完成的时间；引擎自身无法等待这些任务。`0` 表示立即删除，无角色部署始终采用立即删除。 | `60`    | Server     |
+| `GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS`           | 静态 PD 路由器的接替者最多可用多长时间启动，超过后放弃并稍后重试（最小 `30`）。适用于允许自动扩缩替换路由器的部署。在此之前由原路由器继续服务，准备退出的 Prefill 或 Decode 成员也会等待接替者。默认值为首次拉取镜像留出了时间。为其他部署预留的 GPU 只保留几分钟，因此在没有路由器镜像的节点上，预留可能先失效，这些成员随后继续提供服务。 | `600`   | Server     |
 | `GPUSTACK_SCHEDULER_GATHER_BLOCKED_DWELL_SECONDS`    | `MustGather` 组成员等待放置多久后，部署才报告 `gather_blocked_scale_out`。超过此时间不会使任何内容过期；它仅用于区分“调度器尚未执行”和“调度器已执行，但聚集域内没有可放置的位置”。每次扩容都会经历前一阶段，若不设置等待时间，所有扩容都会显示此标记。`0` 表示只要存在尚未放置的成员，就立即报告拒绝。 | `120`   | Server     |
 
 ### GPU 实例配置 { #gpu-instance-configuration }
@@ -279,9 +282,10 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Worker 心跳间隔，单位为秒。                                                                                           | `30`    | Worker         |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Worker 状态同步间隔，单位为秒。                                                                              | `30`    | Worker         |
 | `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Worker 启动时读取此变量，用来指定内置 vLLM NIXL 和 SGLang NIXL 部署的 KV 传输接口。示例包括 Linux 接口 `ens5f0`、RDMA HCA 端口 `mlx5_2:1`，以及以逗号分隔的设备列表 `ens5f0,ens6f0`。参见 [KV 传输接口](user-guide/pd-disaggregation.md#the-kv-transfer-interface)。 | (empty) | Worker         |
-| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker 不可达检测模式。可选值：`auto`、`enabled`、`disabled`。`auto` 在 Worker 数量 > 50 时禁用检测。            | `auto`  | Server         |
+| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker 不可达检测模式。可选值：`auto`、`enabled`、`disabled`。`auto` 在 Worker 数量 > 50 时停止检测，但仍会检测已标记为不可达的 Worker，以便其恢复。            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker 心跳宽限期，单位为秒。                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | 模型实例重新调度宽限期，单位为秒。                                                                              | `300`   | Server         |
+| `GPUSTACK_SLEEP_HOLD_DELAY_SECONDS`                              | 资源池中即将休眠的引擎在撤下后继续响应请求的时长，单位为秒。网关约在一秒内感知撤下，在此之前仍会把请求发给该引擎。模型之间的切换会相应变长。设为 `0` 可关闭等待：切换更快，但请求可能收到 HTTP 503。MySQL 和 OceanBase 只保存整秒，等待时间最多可能再多一秒。 | `1.5`   | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_MAX_SIZE`                       | 模型评估缓存的最大容量。                                                                                         | `1000`  | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_TTL`                            | 模型评估缓存 TTL，单位为秒。                                                                                       | `3600`  | Server         |
 | `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`           | Worker 孤立工作负载清理宽限期，单位为秒。                                                                         | `300`   | Worker         |
@@ -312,7 +316,9 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | 禁用自动推理服务命令脚本。设为 `1` 或 `true` 时，不执行负责软件包安装及其他准备任务的脚本。                                                                                                                                                         | `0`     | 模型          |
 | `PYPI_PACKAGES_INSTALL`                                   | 在模型推理或基准测试容器启动前安装的额外 PyPI 包。多个包以空格分隔。可用时脚本使用 `uv pip install`，否则使用 `pip install`。用于基准测试时，可通过基准测试的 `env` 字段配置（例如升级 `transformers` 或安装分词器依赖）。 | (empty) | 模型 & 基准测试 |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | 用户声明的模型 RAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                         | (empty) | 模型          |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | 为不加载模型权重的独立服务启用无加速器调度（接受 `true`、`1`、`yes` 或 `on`，不区分大小写）。参见[非模型工作负载](#non-model-workloads)。 | `false` | 模型 |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | 非模型工作负载的可选 CPU 核数，必须为有限的正数。用于容器资源配置，不参与 GPUStack 的调度容量计算。 | (empty) | 模型 |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | 用户声明的 RAM 需求（单位为字节），供调度器进行容量规划。设置 `GPUSTACK_NON_MODEL_WORKLOAD=true` 时，覆盖默认的 2 GiB 调度预留和容器内存限制；必须为不小于 64 MiB（67108864 字节）的整数。 | (empty) | 模型 |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置会跳过早期卡型检查，且仅在未设置校验策略时跳过 P/D 配对检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 之后新增。设为 `1`，可在新版 vLLM MP 部署中保留通过多个独立部署手动部署 DP 的方式。 | `0` | 模型 |
@@ -345,6 +351,55 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 - 安装 `PYPI_PACKAGES_INSTALL` 指定的额外 PyPI 包
 - 同时支持使用 `uv pip` 和 `pip` 安装软件包
 - 通过 `PIP_INDEX_URL` 和 `PIP_EXTRA_INDEX_URL` 处理自定义 PyPI 索引
+
+#### 非模型工作负载 { #non-model-workloads }
+
+对于不加载模型权重的独立服务（例如 Dynamo frontend），在部署的环境变量中设置
+`GPUSTACK_NON_MODEL_WORKLOAD=true`：
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+此模式跳过模型架构和基于权重的资源评估。GPUStack 不分配 GPU、不预留显存。
+文件来源检查、下载和挂载仍然生效，服务可以继续使用 tokenizer 文件。该开关独立于
+后端版本的推理框架，不改变普通 CPU 模型推理行为。
+
+滚动升级期间，Worker 必须明确上报支持非模型工作负载的 CPU 和内存配置，才会参与此类工作负载的调度。
+如果没有符合条件的 Worker，实例会保持待调度状态，直到有兼容的 Worker 可用。
+
+调度器为所有独立部署（包括非 Custom 后端）记录资源要求（包括 GPU 类型选择），
+实例此后每次启动都使用记录的分配结果。修改该开关、CPU/RAM 声明或 GPU 类型选择不会改变现有分配。
+将非 Custom 后端切换为 Custom 后，同一实例原地重启时也沿用记录的资源配置。
+新的资源配置在实例重新调度或新建实例时生效。
+非模型工作负载的容器内存上限使用调度时记录的 RAM 分配值。
+这只保证资源配置一致性，不会冻结镜像、命令及其他后端配置。
+没有记录的旧实例继续沿用兼容行为，GPUStack 不会根据当前部署配置补造资源记录；
+需要重新调度后才能获得同样的资源保证。
+
+对于非模型工作负载，调度器默认预留 2 GiB RAM，容器的内存硬上限也是 2 GiB。显式设置
+`GPUSTACK_MODEL_RAM_CLAIM` 会覆盖这两个值。仅在设置 `GPUSTACK_MODEL_CPU_CLAIM`
+时声明 CPU 资源。
+创建或更新部署时会拒绝非法的资源声明。
+
+对于显式声明的 CPU，Docker 使用 CPU shares（相对权重），Kubernetes 则设置相同的 CPU
+requests 和 limits（硬上限）。两种运行时都会执行内存限制；Docker
+还会将内存上限与内存加 swap 上限设为相同的值，从而禁止额外使用 swap。
+Kubernetes 的内存 requests 和 limits 相等，默认均为 2 GiB。未声明 CPU 时，Pod 的
+QoS 等级为 Burstable。声明 CPU 后，Pod 的 QoS 等级还取决于其他容器的资源设置，
+参见 [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/)。
+
+非模型模式仅支持使用自定义后端版本，或直接指定镜像和命令的 **Custom** 后端的独立部署。
+启用时拒绝手动指定
+`gpu_selector.gpu_ids`、显式设置 `gpu_selector.gpus_per_replica`、`gpu_type_selector`、
+`GPUSTACK_MODEL_VRAM_CLAIM`、`distributed_inference_across_workers=true`，
+以及原生多角色/PD 部署；使用这些配置时
+需关闭该开关。容器权限和环境变量沿用 Custom 后端的常规处理方式。请自行配置镜像和
+应用以 CPU 方式运行：容器仍可能访问 GPU 设备，Docker 镜像继承部署模式也可能继承
+worker 的设备请求。
 
 ## GPUStack Runtime 环境变量 { #gpustack-runtime-environment-variables }
 

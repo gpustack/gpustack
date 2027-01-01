@@ -1499,6 +1499,106 @@ async def test_legacy_runtime_report_is_local_and_generation_fenced(
 
 
 @pytest.mark.asyncio
+async def test_legacy_primary_report_preserves_resource_snapshot(report_api):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    _legacy_report_instance(api)
+    selector = GPUTypeSelector(type="a100-slice")
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={0: 8192}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            "/model-instances/7/workload-report",
+            json={
+                "restart_count": 0,
+                "gpu_indexes": [3],
+                "computed_resource_claim": {"vram": {"3": 8192}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    claim = ComputedResourceClaim.model_validate(
+        response.json()["computed_resource_claim"]
+    )
+    assert claim == ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={3: 8192}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'state,expected',
+    [('unreachable', 'running'), ('error', 'error'), ('starting', 'starting')],
+)
+async def test_a_draining_replica_is_reachable_again_with_its_worker(
+    report_api, state, expected
+):
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.instance.state = ModelInstanceStateEnum(state)
+    api.instance.state_message = 'as it was'
+    report = ModelInstanceUpdate(**api.instance.model_dump())
+    report.state = ModelInstanceStateEnum.RUNNING
+    report.state_message = ''
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put(
+            '/model-instances/7', json=report.model_dump(mode='json')
+        )
+    assert response.status_code == 200, response.text
+    assert api.instance.state == expected
+    assert api.instance.state_message == ('' if expected == 'running' else 'as it was')
+    assert api.instance.draining_since is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['unreachable', 'running', 'starting'])
+@pytest.mark.parametrize('stored,reported', [(True, False), (False, True)])
+@pytest.mark.parametrize('principal', ['worker', 'admin'])
+async def test_an_old_snapshot_changes_nothing_about_a_drain(
+    report_api, monkeypatch, state, stored, reported, principal
+):
+    api = report_api
+    if principal == 'admin':
+        api.ctx.user = SimpleNamespace(id=1, kind='user', worker=None)
+        api.ctx.is_platform_admin = True
+        monkeypatch.setattr(
+            routes.Worker,
+            "all_by_fields",
+            AsyncMock(
+                return_value=[
+                    SimpleNamespace(
+                        id=api.instance.worker_id,
+                        name="worker-1",
+                        ip="10.0.0.1",
+                        advertise_address=None,
+                        ifname="eth0",
+                    )
+                ]
+            ),
+        )
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum(state)
+    since = datetime.now(timezone.utc)
+    api.instance.draining_since = since if stored else None
+    payload = api.instance.model_dump(mode='json')
+    payload.update(
+        state='running', draining_since=since.isoformat() if reported else None
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.draining_since == (since if stored else None)
+
+
+@pytest.mark.asyncio
 async def test_legacy_metadata_snapshot_cannot_clear_runtime_failure(report_api):
     api = report_api
     _legacy_report_instance(api)
@@ -2526,6 +2626,88 @@ async def test_guarded_legacy_stop_report_is_narrow_and_fenced(report_api, failu
         assert api.instance.distributed_servers.legacy_stop.confirmed_worker_ids == [1]
     else:
         api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'sent, noted',
+    [
+        ('budget web', 'Eviction refused: budget web'),
+        ('Eviction refused: budget web', 'Eviction refused: budget web'),
+        ('GPU memory not released: GPU 0', 'GPU memory not released: GPU 0'),
+    ],
+)
+async def test_why_a_replica_stays_is_noted_and_confirms_nothing(
+    report_api, sent, noted
+):
+    from uuid import uuid4
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    api = report_api
+    guard = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=0,
+        worker_ids=[1, 2],
+        worker_principal_ids={1: 10, 2: 20},
+    )
+    api.instance.distributed_servers.workloads = None
+    api.instance.distributed_servers.orchestration_mode = "legacy"
+    api.instance.distributed_servers.legacy_stop = guard
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.session.get.side_effect = None
+    api.session.get.return_value = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=10,
+        deleted_at=None,
+        state='ready',
+        unreachable=False,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.post(
+            '/model-instances/7/stop-confirmation',
+            json={'token': str(guard.token), 'restart_count': 0, 'refused': sent},
+        )
+    assert response.status_code == 200, response.text
+    assert api.instance.state_message == noted
+    assert api.instance.distributed_servers.legacy_stop.confirmed_worker_ids == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'told, message, noted',
+    [
+        (True, 'Eviction refused: budget web', True),
+        (True, 'GPU memory not released: GPU 0', True),
+        (True, 'anything else', False),
+        (False, 'Eviction refused: budget web', False),
+    ],
+)
+async def test_a_leaving_managed_replica_only_takes_the_message_of_a_refusal(
+    report_api, told, message, noted
+):
+    api = report_api
+    assert (await put(api)).status_code == 200
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.instance.distributed_servers.stop_requested = told
+    api.instance.state_message = 'before'
+    response = await put(
+        api, api.instance.distributed_servers.workloads, state_message=message
+    )
+    assert response.status_code == 200, response.text
+    assert api.instance.state_message == (message if noted else 'before')
+
+
+def test_a_snapshot_cannot_change_the_epoch_of_a_stop():
+    instance = new_model_instance(7, "instance", 1, worker_id=1)
+    instance.distributed_servers = DistributedServers()
+    instance.source, instance.local_path = SourceEnum.LOCAL_PATH, "/model"
+    update = routes.ModelInstanceUpdate(**instance.model_dump())
+    update.distributed_servers.stop_epoch = 99
+    routes._preserve_managed_fields(instance, update)
+    assert update.distributed_servers.stop_epoch is None
 
 
 @pytest.mark.asyncio
@@ -4739,6 +4921,84 @@ async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_inst
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, snapshot, reported",
+    [
+        (PrincipalType.SYSTEM, {"non_model_workload": True, "cpu": 1.5}, {"ram": 2048}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, {"ram": 1}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, None),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False, "gpu_type_selector": {"type": "a100-slice"}},
+            {"ram": 2048},
+        ),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False},
+            {"ram": 2048, "gpu_type_selector": {"type": "a100-slice"}},
+        ),
+        (PrincipalType.USER, {}, {"ram": 2048, "non_model_workload": True, "cpu": 2}),
+    ],
+)
+async def test_status_put_preserves_resource_snapshot(
+    report_api, monkeypatch, kind, snapshot, reported
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.ctx.user.kind = kind
+    api.instance.distributed_servers = None
+    api.instance.computed_resource_claim = ComputedResourceClaim(ram=2048, **snapshot)
+    worker = SimpleNamespace(
+        id=api.instance.worker_id,
+        name="worker-1",
+        ip="10.0.0.1",
+        advertise_address=None,
+        ifname="eth0",
+    )
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
+    payload = api.instance.model_dump(mode="json")
+    payload.update(state="starting", computed_resource_claim=reported)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=2048, **snapshot
+    )
+
+
+@pytest.mark.asyncio
+async def test_managed_snapshot_preserves_placement_fields_from_older_worker(
+    report_api,
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    stored = ComputedResourceClaim(
+        ram=2048,
+        vram={0: 8192},
+        non_model_workload=False,
+        gpu_type_selector={"type": "a100-slice"},
+    )
+    api.instance.computed_resource_claim = stored
+    payload = api.instance.model_dump(mode="json")
+    payload["computed_resource_claim"] = {"ram": 2048, "vram": {"0": 8192}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.computed_resource_claim == stored
+
+
+@pytest.mark.asyncio
 async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_api):
     from gpustack.schemas.models import ComputedResourceClaim
 
@@ -4819,6 +5079,50 @@ async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_
     assert sub.gpu_indexes == [0, 1]
     assert sub.computed_resource_claim == ComputedResourceClaim(
         ram=2048, vram={0: 1024, 1: 1024}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, reported, kept",
+    [
+        (True, False, False),
+        # A report from before that.
+        (False, True, False),
+        (True, None, True),
+        (None, False, None),
+    ],
+)
+async def test_a_worker_only_changes_of_a_claim_that_it_starts_without_sleep(
+    report_api, stored, reported, kept
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.gpu_type, api.instance.gpu_indexes = "cann", [0]
+    claim = ComputedResourceClaim(
+        ram=4096, vram={0: 2048}, gpu_uuids={0: "GPU-a"}, pool_sleep=stored
+    )
+    api.instance.computed_resource_claim = claim
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="scheduled",
+        restart_count=(api.instance.restart_count or 0) + 1,
+        computed_resource_claim={
+            "ram": 1,
+            "vram": {"0": 1},
+            "gpu_uuids": {"0": "GPU-b"},
+            "pool_sleep": reported,
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.computed_resource_claim == claim.model_copy(
+        update={"pool_sleep": kept}
     )
 
 
@@ -5145,8 +5449,9 @@ async def test_active_worker_snapshot_clears_stale_subordinates_when_single_work
 @pytest.mark.parametrize(
     "shape", ["per_card", "collapsed_with_devices", "collapsed_missing_device"]
 )
+@pytest.mark.parametrize("placement", ["legacy", "selector_removed", "selector_added"])
 async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
-    report_api, monkeypatch, shape
+    report_api, monkeypatch, shape, placement
 ):
     from gpustack.policies.resource_view import ResourceView
     from gpustack.scheduler import scheduler
@@ -5210,8 +5515,14 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     api.instance.gpu_type = "cuda"
     api.instance.gpu_indexes = None
     api.instance.gpu_addresses = None
+    selector = model.gpu_type_selector if placement == "selector_removed" else None
+    if placement == "selector_removed":
+        model.gpu_type_selector = None
+    mode = None if placement == "legacy" else False
     api.instance.computed_resource_claim = ComputedResourceClaim(
-        vram={0: per_card, 1: per_card}
+        vram={0: per_card, 1: per_card},
+        non_model_workload=mode,
+        gpu_type_selector=selector,
     )
 
     payload = api.instance.model_dump(mode="json")
@@ -5223,6 +5534,8 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     else:
         payload["gpu_indexes"] = [3]
         payload["computed_resource_claim"] = {"vram": {"3": per_card * 2}}
+    if placement == "selector_added":
+        payload["computed_resource_claim"]["non_model_workload"] = False
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -5230,7 +5543,9 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
         response = await client.put("/model-instances/7", json=payload)
 
     assert response.status_code == 200, response.text
-    if shape == "collapsed_missing_device":
+    assert api.instance.computed_resource_claim.non_model_workload is mode
+    assert api.instance.computed_resource_claim.gpu_type_selector == selector
+    if shape == "collapsed_missing_device" or placement == "selector_added":
         assert api.instance.gpu_addresses is None
         assert api.instance.gpu_indexes is None
         assert api.instance.computed_resource_claim.vram == {0: per_card, 1: per_card}
