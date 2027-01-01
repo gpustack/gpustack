@@ -451,7 +451,7 @@ class Scheduler:
     ):
         """Serialize PD members' shared model metadata reads and writes."""
         options = {"taking_over": True} if taking_over else {}
-        if instance.role not in EPD_ENGINE_ROLES:
+        if getattr(instance, "role", None) not in EPD_ENGINE_ROLES:
             await self._evaluate_instance(instance, retry_now, **options)
             return
         lock = self._evaluation_locks.get(instance.model_id)
@@ -2473,23 +2473,25 @@ async def _fail_forming_group(
     all_workers: List[Worker],
     messages: List[str],
 ) -> None:
-    """Reset retryable unplaced forming-group GPU members with the group refusal."""
+    """Reset the retryable trigger and unplaced forming-group GPU siblings."""
     joined = _join_messages(messages)
     failure_message = "The group could not be placed.\nDetails:\n" + joined
-    retryable_states = (
+    sibling_retryable_states = (
         ModelInstanceStateEnum.PENDING,
         ModelInstanceStateEnum.ANALYZING,
+    )
+    trigger_retryable_states = (
+        *sibling_retryable_states,
         ModelInstanceStateEnum.SCHEDULED,
     )
     targets = [
         row
         for row in group_instances
-        if row.state in retryable_states
-        and (
-            row.id == model_instance.id
-            or (
-                row.worker_id is None and not role_takes_no_accelerator(model, row.role)
-            )
+        if (row.id == model_instance.id and row.state in trigger_retryable_states)
+        or (
+            row.worker_id is None
+            and row.state in sibling_retryable_states
+            and not role_takes_no_accelerator(model, getattr(row, "role", None))
         )
     ]
     failed: List[ModelInstance] = []

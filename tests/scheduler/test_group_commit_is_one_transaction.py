@@ -1219,3 +1219,69 @@ async def test_fail_forming_group_preserves_non_retryable_siblings(
         service.batch_update.assert_not_awaited()
         session.rollback.assert_awaited_once()
         assert [row.state for row in rows] == [ModelInstanceStateEnum.ERROR] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_id,state",
+    [
+        (None, ModelInstanceStateEnum.SCHEDULED),
+        (7, ModelInstanceStateEnum.ANALYZING),
+    ],
+)
+async def test_fail_forming_group_preserves_placed_or_scheduled_sibling(
+    worker_id, state
+):
+    from gpustack.scheduler.scheduler import _fail_forming_group
+
+    model = _model()
+    model.roles = [
+        RoleSpec(name="encoder", replicas=1),
+        RoleSpec(name="prefill", replicas=1),
+        RoleSpec(name="decode", replicas=1),
+    ]
+    encoder = _instance().model_copy(
+        update={
+            "id": 1,
+            "name": "llm-encoder-0",
+            "group_id": "g1",
+            "role": "encoder",
+            "state": ModelInstanceStateEnum.ANALYZING,
+            "state_message": "Evaluating resource requirements",
+        }
+    )
+    prefill = encoder.model_copy(
+        update={
+            "id": 2,
+            "name": "llm-prefill-0",
+            "role": "prefill",
+            "worker_id": worker_id,
+            "state": state,
+            "state_message": "Kept",
+        }
+    )
+    decode = encoder.model_copy(
+        update={
+            "id": 3,
+            "name": "llm-decode-0",
+            "role": "decode",
+            "state": ModelInstanceStateEnum.PENDING,
+            "state_message": "Waiting",
+        }
+    )
+    rows = [encoder, prefill, decode]
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    session = SimpleNamespace(rollback=AsyncMock())
+    with patch(
+        "gpustack.scheduler.scheduler.ModelInstanceService", return_value=service
+    ):
+        await _fail_forming_group(session, model, encoder, rows, [], ["no capacity"])
+
+    service.batch_update.assert_awaited_once_with([encoder, decode])
+    service.update.assert_not_awaited()
+    session.rollback.assert_not_awaited()
+    assert encoder.state == ModelInstanceStateEnum.PENDING
+    assert decode.state == ModelInstanceStateEnum.PENDING
+    assert prefill.state == state
+    assert prefill.worker_id == worker_id
+    assert prefill.state_message == "Kept"

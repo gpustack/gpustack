@@ -264,9 +264,87 @@ async def test_estimate_model_vram_encoder_uses_safetensors_headers():
             1.8,
             2.3,
         ),
+        (
+            SimpleNamespace(
+                audio_config=SimpleNamespace(
+                    encoder_layers=32,
+                    d_model=1280,
+                    encoder_ffn_dim=5120,
+                    num_mel_bins=128,
+                    output_dim=4096,
+                    torch_dtype="bfloat16",
+                ),
+            ),
+            1.7,
+            2.2,
+        ),
+        (
+            SimpleNamespace(
+                thinker_config=SimpleNamespace(
+                    vision_config=SimpleNamespace(
+                        depth=32,
+                        hidden_size=1280,
+                        intermediate_size=3420,
+                        hidden_act="silu",
+                        patch_size=14,
+                        temporal_patch_size=2,
+                        spatial_merge_size=2,
+                        out_hidden_size=3584,
+                    ),
+                    audio_config=SimpleNamespace(
+                        encoder_layers=32,
+                        d_model=1280,
+                        encoder_ffn_dim=5120,
+                        num_mel_bins=128,
+                        output_dim=4096,
+                        torch_dtype="bfloat16",
+                    ),
+                ),
+                torch_dtype="bfloat16",
+            ),
+            3.2,
+            4.2,
+        ),
+        (
+            SimpleNamespace(
+                vision_config=SimpleNamespace(
+                    depth=32,
+                    hidden_size=1280,
+                    intermediate_size=3420,
+                    hidden_act="silu",
+                    patch_size=14,
+                    temporal_patch_size=2,
+                    spatial_merge_size=2,
+                    out_hidden_size=3584,
+                ),
+                audio_config=SimpleNamespace(
+                    encoder_layers=32,
+                    d_model=1280,
+                    encoder_ffn_dim=-5120,
+                    num_mel_bins=-128,
+                    output_dim=-4096,
+                    torch_dtype="bfloat16",
+                ),
+                torch_dtype="bfloat16",
+            ),
+            3.2,
+            4.2,
+        ),
+        (
+            SimpleNamespace(
+                audio_tower_config=SimpleNamespace(
+                    encoder_layers=12,
+                    d_model=768,
+                    encoder_ffn_dim=3072,
+                    torch_dtype="float32",
+                ),
+            ),
+            0.8,
+            1.1,
+        ),
     ],
 )
-async def test_estimate_model_vram_encoder_falls_back_to_vision_config(
+async def test_estimate_model_vram_encoder_falls_back_to_config(
     config, min_gib, max_gib
 ):
     model = _vl_model(backend_parameters=["--encoder-only"])

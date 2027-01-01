@@ -588,7 +588,7 @@ def _dtype_element_bytes(dtype_value: Any) -> float:
     return 2.0
 
 
-def _estimate_encoder_weight_size_from_config(pretrained_config: Any) -> int:
+def _estimate_vision_encoder_weight_size_from_config(pretrained_config: Any) -> int:
     vision_config = _get_config_value(pretrained_config, "vision_config")
     if not vision_config:
         thinker_config = _get_config_value(pretrained_config, "thinker_config")
@@ -656,6 +656,81 @@ def _estimate_encoder_weight_size_from_config(pretrained_config: Any) -> int:
     return int(
         (block_params + patch_params + projector_params) * _dtype_element_bytes(dtype)
     )
+
+
+def _positive_config_int(config: Any, *keys: str) -> Optional[int]:
+    for key in keys:
+        value = _get_config_int(config, key)
+        if value is not None and value > 0:
+            return value
+    return None
+
+
+def _estimate_audio_encoder_weight_size_from_config(pretrained_config: Any) -> int:
+    thinker_config = _get_config_value(pretrained_config, "thinker_config")
+    audio_config = (
+        _get_config_value(pretrained_config, "audio_config")
+        or _get_config_value(pretrained_config, "audio_tower_config")
+        or _get_config_value(thinker_config, "audio_config")
+        or _get_config_value(thinker_config, "audio_tower_config")
+    )
+    if not audio_config:
+        return 0
+
+    layers = _positive_config_int(
+        audio_config, "encoder_layers", "num_hidden_layers", "depth"
+    )
+    hidden = _positive_config_int(audio_config, "d_model", "hidden_size")
+    if not layers or not hidden:
+        return 0
+
+    ffn = (
+        _positive_config_int(audio_config, "encoder_ffn_dim", "intermediate_size")
+        or 4 * hidden
+    )
+    act = str(
+        _get_config_value(audio_config, "activation_function")
+        or _get_config_value(audio_config, "hidden_act")
+        or ""
+    ).lower()
+    mlp_matrices = 3 if any(k in act for k in ("silu", "swiglu", "geglu", "glu")) else 2
+    block_params = layers * (4 * hidden * hidden + mlp_matrices * hidden * ffn)
+
+    mel_bins = (
+        _positive_config_int(audio_config, "num_mel_bins", "input_feat_size") or 128
+    )
+    conv_params = 3 * mel_bins * hidden + 3 * hidden * hidden
+    text_cfg = (
+        _get_config_value(pretrained_config, "text_config")
+        or _get_config_value(thinker_config, "text_config")
+        or thinker_config
+        or pretrained_config
+    )
+    out_hidden = (
+        _positive_config_int(audio_config, "output_dim")
+        or _positive_config_int(text_cfg, "hidden_size")
+        or hidden
+    )
+    proj_params = hidden * out_hidden
+    dtype = (
+        _get_config_value(audio_config, "dtype")
+        or _get_config_value(audio_config, "torch_dtype")
+        or _get_config_value(thinker_config, "dtype")
+        or _get_config_value(thinker_config, "torch_dtype")
+        or _get_config_value(pretrained_config, "dtype")
+        or _get_config_value(pretrained_config, "torch_dtype")
+        or "bfloat16"
+    )
+    return max(
+        0,
+        int((block_params + conv_params + proj_params) * _dtype_element_bytes(dtype)),
+    )
+
+
+def _estimate_encoder_weight_size_from_config(pretrained_config: Any) -> int:
+    return _estimate_vision_encoder_weight_size_from_config(
+        pretrained_config
+    ) + _estimate_audio_encoder_weight_size_from_config(pretrained_config)
 
 
 async def _estimate_encoder_weight_size(
