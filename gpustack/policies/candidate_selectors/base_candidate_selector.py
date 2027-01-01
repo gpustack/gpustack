@@ -1084,6 +1084,7 @@ class ScheduleCandidatesSelector(ABC):
         used_satisfied_usable_vram = 0
         used_gpus_total_allocatable_vram_for_non_llms = 0
         used_ram_claim_total = 0
+        used_non_llm_allocatable_vrams = []
         ram_messages = []
 
         pairs = [
@@ -1117,6 +1118,9 @@ class ScheduleCandidatesSelector(ABC):
                 allocatable_vram = wa.vram.get(idx)
                 used_gpus_total_allocatable_vram_for_non_llms += allocatable_vram or 0
 
+                if gpu_memory_utilization == 0:
+                    used_non_llm_allocatable_vrams.append(allocatable_vram or 0)
+
                 usable_vram = (
                     satisfied_gpus_by_worker.get(gpu_type, {}).get(wn, {}).get(idx)
                 )
@@ -1124,12 +1128,20 @@ class ScheduleCandidatesSelector(ABC):
                     used_satisfied_count += 1
                     used_satisfied_usable_vram += usable_vram
 
+        # Non-LLM GPUs always count as satisfied, so check that every used GPU
+        # can hold an even share of the requested VRAM.
+        used_non_llm_vram_short = bool(used_non_llm_allocatable_vrams) and (
+            request.vram / len(used_non_llm_allocatable_vrams)
+            > min(used_non_llm_allocatable_vrams)
+        )
+
         # 4. Determine if overcommit occurred.
         copy_shortage = self._manual_copy_vram_shortage(candidate)
         overcommit = (
             sum(self._usable_vram_per_gpu(candidate)) < request.vram
             or (request.ram > 0 and used_ram_claim_total < request.ram)
             or used_satisfied_count < used_gpu_count
+            or used_non_llm_vram_short
             or bool(ram_messages)
             or bool(copy_shortage)
         )
