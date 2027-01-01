@@ -111,8 +111,8 @@ class Worker:
     _cluster_id: Optional[int] = None
     _loop: Optional[asyncio.AbstractEventLoop] = None
     _message_client: Optional[MessageClient] = None
-    # Work left over from the last worker IP change, retried in this order by
-    # every _check_worker_ip_change run until it succeeds.
+    # Work left over from the last worker IP change or from the worker start,
+    # retried in this order by every _check_worker_ip_change run until it succeeds.
     _worker_status_pending = False
     _tunnel_cidrs_pending = False
     _legacy_instances_pending = False
@@ -414,10 +414,15 @@ class Worker:
                 # Start the metric exporter with retry.
                 run_periodically_in_thread(self._exporter.start, 15)
 
-            # Monitor the ip change, if not fixed.
-            if self._config.worker_ip is None or self._config.worker_ifname is None:
-                # Check worker ip change every 15 seconds.
-                run_periodically_in_thread(self._check_worker_ip_change, 15)
+            # The address can change while the worker is down, e.g. when the
+            # host is moved to another network. This process has no previous
+            # address to compare with, so the first check looks for instances
+            # placed with an outdated one. This applies to a configured
+            # address as well, which can differ from that of the last run.
+            self._worker_status_pending = True
+            self._legacy_instances_pending = True
+            # Check worker ip change every 15 seconds.
+            run_periodically_in_thread(self._check_worker_ip_change, 15)
 
             # Send heartbeat to the server every WORKER_HEARTBEAT_INTERVAL seconds.
             run_periodically_in_thread(self._heartbeat, envs.WORKER_HEARTBEAT_INTERVAL)
@@ -707,7 +712,9 @@ class Worker:
         Each follow-up step stays pending until it succeeds and runs only
         after the previous ones have, so a step that fails (e.g. while the
         network is still settling) is retried on the next run rather than
-        lost once the new IP has been recorded.
+        lost once the new IP has been recorded. The first run after the
+        worker starts also deletes legacy instances, which covers an IP
+        change while the worker was down.
         """
 
         new_ip, new_ifname = self._detect_worker_ip_and_ifname()
@@ -781,7 +788,8 @@ class Worker:
         Delete the model instances placed on this worker with an outdated IP
         or interface so they are recreated with the current ones. Instances
         already placed with the current address are kept, so neither a late
-        run nor a retry deletes instances scheduled after the change. The
+        run nor a retry deletes instances scheduled after the change. An
+        instance without a recorded interface is judged by its IP alone. The
         complete list is read from the server, because the watch cache can
         still hold an instance's address from before it was rescheduled.
 
@@ -792,13 +800,15 @@ class Worker:
         failures are raised after all instances were tried, so the cleanup
         is retried. Errors reaching the server end the run immediately.
         """
-        current_address = (self.worker_ip(), self.worker_ifname())
+        worker_ip, worker_ifname = self.worker_ip(), self.worker_ifname()
         failures = []
         for instance in self._clientset.model_instances.list(
             params={"worker_id": str(self._worker_id), "page": -1},
             use_cache=False,
         ).items:
-            if (instance.worker_ip, instance.worker_ifname) == current_address:
+            if instance.worker_ip == worker_ip and (
+                not instance.worker_ifname or instance.worker_ifname == worker_ifname
+            ):
                 continue
             try:
                 self._clientset.model_instances.delete_if_placed(
