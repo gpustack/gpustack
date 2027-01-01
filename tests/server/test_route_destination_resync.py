@@ -345,17 +345,34 @@ async def test_delayed_route_reconcile_cancels_inflight_task_on_shutdown():
     controller._reconcile_lock = asyncio.Lock()
     controller._delayed_reconcile_tasks = {}
     controller._active_delayed_reconcile_tasks = set()
-    controller._reconcile = AsyncMock()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    # Hold _reconcile_lock so the delayed task wakes from sleep, pops its
-    # pending slot, and blocks waiting on the lock when shutdown arrives.
-    async with controller._reconcile_lock:
+    async def blocking_reconcile(event):
+        entered.set()
+        await release.wait()
+
+    controller._reconcile = AsyncMock(side_effect=blocking_reconcile)
+    live = ModelRoute(id=1, name="live")
+
+    # Wait until the delayed task acquires _reconcile_lock, pops its pending
+    # slot, and is running _reconcile when shutdown arrives.
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                AsyncMock(return_value=live),
+            )
+        )
         controller._schedule_route_reconcile(1, 0.0)
         task = controller._delayed_reconcile_tasks[1][1]
-        for _ in range(5):
-            await asyncio.sleep(0)
-            if 1 not in controller._delayed_reconcile_tasks:
-                break
+        await entered.wait()
         assert 1 not in controller._delayed_reconcile_tasks
         assert task in controller._active_delayed_reconcile_tasks
 
@@ -363,7 +380,7 @@ async def test_delayed_route_reconcile_cancels_inflight_task_on_shutdown():
 
     assert task.cancelled()
     assert controller._active_delayed_reconcile_tasks == set()
-    assert controller._reconcile.await_count == 0
+    assert controller._reconcile.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -395,8 +412,12 @@ async def test_delayed_route_reconcile_handles_deleted_route_and_errors():
     assert controller._reconcile.await_count == 0
     assert controller._active_delayed_reconcile_tasks == set()
 
-    # A failing _reconcile is logged and still cleans up active tracking.
+    # A failing _reconcile retries with bounded backoff and cleans up tracking
+    # once retries recover or are exhausted.
     live = ModelRoute(id=10, name="live")
+    controller._DELAYED_RECONCILE_MAX_RETRIES = 2
+    controller._DELAYED_RECONCILE_RETRY_BASE_SECONDS = 0.0
+    controller._reconcile = AsyncMock(side_effect=[RuntimeError("boom"), None])
     with ExitStack() as stack:
         stack.enter_context(
             patch(
@@ -411,10 +432,51 @@ async def test_delayed_route_reconcile_handles_deleted_route_and_errors():
             )
         )
         controller._schedule_route_reconcile(live.id, 0.0)
-        task = controller._delayed_reconcile_tasks[live.id][1]
-        await task
-    assert controller._reconcile.await_count == 1
+        first_task = controller._delayed_reconcile_tasks[live.id][1]
+        await first_task
+        retry_task = controller._delayed_reconcile_tasks[live.id][1]
+        await retry_task
+    assert controller._reconcile.await_count == 2
+    assert controller._delayed_reconcile_tasks == {}
     assert controller._active_delayed_reconcile_tasks == set()
+
+    # Persistent errors stop after MAX_RETRIES and release all task tracking,
+    # even when the failing pass arms a shorter inner timer that wakes up and
+    # queues on _reconcile_lock before the failing pass raises.
+    controller._DELAYED_RECONCILE_RETRY_BASE_SECONDS = 0.02
+
+    async def fail_after_inner_schedule(event):
+        controller._schedule_route_reconcile(event.data.id, 0.005)
+        await asyncio.sleep(0.02)
+        raise RuntimeError("still broken")
+
+    controller._reconcile = AsyncMock(side_effect=fail_after_inner_schedule)
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                AsyncMock(return_value=live),
+            )
+        )
+        controller._schedule_route_reconcile(live.id, 0.0)
+        while live.id in controller._delayed_reconcile_tasks:
+            await controller._delayed_reconcile_tasks[live.id][1]
+        if controller._active_delayed_reconcile_tasks:
+            await asyncio.gather(
+                *list(controller._active_delayed_reconcile_tasks),
+                return_exceptions=True,
+            )
+            await asyncio.sleep(0)
+    assert controller._reconcile.await_count == 3
+    assert controller._delayed_reconcile_tasks == {}
+    assert controller._active_delayed_reconcile_tasks == set()
+    assert controller._delayed_reconcile_failures == {}
 
 
 @pytest.mark.asyncio

@@ -141,40 +141,54 @@ class RouteArtifactCollector:
 
     async def flush(
         self, cfg: Config, extensions_api: Any, only_cr: Optional[str] = None
-    ) -> None:
+    ) -> Dict[str, Optional[str]]:
         """Write the collected declarations, one ensure per touched CR.
         ``only_cr`` restricts the write to a single CR — used by a
         plugin that needs its own rules on the gateway before it
         applies an ordering-sensitive artifact, without touching other
         plugins' pending declarations (which keeps the flush
-        registration-order-independent)."""
+        registration-order-independent).
+
+        Returns a mapping from flushed CR name to the underlying
+        ``ensure_wasm_plugin`` action (``"create"``, ``"edit"``, ``"noop"``,
+        ``"skipped"``, or ``None`` when unrecorded).
+        """
         from gpustack.gateway import utils as gateway_utils
 
+        results: Dict[str, Optional[str]] = {}
         for cr_name in [c for c in self._updates if only_cr is None or c == only_cr]:
             updates = self._updates[cr_name]
             create_base = next(
                 (u.create_base for u in updates if u.create_base is not None), None
             )
+            missing_cr_skipped = False
 
             def spec_diff(
                 current_spec: Optional["WasmPluginSpec"],
                 _updates: List[RouteRuleUpdate] = updates,
                 _create_base: Optional["WasmPluginSpec"] = create_base,
             ) -> Optional["WasmPluginSpec"]:
+                nonlocal missing_cr_skipped
+                missing_cr_skipped = False
                 if current_spec is None:
                     if _create_base is None:
                         # A manually deleted CR is not recreated from a
                         # route event, only from a deliberate publish.
+                        missing_cr_skipped = True
                         return None
                     return apply_rule_updates(copy.deepcopy(_create_base), _updates)
                 return apply_rule_updates(current_spec, _updates)
 
-            await gateway_utils.ensure_wasm_plugin(
+            action = await gateway_utils.ensure_wasm_plugin(
                 api=extensions_api,
                 name=cr_name,
                 namespace=cfg.gateway_namespace,
                 spec_diff=spec_diff,
             )
+            results[cr_name] = (
+                "skipped" if (action == "skipped" or missing_cr_skipped) else action
+            )
             # clear only what this pass wrote: a restricted flush leaves
             # the other CRs' declarations pending for the next one
             self._updates.pop(cr_name, None)
+        return results

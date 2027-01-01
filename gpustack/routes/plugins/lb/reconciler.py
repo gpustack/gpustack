@@ -23,11 +23,12 @@ matchRule ingress names the same way. Istio route-name matching has no
 prefix semantics, so the exact string is the whole story.
 """
 
+import hashlib
 import json
 import logging
 import math
 import time
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from kubernetes_asyncio.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -633,7 +634,147 @@ LB_POOL_INSTANCES = "instances"
 # surfacing the withdrawn worker's 503.
 LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION = "gpustack.ai/lb-redirect-withdraw-after"
 LB_REDIRECT_WITHDRAW_DELAY_SECONDS: float = 10.0
+# Settle window after flushing a single-cluster WasmPlugin rule before
+# installing its cluster_header EnvoyFilter. During the window the model
+# Ingress serves the single upstream directly via weighted_clusters while
+# ai-proxy handles model mapping and protocol translation, avoiding an
+# empty 503 NC if RDS reaches Envoy ahead of ECDS.
+LB_ENVOY_FILTER_PUBLISH_DELAY_SECONDS: float = 3.0
 _MIN_DEFERRED_RESCHEDULE_SECONDS: float = 0.05
+# Per-route monotonic deadline and config digest for deferred EnvoyFilter
+# installation while a newly published single-cluster Wasm rule settles.
+_PENDING_ENVOY_FILTER_DEADLINES: Dict[int, Tuple[float, str]] = {}
+# Route categories whose endpoints pass through gpustack-ai-proxy without
+# modelMapping body rewrites (/v1/videos/sync, /v1/systemone).
+_AI_PROXY_PASSTHROUGH_CATEGORIES = frozenset({"video", "decision"})
+
+
+def clear_deferred_envoy_filter_deadline(route_id: int) -> None:
+    """Drop any in-memory deferred EnvoyFilter publish deadline for a route."""
+    _PENDING_ENVOY_FILTER_DEADLINES.pop(route_id, None)
+
+
+def clear_all_deferred_envoy_filter_deadlines() -> None:
+    """Drop all in-memory deferred EnvoyFilter publish deadlines."""
+    _PENDING_ENVOY_FILTER_DEADLINES.clear()
+
+
+def prune_deferred_envoy_filter_deadlines(live_route_ids: Iterable[int]) -> None:
+    """Drop pending deadlines for route IDs that no longer exist."""
+    live_ids = set(live_route_ids)
+    for route_id in [
+        rid for rid in _PENDING_ENVOY_FILTER_DEADLINES if rid not in live_ids
+    ]:
+        _PENDING_ENVOY_FILTER_DEADLINES.pop(route_id, None)
+
+
+def has_pending_deferred_envoy_filter(route_id: int) -> bool:
+    """Whether ``route_id`` currently has a deferred EnvoyFilter install
+    pending (meaning its live model Ingress is serving via weighted_clusters
+    without a ``cluster_header`` patch yet)."""
+    return route_id in _PENDING_ENVOY_FILTER_DEADLINES
+
+
+def _lb_rule_digest(
+    rule_config: Dict[str, Any],
+    new_trigger: str,
+    new_valve: int,
+    has_provider: bool,
+) -> str:
+    payload = json.dumps(
+        {
+            "rule": rule_config,
+            "trigger": new_trigger,
+            "valve": new_valve,
+            "provider": has_provider,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+async def _has_overridden_model_mismatch(
+    session: Optional[AsyncSession],
+    candidate: Dict[str, Any],
+    route: ModelRoute,
+    effective_name: Optional[str],
+) -> bool:
+    """Return True when the single candidate relies on a target-level
+    ``overridden_model_name`` that ``ai-proxy``'s base-model wildcard cannot
+    supply on its own before the LB finisher's rewrite rule lands."""
+    served_name = candidate.get("modelName")
+    route_model_name = effective_name or getattr(route, "name", None)
+    if served_name and route_model_name == served_name:
+        return False
+    categories = set(getattr(route, "categories", None) or ())
+    if categories & _AI_PROXY_PASSTHROUGH_CATEGORIES:
+        return True
+    target_id = candidate.get("targetId")
+    if session is None or target_id is None:
+        return False
+    try:
+        parsed_id = int(target_id)
+    except (TypeError, ValueError):
+        return False
+    target = await ModelRouteTarget.one_by_id(session, parsed_id)
+    if target is None:
+        return False
+    if target.model_id is None:
+        return bool(target.overridden_model_name)
+    model = await Model.one_by_id(session, target.model_id)
+    if model is None:
+        return bool(target.overridden_model_name)
+    model_categories = set(getattr(model, "categories", None) or ())
+    if model_categories & _AI_PROXY_PASSTHROUGH_CATEGORIES:
+        return True
+    return bool(
+        target.overridden_model_name and target.overridden_model_name != model.name
+    )
+
+
+async def _can_defer_envoy_filter(
+    *,
+    session: Optional[AsyncSession],
+    route: ModelRoute,
+    effective_name: Optional[str],
+    rule_config: Optional[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+    has_fallback: bool,
+    schedule_reconcile: Optional[Callable[[int, float], None]],
+    ingress_absent: Optional[bool],
+) -> bool:
+    """Whether installing the ``cluster_header`` EnvoyFilter can wait for the
+    newly flushed WasmPlugin rule to reach Envoy while the model Ingress
+    serves traffic directly through ``weighted_clusters``.
+
+    Only single-cluster, non-provider, non-fallback, non-grouped managed
+    instances without a LoRA/override model-name mismatch qualify: there is
+    exactly one upstream cluster (matching the Ingress 100% weight with zero
+    accounting or wrong-model split), and ``gpustack-ai-proxy`` maps any
+    route alias to the deployment's base model name until ECDS arrives.
+    """
+    if (
+        rule_config is None
+        or schedule_reconcile is None
+        or ingress_absent is None
+        or LB_ENVOY_FILTER_PUBLISH_DELAY_SECONDS <= 0
+        or has_fallback
+        or rule_config.get("groups")
+        or len(candidates) != 1
+    ):
+        return False
+    candidate = candidates[0]
+    if candidate.get("kind") == "provider":
+        return False
+    service_name = str(candidate.get("cluster") or "").rsplit("||", 1)[-1]
+    from gpustack.server.replicas import cold_start
+
+    if cold_start.is_entry_service_name(service_name):
+        return False
+    return not await _has_overridden_model_mismatch(
+        session, candidate, route, effective_name
+    )
 
 
 class _LiveFilter(NamedTuple):
@@ -884,6 +1025,135 @@ def _staging_decision(
     return STAGE_NONE
 
 
+async def _apply_deferred_envoy_filter(
+    *,
+    route_id: int,
+    filter_kwargs: Dict[str, Any],
+    live: _LiveFilter,
+    ingress_absent: Optional[bool],
+    mapper_action: Optional[str],
+    digest: str,
+    schedule_reconcile: Callable[[int, float], None],
+) -> None:
+    """Defer installing ``cluster_header`` for a single-cluster route until
+    its flushed WasmPlugin rule has settled on Envoy."""
+    if mapper_action == "skipped":
+        clear_deferred_envoy_filter_deadline(route_id)
+        logger.warning(
+            "Skipping LB EnvoyFilter for route %s because WasmPlugin %s was "
+            "not updated",
+            route_id,
+            CONTEXT_CR_NAME,
+        )
+        if live.trigger != LIVE_ABSENT:
+            await _ensure_envoy_filter(**{**filter_kwargs, "present": False})
+        return
+
+    delay = LB_ENVOY_FILTER_PUBLISH_DELAY_SECONDS
+    stale_filter_removed = False
+    if live.trigger != LIVE_ABSENT and ingress_absent is True:
+        # A partial teardown can leave an EnvoyFilter behind after deleting
+        # the Ingress and stripping the Wasm rule; remove it ahead of
+        # recreating the Ingress so weighted_clusters serves cleanly until
+        # the new Wasm rule settles.
+        await _ensure_envoy_filter(**{**filter_kwargs, "present": False})
+        stale_filter_removed = True
+
+    now_mono = time.monotonic()
+    pending = _PENDING_ENVOY_FILTER_DEADLINES.get(route_id)
+    if (
+        stale_filter_removed
+        or pending is None
+        or pending[1] != digest
+        or mapper_action in ("create", "edit")
+    ):
+        _PENDING_ENVOY_FILTER_DEADLINES[route_id] = (now_mono + delay, digest)
+        schedule_reconcile(route_id, delay)
+        return
+
+    if now_mono < pending[0]:
+        remaining = min(
+            delay,
+            max(_MIN_DEFERRED_RESCHEDULE_SECONDS, pending[0] - now_mono),
+        )
+        schedule_reconcile(route_id, remaining)
+        return
+
+    if ingress_absent is True:
+        # The settle window elapsed while the Ingress was still absent (e.g.
+        # a transient Ingress creation failure on the prior pass). Keep the
+        # filter absent so the Ingress is created cleanly first, and follow
+        # up promptly once it exists instead of creating and deleting the
+        # filter in a loop.
+        schedule_reconcile(route_id, _MIN_DEFERRED_RESCHEDULE_SECONDS)
+        return
+
+    await _ensure_envoy_filter(**filter_kwargs)
+    clear_deferred_envoy_filter_deadline(route_id)
+
+
+async def _apply_post_flush_filter(
+    *,
+    route_id: int,
+    rule_config: Optional[Dict[str, Any]],
+    staging: str,
+    filter_kwargs: Dict[str, Any],
+    live: _LiveFilter,
+    withdraw_deadline: Optional[float],
+    defer_filter_eligible: bool,
+    ingress_absent: Optional[bool],
+    mapper_action: Optional[str],
+    digest: Optional[str],
+    schedule_reconcile: Optional[Callable[[int, float], None]],
+) -> None:
+    if rule_config is None:
+        clear_deferred_envoy_filter_deadline(route_id)
+        await _ensure_envoy_filter(**filter_kwargs)
+        return
+    if defer_filter_eligible and schedule_reconcile is not None and digest is not None:
+        await _apply_deferred_envoy_filter(
+            route_id=route_id,
+            filter_kwargs=filter_kwargs,
+            live=live,
+            ingress_absent=ingress_absent,
+            mapper_action=mapper_action,
+            digest=digest,
+            schedule_reconcile=schedule_reconcile,
+        )
+        return
+    clear_deferred_envoy_filter_deadline(route_id)
+    if mapper_action == "skipped" and (
+        live.trigger == LIVE_ABSENT or ingress_absent is True
+    ):
+        logger.warning(
+            "Skipping LB EnvoyFilter for route %s because WasmPlugin %s was "
+            "not updated",
+            route_id,
+            CONTEXT_CR_NAME,
+        )
+        if live.trigger != LIVE_ABSENT and ingress_absent is True:
+            await _ensure_envoy_filter(**{**filter_kwargs, "present": False})
+        return
+    if staging == STAGE_DEFER and withdraw_deadline is not None:
+        # Keep the live narrow 503 redirect armed while Envoy loads the
+        # contracted Wasm candidate rule, and schedule a follow-up reconcile
+        # once the settle window elapses.
+        await _ensure_envoy_filter(
+            **_deferred_filter_kwargs(filter_kwargs, live, withdraw_deadline)
+        )
+        remaining = min(
+            LB_REDIRECT_WITHDRAW_DELAY_SECONDS,
+            max(
+                _MIN_DEFERRED_RESCHEDULE_SECONDS,
+                withdraw_deadline - time.time(),
+            ),
+        )
+        if schedule_reconcile is not None:
+            schedule_reconcile(route_id, remaining)
+    elif staging != STAGE_TARGET:
+        await _ensure_envoy_filter(**filter_kwargs)
+
+
 async def sync_model_route_lb(
     cfg: Config,
     session: AsyncSession,
@@ -894,6 +1164,8 @@ async def sync_model_route_lb(
     event_is_delete: bool,
     extensions_api: Optional[Any] = None,
     schedule_reconcile: Optional[Callable[[int, float], None]] = None,
+    ingress_absent: Optional[bool] = None,
+    effective_name: Optional[str] = None,
 ) -> None:
     """Reconcile one route's LB gateway artifacts. ``ingress_name`` is
     the bare mcp-handler style name (``ai-route-route-<id>.internal``);
@@ -917,6 +1189,7 @@ async def sync_model_route_lb(
 
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
+    fresh_route: Optional[ModelRoute] = None
     candidates: List[Dict[str, Any]] = []
     fallback_codes: List[str] = []
     main_clusters = 0
@@ -1132,7 +1405,7 @@ async def sync_model_route_lb(
             has_provider,
             defer_withdrawal=withdraw_deadline is not None,
         )
-        if rule_config is not None
+        if rule_config is not None and ingress_absent is not True
         else STAGE_NONE
     )
     filter_kwargs = dict(
@@ -1152,7 +1425,26 @@ async def sync_model_route_lb(
         # terminal -- two redirects. Sized from the effective budgets.
         max_internal_redirects=new_valve if reselect else None,
     )
-    if staging in (STAGE_TARGET, STAGE_CEILING):
+    defer_filter_eligible = (
+        rule_config is not None
+        and (live.trigger == LIVE_ABSENT or ingress_absent is True)
+        and await _can_defer_envoy_filter(
+            session=session,
+            route=fresh_route or model_route,
+            effective_name=effective_name,
+            rule_config=rule_config,
+            candidates=candidates,
+            has_fallback=has_fallback,
+            schedule_reconcile=schedule_reconcile,
+            ingress_absent=ingress_absent,
+        )
+    )
+    rule_digest = (
+        _lb_rule_digest(rule_config, new_trigger, new_valve, has_provider)
+        if defer_filter_eligible and rule_config is not None
+        else None
+    )
+    if not defer_filter_eligible and staging in (STAGE_TARGET, STAGE_CEILING):
         # Both prewrites run ahead of the flush, and a staged ceiling
         # must never drop below the live one: the still-published budgets
         # may walk longer chains, and a smaller valve would truncate them
@@ -1174,18 +1466,17 @@ async def sync_model_route_lb(
     # Both directions flush here: create publishes the candidates before
     # the filter installs cluster_header; strip withdraws them before the
     # filter delete restores weighted_clusters.
-    await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
-    if staging == STAGE_DEFER and withdraw_deadline is not None:
-        # Keep the live narrow 503 redirect armed while Envoy loads the
-        # contracted Wasm candidate rule, and schedule a follow-up reconcile
-        # once the settle window elapses.
-        await _ensure_envoy_filter(
-            **_deferred_filter_kwargs(filter_kwargs, live, withdraw_deadline)
-        )
-        remaining = max(
-            _MIN_DEFERRED_RESCHEDULE_SECONDS,
-            withdraw_deadline - time.time(),
-        )
-        schedule_reconcile(model_route.id, remaining)
-    elif staging != STAGE_TARGET:
-        await _ensure_envoy_filter(**filter_kwargs)
+    flush_results = await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    await _apply_post_flush_filter(
+        route_id=model_route.id,
+        rule_config=rule_config,
+        staging=staging,
+        filter_kwargs=filter_kwargs,
+        live=live,
+        withdraw_deadline=withdraw_deadline,
+        defer_filter_eligible=defer_filter_eligible,
+        ingress_absent=ingress_absent,
+        mapper_action=(flush_results or {}).get(CONTEXT_CR_NAME),
+        digest=rule_digest,
+        schedule_reconcile=schedule_reconcile,
+    )
