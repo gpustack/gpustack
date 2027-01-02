@@ -70,7 +70,10 @@ cleanup_temp_postgres() {
 }
 trap cleanup_temp_postgres EXIT
 
-gosu postgres pg_ctl -s -D "$PGDATA" -o "-c listen_addresses='localhost' -c port='$EMBEDDED_DATABASE_PORT'" -w start > /dev/null
+# Crash recovery after an unclean stop can outlast pg_ctl's default 60s wait. Giving
+# up early stops the server and discards the replay, so every restart would begin
+# again; wait as long as the service's timeout-up allows.
+gosu postgres pg_ctl -t 3600 -s -D "$PGDATA" -o "-c listen_addresses='localhost' -c port='$EMBEDDED_DATABASE_PORT'" -w start > /dev/null
 TEMP_PG_STARTED=1
 if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -tAc "SELECT 1 FROM pg_roles WHERE rolname='root'" 2>/dev/null | grep -q 1; then
     gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -q --command "CREATE USER root WITH PASSWORD '$ROOT_PASS';" > /dev/null

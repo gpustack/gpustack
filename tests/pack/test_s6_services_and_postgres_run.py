@@ -66,7 +66,9 @@ def test_s6_longrun_services_define_timeout_up_and_matching_notify_window(
     )
 
 
-def _prepare_postgres_harness(tmp_path: Path, *, fail_reindex: bool):
+def _prepare_postgres_harness(
+    tmp_path: Path, *, fail_reindex: bool, recovery_seconds: int = 0
+):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     scripts_dir = tmp_path / "scripts"
@@ -116,7 +118,18 @@ def _prepare_postgres_harness(tmp_path: Path, *, fail_reindex: bool):
     )
     _write_exe(
         "pg_ctl",
-        'action="${@: -1}"\n' f'echo "pg_ctl:$action" >> "{events_log}"',
+        # Like pg_ctl, give up on a start that outlasts -t (60s by default).
+        'action="${@: -1}"\n'
+        'wait_seconds=60\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = "-t" ]; then wait_seconds="$2"; fi\n'
+        '  shift\n'
+        'done\n'
+        f'echo "pg_ctl:$action" >> "{events_log}"\n'
+        f'if [ "$action" = start ] && [ "$wait_seconds" -lt {recovery_seconds} ]; then\n'
+        '  echo "pg_ctl: server did not start in time" >&2\n'
+        '  exit 1\n'
+        'fi',
     )
     reindex_action = (
         'echo "ERROR: could not create unique index" >&2; exit 1'
@@ -196,3 +209,22 @@ def test_postgres_run_generates_password_reindexes_and_execs_notifyoncheck(tmp_p
     assert "psql:REFRESH_COLLATION" in events
     assert "pg_ctl:stop" in events
     assert any("s6-notifyoncheck:" in ev and "-n 720" in ev for ev in events)
+
+
+def test_postgres_run_waits_for_long_crash_recovery(tmp_path):
+    """Crash recovery that outlasts pg_ctl's default wait must not abort the
+    service: every abort discards the replay and the next start begins again."""
+    env, events_log, _ = _prepare_postgres_harness(
+        tmp_path, fail_reindex=False, recovery_seconds=1800
+    )
+
+    res = subprocess.run(
+        ["bash", str(S6_RC_DIR / "postgres" / "run")],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    events = events_log.read_text().splitlines()
+    assert any(ev.startswith("s6-notifyoncheck:") for ev in events)
