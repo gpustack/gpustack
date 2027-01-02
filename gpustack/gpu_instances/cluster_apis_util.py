@@ -125,7 +125,7 @@ def _is_watch_query(query_params) -> bool:
         return False
     items = query_params.items() if isinstance(query_params, dict) else query_params
     for item in items:
-        if isinstance(item, tuple) and len(item) == 2 and item[0] == "watch":
+        if isinstance(item, (tuple, list)) and len(item) == 2 and item[0] == "watch":
             if str(item[1]).lower() in ("true", "1"):
                 return True
     return False
@@ -144,7 +144,7 @@ class _BoundedApiClient(client.api_client.ApiClient):
         super().__init__(configuration=configuration, **kwargs)
         self._default_request_timeout = default_request_timeout
 
-    def request(
+    async def request(
         self,
         method,
         url,
@@ -163,7 +163,7 @@ class _BoundedApiClient(client.api_client.ApiClient):
             and not _is_watch_query(query_params)
         ):
             _request_timeout = self._default_request_timeout
-        return super().request(
+        return await super().request(
             method,
             url,
             query_params=query_params,

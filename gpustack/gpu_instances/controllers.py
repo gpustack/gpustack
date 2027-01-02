@@ -843,7 +843,7 @@ class GPUInstanceController:
 
     async def _reconcile_creating(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         principal_identifier: str,
@@ -874,7 +874,7 @@ class GPUInstanceController:
 
     async def _reconcile_starting(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         principal_identifier: str,
@@ -927,7 +927,7 @@ class GPUInstanceController:
         await self._db_update_instance_status(session, fresh, read)
 
     async def _reconcile_stopping(
-        self, session: AsyncSession, fresh: GPUInstance, ops: ClusterOps
+        self, session: Optional[AsyncSession], fresh: GPUInstance, ops: ClusterOps
     ):
         """Issue stop until the worker reports Stopped, then settle to Stopped."""
         read = await ops.read_instance(fresh.name)
@@ -967,7 +967,7 @@ class GPUInstanceController:
 
     async def _reconcile_deleting(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         cluster: Cluster,
@@ -1147,7 +1147,7 @@ class GPUInstanceController:
 
     async def _hold_deleting_unreachable(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         cluster: Cluster,
         reason: str,
@@ -1205,7 +1205,7 @@ class GPUInstanceController:
         self._requeue_after(fresh, self._transitioning_interval)
 
     async def _release_unfinalizable_row(
-        self, session: AsyncSession, fresh: GPUInstance
+        self, session: Optional[AsyncSession], fresh: GPUInstance
     ):
         """Release a row that can never finalize: its cluster or its owner is gone.
 
@@ -1240,7 +1240,7 @@ class GPUInstanceController:
         await fresh.delete(session)
 
     async def _clear_deleting_unreachable_hold(
-        self, session: AsyncSession, fresh: GPUInstance
+        self, session: Optional[AsyncSession], fresh: GPUInstance
     ):
         """Drop the hold clock and its message once the delete lands.
 
@@ -1303,7 +1303,7 @@ class GPUInstanceController:
 
     async def _give_up_deleting_unreachable(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         cluster: Cluster,
         reason: str,
@@ -1341,7 +1341,7 @@ class GPUInstanceController:
         await self._release_row(session, fresh)
 
     async def _reconcile_observe(
-        self, session: AsyncSession, fresh: GPUInstance, ops: ClusterOps
+        self, session: Optional[AsyncSession], fresh: GPUInstance, ops: ClusterOps
     ):
         """Read the worker CR and merge its status back (change-gated).
 
@@ -1470,7 +1470,7 @@ class GPUInstanceController:
         )
 
     async def _db_update_instance_status(
-        self, session: AsyncSession, fresh: GPUInstance, downstream: dict
+        self, session: Optional[AsyncSession], fresh: GPUInstance, downstream: dict
     ):
         """Merge the worker CR status onto the row and write it back — only on a
         real change; a still-transitioning row that did not change is re-observed
@@ -1528,7 +1528,7 @@ class GPUInstanceController:
         )
 
     async def _write_phase_message(
-        self, session: AsyncSession, fresh: GPUInstance, message: str
+        self, session: Optional[AsyncSession], fresh: GPUInstance, message: str
     ):
         """Update only ``phase_message`` (keep the current phase) — for a
         transient action failure that will be retried via backoff."""
@@ -2097,14 +2097,6 @@ class _PersistentVolumeFinalizeController:
         """Persist ``finalizing`` / ``phase_message`` / ``unreachable_since`` onto
         status — but only on a real change, so a steady wait re-queues without a
         DB write."""
-        base = row.status or self.STATUS_CLS()
-        target_finalizing = finalizing if finalizing is not None else base.finalizing
-        if (
-            base.phase_message == phase_message
-            and (base.finalizing or []) == (target_finalizing or [])
-            and base.unreachable_since == unreachable_since
-        ):
-            return
         if session is None:
             async with async_session() as s:
                 target = await self.MODEL.one_by_id(s, row.id)
@@ -2118,6 +2110,14 @@ class _PersistentVolumeFinalizeController:
                     unreachable_since=unreachable_since,
                 )
                 return
+        base = row.status or self.STATUS_CLS()
+        target_finalizing = finalizing if finalizing is not None else base.finalizing
+        if (
+            base.phase_message == phase_message
+            and (base.finalizing or []) == (target_finalizing or [])
+            and base.unreachable_since == unreachable_since
+        ):
+            return
         updated = base.model_copy(
             update={
                 "finalizing": target_finalizing,
