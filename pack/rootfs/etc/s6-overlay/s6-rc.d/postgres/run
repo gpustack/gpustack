@@ -5,11 +5,13 @@
 # Postgres longrun service
 # ================================
 
-SCRIPT_ROOT=/etc/s6-overlay/scripts
+SCRIPT_ROOT="${SCRIPT_ROOT:-/etc/s6-overlay/scripts}"
 source "$SCRIPT_ROOT/base.sh"
 # The config should be ready before starting
 source "$GPUSTACK_POSTGRES_CONFIG"
 source "$SCRIPT_ROOT/default-variables.sh"
+
+set -e
 
 PGDATA="${POSTGRES_DATA_DIR}"
 PGLOG="${LOG_DIR}/postgresql"
@@ -37,8 +39,8 @@ if [ ! -f "$PASS_FILE" ]; then
 	if [ -n "$POSTGRES_PASSWORD" ]; then
 		ROOT_PASS="$POSTGRES_PASSWORD"
 	else
-		ROOT_PASS=$(tr -dc 'A-Za-z0-9!@#$%^&*_+=' </dev/urandom | head -c 16)
-		ROOT_PASS="$(tr -dc 'A-Za-z' </dev/urandom | head -c 1)${ROOT_PASS:1}"
+		ROOT_PASS=$(LC_ALL=C tr -dc 'A-Za-z0-9!@#$%^&*_+=' </dev/urandom | head -c 16)
+		ROOT_PASS="$(LC_ALL=C tr -dc 'A-Za-z' </dev/urandom | head -c 1)${ROOT_PASS:1}"
 	fi
 	# umask 077 so the superuser password is never world-readable, not even
 	# between the write and a later chmod.
@@ -51,7 +53,7 @@ elif [ -f "$PASS_FILE" ]; then
 fi
 
 # reconfigure Postgres port
-PGCONFIG_FILE=/etc/postgresql/main/postgresql.conf
+PGCONFIG_FILE="${PGCONFIG_FILE:-/etc/postgresql/main/postgresql.conf}"
 gosu postgres sed -i "s/^port[[:space:]]*=[[:space:]]*[0-9]\+/port = $EMBEDDED_DATABASE_PORT/" "$PGCONFIG_FILE"
 gosu postgres sed -i "s|^#log_directory = 'log'|log_directory = '$PGLOG'|" "$PGCONFIG_FILE"
 
@@ -60,33 +62,56 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
     echo "[INFO] Initializing Postgres database."
 	gosu postgres initdb -D "$PGDATA" > /dev/null
 fi
-gosu postgres pg_ctl -s -D "$PGDATA" -o "-c listen_addresses='localhost' -c port='$EMBEDDED_DATABASE_PORT'" -w start > /dev/null
+TEMP_PG_STARTED=0
+cleanup_temp_postgres() {
+    if [ "$TEMP_PG_STARTED" -eq 1 ]; then
+        gosu postgres pg_ctl -s -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup_temp_postgres EXIT
+
+# Crash recovery after an unclean stop can outlast pg_ctl's default 60s wait. Giving
+# up early stops the server and discards the replay, so every restart would begin
+# again; wait as long as the service's timeout-up allows.
+gosu postgres pg_ctl -t 3600 -s -D "$PGDATA" -o "-c listen_addresses='localhost' -c port='$EMBEDDED_DATABASE_PORT'" -w start > /dev/null
+TEMP_PG_STARTED=1
 if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -tAc "SELECT 1 FROM pg_roles WHERE rolname='root'" 2>/dev/null | grep -q 1; then
-    gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -q --command "CREATE USER root WITH PASSWORD '$ROOT_PASS';" > /dev/null
+    gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -q --command "CREATE USER root WITH PASSWORD '$ROOT_PASS';" > /dev/null
 fi
 if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -tAc "SELECT 1 FROM pg_database WHERE datname='gpustack'" 2>/dev/null | grep -q 1; then
-    gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -q --command "CREATE DATABASE gpustack OWNER root;" > /dev/null
+    gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -q --command "CREATE DATABASE gpustack OWNER root;" > /dev/null
 fi
 ## correct collation version
 PG_COLLATION_QUERY="SELECT datname, datcollversion AS recorded_version, pg_database_collation_actual_version(oid) AS actual_version FROM pg_database WHERE datcollversion IS NOT NULL;"
-gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -c "$PG_COLLATION_QUERY" 2>/dev/null
-while IFS='|' read -r DBNAME RECORDED_VERSION ACTUAL_VERSION; do
-    if [ -z "$DBNAME" ]; then continue; fi
-    if [ "$RECORDED_VERSION" != "$ACTUAL_VERSION" ]; then
-        echo "[INFO]     Altering Postgres collation version for database '$DBNAME' from '$RECORDED_VERSION' to '$ACTUAL_VERSION'."
-        echo "[INFO]         - Reindexing all indexes for database '$DBNAME' (!!! THIS MAY TAKE A LONG TIME, DO NOT INTERRUPT !!!)."
-        gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -tAc "REINDEX DATABASE \"$DBNAME\";" >/dev/null 2>&1
-        echo "[INFO]         - Updating recorded collation version for database '$DBNAME'."
-        gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -tAc "ALTER DATABASE \"$DBNAME\" REFRESH COLLATION VERSION;" >/dev/null 2>&1
-        echo "[INFO]     Altered Postgres collation version for database '$DBNAME' to '$ACTUAL_VERSION'."
-    fi
-done <<< "$(gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -tAc "$PG_COLLATION_QUERY" 2>/dev/null)"
-gosu postgres pg_ctl -p "$EMBEDDED_DATABASE_PORT" -s -D "$PGDATA" -m fast -w stop > /dev/null
+gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -c "$PG_COLLATION_QUERY"
+PG_COLLATION_ROWS="$(gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -tAc "$PG_COLLATION_QUERY")"
+if [ -n "$PG_COLLATION_ROWS" ]; then
+    while IFS='|' read -r DBNAME RECORDED_VERSION ACTUAL_VERSION; do
+        if [ -z "$DBNAME" ]; then continue; fi
+        if [ "$RECORDED_VERSION" != "$ACTUAL_VERSION" ]; then
+            echo "[INFO]     Altering Postgres collation version for database '$DBNAME' from '$RECORDED_VERSION' to '$ACTUAL_VERSION'."
+            echo "[INFO]         - Reindexing all indexes for database '$DBNAME' (!!! THIS MAY TAKE A LONG TIME, DO NOT INTERRUPT !!!)."
+            if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "REINDEX DATABASE \"$DBNAME\";" >/dev/null; then
+                echo "[ERROR]     Failed to reindex database '$DBNAME'; keeping recorded collation version '$RECORDED_VERSION'." >&2
+                exit 1
+            fi
+            echo "[INFO]         - Updating recorded collation version for database '$DBNAME'."
+            if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "ALTER DATABASE \"$DBNAME\" REFRESH COLLATION VERSION;" >/dev/null; then
+                echo "[ERROR]     Failed to refresh recorded collation version for database '$DBNAME'." >&2
+                exit 1
+            fi
+            echo "[INFO]     Altered Postgres collation version for database '$DBNAME' to '$ACTUAL_VERSION'."
+        fi
+    done <<< "$PG_COLLATION_ROWS"
+fi
+gosu postgres pg_ctl -s -D "$PGDATA" -m fast -w stop > /dev/null
+TEMP_PG_STARTED=0
+trap - EXIT
 
 # Start Postgres
 echo "[INFO] Starting Postgres."
 exec s6-notifyoncheck \
-     -d -w 5000 -n 10 -s 3000 \
+     -d -w 5000 -n 720 -s 3000 \
      -- \
      gosu postgres /usr/bin/postgres \
          -D "$PGDATA" \

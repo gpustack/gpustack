@@ -128,7 +128,7 @@ initCerts
 
 export PILOT_FILTER_GATEWAY_CLUSTER_CONFIG="true"
 exec s6-notifyoncheck \
-    -d -w 5000 -n 10 -s 3000 \
+    -d -w 5000 -n 65 -s 3000 \
     -- \
     /usr/local/bin/pilot-discovery \
     discovery \
