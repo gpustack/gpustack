@@ -9752,7 +9752,10 @@ class WorkerProvisioningController:
                 worker_id,
                 options=[selectinload(Worker.cluster)],
             )
-            if current is None:
+            if current is None or current.state not in (
+                WorkerStateEnum.PENDING,
+                WorkerStateEnum.PROVISIONING,
+            ):
                 return
             for field_name, value in updates.items():
                 setattr(current, field_name, value)
