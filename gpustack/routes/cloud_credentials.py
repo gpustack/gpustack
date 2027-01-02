@@ -26,6 +26,7 @@ from gpustack.api.tenant import (
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.worker_derived_cache import release_clean_read_transaction
 from gpustack.schemas.clusters import (
     CloudCredentialCreate,
     CloudCredentialListParams,
@@ -368,6 +369,7 @@ async def proxy_cluster_provider_api(
         credential.secret,
         options,
     )
+    await release_clean_read_transaction(session)
     response = await proxy_to(request, url, header_modifier)
     if response.status_code in [401, 403, 404]:
         original_status = response.status_code
