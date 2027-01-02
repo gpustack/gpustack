@@ -51,7 +51,7 @@ To make load matter on larger routes, rebalance the weights — see [How Weights
 
 Sessions are now sticky: requests carrying the same session key stay on the same target — prompt caches stay warm — while a heavily loaded owner eventually sheds sessions to the idle target, per the table above.
 
-Note which key sources actually apply on each path: header keys (e.g. `session-id`) work everywhere, but body keys such as `prompt_cache_key` only take effect on `/responses` and `/messages` requests — on `/chat/completions`, which has no standard session body field, only the header keys of the chain are considered. Prefer a header key for chat traffic.
+Note which key sources apply on each path: header keys (e.g. `session-id`) work on every endpoint without inspecting the request body, while body keys such as `prompt_cache_key` are read on `/chat/completions`, `/completions`, `/responses`, and `/messages` requests unless `enableOnPathSuffix` overrides the path list. Prefer a header key when you want to avoid body inspection.
 
 ## Step 4: Add Decision Service Routing
 

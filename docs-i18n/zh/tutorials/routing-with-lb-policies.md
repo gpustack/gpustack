@@ -55,7 +55,7 @@ total(candidate) = Σ over plugins ( plugin weight × normalized score )
 
 此时会话具备粘性：携带相同会话键的请求会保留在同一目标上，使提示词缓存持续命中；当前目标负载较高时，按上表规则将会话迁移给空闲目标。
 
-不同 API 路径支持的键来源不同：请求头键，例如 `session-id`，适用于所有路径；`prompt_cache_key` 等请求体键仅对 `/responses` 和 `/messages` 请求生效。`/chat/completions` 没有标准的请求体会话字段，因此只使用键链中的请求头键。对话流量应优先使用请求头键。
+不同 API 路径支持的键来源范围：请求头键（例如 `session-id`）适用于所有端点且无需读取请求体；`prompt_cache_key` 等请求体键默认在 `/chat/completions`、`/completions`、`/responses` 和 `/messages` 请求上生效（可通过 `enableOnPathSuffix` 自定义覆盖）。若希望避免检查请求体，优先使用请求头键。
 
 ## 步骤 4：添加决策服务路由 { #step-4-add-decision-service-routing }
 

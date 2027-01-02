@@ -6,6 +6,8 @@ from pydantic import ValidationError
 from gpustack.routes.plugins.least_load.config import LeastLoadConfig
 from gpustack.routes.plugins.least_load.plugin import least_load_plugin
 from gpustack.routes.plugins.session_affinity.config import (
+    DEFAULT_BODY_KEY_PATH_SUFFIXES,
+    DEFAULT_SESSION_KEYS,
     SessionAffinityConfig,
     SessionKey,
 )
@@ -59,6 +61,40 @@ class TestSessionAffinityConfig:
             "enableOnPathSuffix": ["/responses"],
             "weight": 2,
         }
+
+    def test_body_key_defaults_enable_chat_completions_path_suffixes(self):
+        # When bodyKey (e.g. prompt_cache_key) is configured without an
+        # explicit enableOnPathSuffix, the rendered gateway rule must include
+        # /chat/completions and /completions alongside /responses and /messages
+        # instead of falling back to the Wasm plugin's ["/responses", "/messages"].
+        body_only = SessionAffinityConfig.model_validate(
+            {"sessionKeys": [{"bodyKey": "prompt_cache_key"}]}
+        ).to_gateway_rule()
+        assert body_only == {
+            "sessionKeys": [{"bodyKey": "prompt_cache_key"}],
+            "enableOnPathSuffix": DEFAULT_BODY_KEY_PATH_SUFFIXES,
+        }
+        assert "/chat/completions" in body_only["enableOnPathSuffix"]
+
+        default_chain = SessionAffinityConfig.model_validate(
+            {"sessionKeys": DEFAULT_SESSION_KEYS}
+        ).to_gateway_rule()
+        assert default_chain["enableOnPathSuffix"] == DEFAULT_BODY_KEY_PATH_SUFFIXES
+
+    def test_header_only_chain_omits_default_path_suffixes(self):
+        header_only = SessionAffinityConfig.model_validate(
+            {"sessionKeys": [{"header": "session-id"}]}
+        ).to_gateway_rule()
+        assert "enableOnPathSuffix" not in header_only
+
+    def test_explicit_path_suffixes_override_body_key_defaults(self):
+        rule = SessionAffinityConfig.model_validate(
+            {
+                "sessionKeys": [{"bodyKey": "prompt_cache_key"}],
+                "enableOnPathSuffix": ["/responses"],
+            }
+        ).to_gateway_rule()
+        assert rule["enableOnPathSuffix"] == ["/responses"]
 
     def test_weight_omitted_when_unset(self):
         config = SessionAffinityConfig.model_validate(
