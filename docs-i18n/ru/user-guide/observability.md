@@ -53,7 +53,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-Перед началом установите `GPUSTACK_GRAFANA_URL` для доступного через браузер URL-адреса Grafana (а не имени хоста только для контейнера, такого как `grafana`).
+Перед началом установите `GPUSTACK_GRAFANA_URL` для доступного через браузер URL-адреса Grafana (а не имени хоста только для контейнера, такого как `grafana`). Файл Compose по умолчанию задаёт для `GPUSTACK_PROMETHEUS_URL` значение `http://prometheus:9090` в сети Compose, чтобы встроенные графики GPUStack могли запрашивать метрики из Prometheus.
 
 Запустите внешний Prometheus/Grafana (это отключает встроенный стек):
 
@@ -93,8 +93,8 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
    ```
 2. **Импортировать информационные панели GPUStack в Grafana**
    Используйте информационные панели, представленные в каталоге `docker-compose/grafana/grafana_dashboards/`, в качестве отправной точки.
-3. **Укажите GPUStack на свой Grafana**
-   Установите `GPUSTACK_GRAFANA_URL` для внешнего URL-адреса Grafana, чтобы перенаправление панели управления работало. Это должен быть URL-адрес, доступный браузеру.
+3. **Укажите GPUStack на свои Grafana и Prometheus**
+   Установите `GPUSTACK_GRAFANA_URL` на доступный из браузера URL-адрес Grafana для работы перенаправления панелей, а также установите `GPUSTACK_PROMETHEUS_URL` на базовый URL-адрес Prometheus, доступный с сервера GPUStack, чтобы встроенные графики мониторинга могли запрашивать метрики.
 
 ## Доступ к метрикам { #accessing-metrics }
 
@@ -276,7 +276,7 @@ logging:
 Если вы ранее использовали Docker Compose для запуска Prometheus/Grafana вместе с GPUStack:
 
 - **Сохранять внешнюю наблюдаемость (рекомендуется для непрерывности)**:
-  Оставьте существующие контейнеры Prometheus/Grafana работающими. Обновите цели очистки Prometheus до новой конечной точки метрик GPUStack и установите `GPUSTACK_GRAFANA_URL` для существующей Grafana.
+  Оставьте существующие контейнеры Prometheus/Grafana работающими. Обновите цели сбора Prometheus до новой конечной точки метрик GPUStack, установите `GPUSTACK_GRAFANA_URL` на доступный из браузера адрес Grafana и задайте `GPUSTACK_PROMETHEUS_URL` на адрес Prometheus, доступный с сервера GPUStack.
 
 - **Переключиться на встроенную наблюдаемость**:
   Остановите старые контейнеры Prometheus/Grafana, затем используйте последнюю версию `docker-compose.server.yaml` (только GPUStack). Встроенная Grafana/Prometheus возьмет верх. Исторические метрики из старого Prometheus не будут перенесены, если вы не сохраните старый стек только для чтения.

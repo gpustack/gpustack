@@ -150,6 +150,68 @@ def test_no_prometheus_at_all_is_a_first_class_answer(tmp_path):
     assert cfg.get_prometheus_url() is None
 
 
+def test_external_observability_compose_provides_default_prometheus_query_url(
+    tmp_path, monkeypatch
+):
+    """The external observability Compose stack disables embedded observability
+    and must wire gpustack-server to the Compose Prometheus service by default
+    so native monitoring charts keep a query endpoint."""
+    import re
+    import yaml
+    from gpustack.monitoring.prometheus import prometheus_url
+
+    compose_path = (
+        Path(__file__).resolve().parents[2]
+        / "docker-compose"
+        / "docker-compose.external-observability.yaml"
+    )
+    compose = yaml.safe_load(compose_path.read_text())
+    server_env_entries = compose["services"]["gpustack-server"]["environment"]
+    prometheus_service = compose["services"]["prometheus"]
+    assert prometheus_service is not None
+
+    provided_env = {"GPUSTACK_GRAFANA_URL": "https://grafana.example.com"}
+
+    def expand_compose_var(raw: str) -> str:
+        def repl(match: re.Match) -> str:
+            var, op, fallback = match.group(1), match.group(2), match.group(3)
+            val = provided_env.get(var)
+            if op == ":?":
+                if not val:
+                    raise AssertionError(f"required variable {var} missing: {fallback}")
+                return val
+            if op == ":-":
+                return val if val else fallback
+            return val or ""
+
+        return re.sub(r"\$\{([A-Z0-9_]+)(:\?|:-)([^}]*)\}", repl, raw)
+
+    for name in (
+        "GPUSTACK_DISABLE_BUILTIN_OBSERVABILITY",
+        "GPUSTACK_GRAFANA_URL",
+        "GPUSTACK_PROMETHEUS_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    for entry in server_env_entries:
+        key, _, raw_val = entry.partition("=")
+        monkeypatch.setenv(key, expand_compose_var(raw_val))
+
+    cfg = parse_args(
+        _parse_cli(
+            "start",
+            ["--data-dir", str(tmp_path / "data"), "--gateway-mode", "disabled"],
+        )
+    )
+    assert cfg.disable_builtin_observability is True
+    assert cfg.get_builtin_prometheus_url() is None
+    assert cfg.get_grafana_url() == "https://grafana.example.com"
+    assert cfg.get_prometheus_url() == "http://prometheus:9090"
+
+    monkeypatch.setattr("gpustack.monitoring.prometheus.get_global_config", lambda: cfg)
+    assert prometheus_url() == "http://prometheus:9090"
+
+
 @pytest.mark.parametrize(
     ("environment", "options", "expected"),
     [

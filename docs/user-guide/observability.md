@@ -49,7 +49,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-Before starting, set `GPUSTACK_GRAFANA_URL` to a browser-reachable Grafana URL (not a container-only hostname like `grafana`).
+Before starting, set `GPUSTACK_GRAFANA_URL` to a browser-reachable Grafana URL (not a container-only hostname like `grafana`). The Compose file points `GPUSTACK_PROMETHEUS_URL` to `http://prometheus:9090` on the Compose network by default so GPUStack's native monitoring charts can query Prometheus directly.
 
 Start external Prometheus/Grafana (this disables the built-in stack):
 
@@ -89,8 +89,8 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
    ```
 2. **Import GPUStack dashboards into Grafana**  
    Use the dashboards provided in the `docker-compose/grafana/grafana_dashboards/` directory as a starting point.
-3. **Point GPUStack to your Grafana**  
-   Set `GPUSTACK_GRAFANA_URL` to the externally reachable Grafana URL so dashboard redirects work. This must be a browser-reachable URL.
+3. **Point GPUStack to your Grafana and Prometheus**  
+   Set `GPUSTACK_GRAFANA_URL` to the externally reachable Grafana URL so dashboard redirects work (this must be reachable from the user's browser), and set `GPUSTACK_PROMETHEUS_URL` to the Prometheus base URL reachable from the GPUStack Server so native monitoring charts can query metrics.
 
 ## Accessing Metrics
 
@@ -272,7 +272,7 @@ CLI flags override environment variables, which override YAML. If an override ch
 If you previously used Docker Compose to run Prometheus/Grafana alongside GPUStack:
 
 - **Keep external observability (recommended for continuity)**:  
-  Leave your existing Prometheus/Grafana containers running. Update Prometheus scrape targets to the new GPUStack metrics endpoint and set `GPUSTACK_GRAFANA_URL` to your existing Grafana.
+  Leave your existing Prometheus/Grafana containers running. Update Prometheus scrape targets to the new GPUStack metrics endpoint, set `GPUSTACK_GRAFANA_URL` to your browser-reachable Grafana URL, and set `GPUSTACK_PROMETHEUS_URL` to the Prometheus base URL reachable from the GPUStack Server.
 
 - **Switch to built-in observability**:  
   Stop the old Prometheus/Grafana containers, then use the latest `docker-compose.server.yaml` (GPUStack only). Built-in Grafana/Prometheus will take over. Historical metrics from the old Prometheus will not be migrated unless you keep the old stack read-only.

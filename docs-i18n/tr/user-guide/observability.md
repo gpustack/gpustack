@@ -53,7 +53,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-Başlamadan önce, `GPUSTACK_GRAFANA_URL`'i tarayıcı tarafından erişilebilen bir Grafana URL'sine ayarlayın (`grafana` gibi yalnızca kapsayıcı ana bilgisayar adı değil).
+Başlamadan önce, `GPUSTACK_GRAFANA_URL`'i tarayıcı tarafından erişilebilen bir Grafana URL'sine ayarlayın (`grafana` gibi yalnızca kapsayıcı ana bilgisayar adı değil). Compose dosyası, GPUStack'in yerleşik izleme grafiklerinin doğrudan Prometheus'u sorgulayabilmesi için Compose ağında varsayılan olarak `GPUSTACK_PROMETHEUS_URL` değerini `http://prometheus:9090` olarak ayarlar.
 
 Harici Prometheus/Grafana'yı başlatın (bu, yerleşik yığını devre dışı bırakır):
 
@@ -93,8 +93,8 @@ Zaten harici bir Prometheus/Grafana yığınınız varsa, bunu manuel olarak yap
    ```
 2. **GPUStack kontrol panellerini Grafana'ya aktarın**
    Başlangıç noktası olarak `docker-compose/grafana/grafana_dashboards/` dizininde sağlanan kontrol panellerini kullanın.
-3. **GPUStack'i Grafana'nıza yönlendirin**
-   Kontrol paneli yönlendirmelerinin çalışması için `GPUSTACK_GRAFANA_URL`'i harici olarak erişilebilen Grafana URL'sine ayarlayın. Bu, tarayıcı tarafından erişilebilen bir URL olmalıdır.
+3. **GPUStack'i Grafana ve Prometheus'unuza yönlendirin**
+   Kontrol paneli yönlendirmelerinin çalışması için `GPUSTACK_GRAFANA_URL` değerini tarayıcıdan erişilebilen Grafana URL'sine ayarlayın ve yerleşik izleme grafiklerinin ölçümleri sorgulayabilmesi için `GPUSTACK_PROMETHEUS_URL` değerini GPUStack Sunucusundan erişilebilen Prometheus temel URL'sine ayarlayın.
 
 ## Metriklere Erişim { #accessing-metrics }
 
@@ -276,7 +276,7 @@ Komut satırı seçenekleri ortam değişkenlerinden, ortam değişkenleri de YA
 Daha önce Prometheus/Grafana'yı GPUStack ile birlikte çalıştırmak için Docker Compose'u kullandıysanız:
 
 - **Harici gözlemlenebilirliği koruyun (süreklilik için önerilir)**:
-  Mevcut Prometheus/Grafana konteynerlerinizi çalışır durumda bırakın. Prometheus kazıma hedeflerini yeni GPUStack ölçüm uç noktasına güncelleyin ve `GPUSTACK_GRAFANA_URL`'ı mevcut Grafana'nıza ayarlayın.
+  Mevcut Prometheus/Grafana konteynerlerinizi çalışır durumda bırakın. Prometheus kazıma hedeflerini yeni GPUStack ölçüm uç noktasına güncelleyin, `GPUSTACK_GRAFANA_URL` değerini tarayıcıdan erişilebilen Grafana adresinize ve `GPUSTACK_PROMETHEUS_URL` değerini GPUStack Sunucusundan erişilebilen Prometheus temel URL'sine ayarlayın.
 
 - **Yerleşik gözlemlenebilirliğe geçin**:
   Eski Prometheus/Grafana kapsayıcılarını durdurun, ardından en yeni `docker-compose.server.yaml`'yi (yalnızca GPUStack) kullanın. Yerleşik Grafana/Prometheus görevi devralacak. Eski yığını salt okunur olarak tutmadığınız sürece, eski Prometheus'un geçmiş ölçümleri taşınmayacaktır.
