@@ -1,6 +1,7 @@
 import asyncio
 import json
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import glob
 import hashlib
 import logging
@@ -135,6 +136,7 @@ class ModelFileManager:
         self._config = cfg
         self._clientset = clientset
         self._active_downloads: Dict[int, Tuple] = {}
+        self._mp_manager = None
         self._download_pool = None
 
     async def watch_model_files(self):
@@ -162,17 +164,37 @@ class ModelFileManager:
         # must not inherit the parent's pooled sockets: a forked child keeps
         # half-closed fds alive even after the parent closes its own copies.
         spawn = get_context("spawn")
+        self._start_mp_manager(spawn)
+        self._start_download_pool(spawn)
+
+    def _start_mp_manager(self, spawn=None):
+        if spawn is None:
+            spawn = get_context("spawn")
         self._mp_manager = SyncManager(ctx=spawn)
         self._mp_manager.start(
             initializer=setproctitle.setproctitle,
             initargs=('gpustack_model_file_manager',),
         )
+
+    def _start_download_pool(self, spawn=None):
+        if spawn is None:
+            spawn = get_context("spawn")
         self._download_pool = ProcessPoolExecutor(
             max_workers=min(max_concurrent_downloads, cpu_count()),
             mp_context=spawn,
             initializer=setproctitle.setproctitle,
             initargs=('gpustack_model_file_download',),
         )
+
+    def _recreate_download_pool(self):
+        old_pool = self._download_pool
+        self._download_pool = None
+        if old_pool is not None:
+            try:
+                old_pool.shutdown(wait=False, cancel_futures=False)
+            except Exception as e:
+                logger.debug(f"Error shutting down broken download pool: {e}")
+        self._start_download_pool()
 
     def _handle_model_file_event(self, event: Event):
         mf = ModelFile.model_validate(event.data)
@@ -198,6 +220,12 @@ class ModelFileManager:
             setattr(model_file_update, key, value)
 
         self._clientset.model_files.update(id=id, model_update=model_file_update)
+
+    async def _update_model_file_async(self, id: int, **kwargs) -> None:
+        try:
+            await asyncio.to_thread(self._update_model_file, id, **kwargs)
+        except Exception as e:
+            logger.error(f"Failed to update model file {id} state: {e}")
 
     async def _handle_deletion(self, model_file: ModelFile):
         entry = self._active_downloads.pop(model_file.id, None)
@@ -373,7 +401,7 @@ class ModelFileManager:
             logger.error(
                 f"Failed to delete {model_file.readable_source}(id: {model_file.id}: {e}"
             )
-            await self._update_model_file(
+            await self._update_model_file_async(
                 model_file.id,
                 state=ModelFileStateEnum.ERROR,
                 state_message=f"Deletion failed: {str(e)}",
@@ -412,10 +440,38 @@ class ModelFileManager:
         if model_file.id in self._active_downloads:
             return
 
-        cancel_flag = self._mp_manager.Event()
+        if self._mp_manager is None:
+            self._start_mp_manager()
+        try:
+            cancel_flag = self._mp_manager.Event()
+        except (EOFError, OSError):
+            logger.warning("Download SyncManager unavailable, recreating manager.")
+            self._start_mp_manager()
+            cancel_flag = self._mp_manager.Event()
+
+        if self._download_pool is None:
+            self._start_download_pool()
 
         download_task = ModelFileDownloadTask(model_file, self._config, cancel_flag)
-        future = self._download_pool.submit(download_task.run)
+        try:
+            future = self._download_pool.submit(download_task.run)
+        except BrokenProcessPool:
+            logger.warning(
+                "Download process pool broke before submit, recreating pool."
+            )
+            self._recreate_download_pool()
+            try:
+                future = self._download_pool.submit(download_task.run)
+            except Exception as e:
+                logger.error(f"Failed to submit model file download task: {e}")
+                asyncio.create_task(
+                    self._update_model_file_async(
+                        model_file.id,
+                        state=ModelFileStateEnum.ERROR,
+                        state_message=str(e),
+                    )
+                )
+                return
         self._active_downloads[model_file.id] = (future, cancel_flag)
 
         logger.debug(f"Created download task for {model_file.readable_source}")
@@ -429,7 +485,12 @@ class ModelFileManager:
                 )
             except Exception as e:
                 logger.error(f"Failed to download model file: {e}")
-                await self._update_model_file(
+                if isinstance(e, BrokenProcessPool):
+                    logger.warning(
+                        "Download process pool terminated abruptly, recreating pool."
+                    )
+                    self._recreate_download_pool()
+                await self._update_model_file_async(
                     model_file.id,
                     state=ModelFileStateEnum.ERROR,
                     state_message=str(e),
