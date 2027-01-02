@@ -251,6 +251,40 @@ async def test_system_load_collector_purges_expired_rows_in_batches(monkeypatch)
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_cleanup_continues_a_backlog_without_waiting_for_the_interval(
+    monkeypatch,
+):
+    """One pass is bounded, so a backlog larger than it must be worked off by the
+    following collections rather than by one pass per cleanup interval."""
+    import gpustack.server.system_load as system_load_mod
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    monkeypatch.setattr(system_load_mod, "SYSTEM_LOAD_RETENTION_DAYS", 7)
+    monkeypatch.setattr(system_load_mod, "_CLEANUP_BATCH_SIZE", 2)
+    monkeypatch.setattr(system_load_mod, "_CLEANUP_MAX_BATCHES_PER_PASS", 2)
+    expired_ts = int(datetime.now(timezone.utc).timestamp()) - 8 * 86400
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add_all([SystemLoad(timestamp=expired_ts) for _ in range(9)])
+            await session.commit()
+
+            collector = SystemLoadCollector(cleanup_interval=3600)
+            deleted = [await collector._cleanup_expired(session) for _ in range(3)]
+            assert deleted == [4, 4, 1]
+
+            # Caught up: the interval applies again.
+            session.add(SystemLoad(timestamp=expired_ts))
+            await session.commit()
+            assert await collector._cleanup_expired(session) == 0
+    finally:
+        await engine.dispose()
+
+
 def test_v2_4_0_migration_creates_and_drops_system_loads_indexes():
     import importlib.util
     from pathlib import Path

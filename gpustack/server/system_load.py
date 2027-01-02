@@ -266,6 +266,7 @@ class SystemLoadCollector:
 
         cutoff = int(time.time()) - retention_days * 86400
         deleted_total = 0
+        drained = False
         for _ in range(_CLEANUP_MAX_BATCHES_PER_PASS):
             stmt = (
                 select(SystemLoad.id)
@@ -274,6 +275,7 @@ class SystemLoadCollector:
             )
             expired_ids = list((await session.exec(stmt)).all())
             if not expired_ids:
+                drained = True
                 break
             await session.exec(
                 delete(SystemLoad).where(col(SystemLoad.id).in_(expired_ids))
@@ -281,9 +283,13 @@ class SystemLoadCollector:
             await session.commit()
             deleted_total += len(expired_ids)
             if len(expired_ids) < _CLEANUP_BATCH_SIZE:
+                drained = True
                 break
 
-        self._last_cleanup_monotonic = time.monotonic()
+        if drained:
+            # A pass that stops at its batch limit leaves the interval unarmed,
+            # so the next collection continues with the remaining backlog.
+            self._last_cleanup_monotonic = time.monotonic()
         return deleted_total
 
     async def _collect_once(self) -> List[SystemLoad]:
