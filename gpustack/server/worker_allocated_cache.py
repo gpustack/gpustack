@@ -31,20 +31,22 @@ by node heartbeats.
 """
 
 import asyncio
-import logging
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Dict, Iterable, Iterator, List, Optional, Set
 from uuid import uuid4
 
 from sqlalchemy.orm import load_only
 from sqlmodel import select, or_
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import compute_workers_allocated
 from gpustack.schemas.models import ModelInstance
 from gpustack.server.cache import delete_cache_by_key, locked_cached
 from gpustack.server.db import async_session
+import logging
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,28 @@ CACHE_RAM_KEY = "CacheServiceInstance.worker_ram"
 _cache_ram_lock = asyncio.Lock()
 _cache_ram_revision: Optional[str] = None
 _cache_ram: Dict[int, int] = {}
+_bound_session: ContextVar[Optional[AsyncSession]] = ContextVar(
+    "_worker_allocated_bound_session", default=None
+)
+
+
+@contextmanager
+def bind_allocation_session(session: Optional[AsyncSession]) -> Iterator[None]:
+    """Bind a caller-owned AsyncSession for allocation cache misses in this task.
+
+    Callers that already hold an open DB session wrap allocation lookups in this
+    context manager so cache misses reuse that session instead of opening a
+    nested pool connection, while preserving 1-argument lookup signatures for
+    callers and test stubs.
+    """
+    if session is None:
+        yield
+        return
+    token = _bound_session.set(session)
+    try:
+        yield
+    finally:
+        _bound_session.reset(token)
 
 
 def _cache_key_for(worker_id: int) -> str:
@@ -124,14 +148,28 @@ def model_bindings_statement(worker_ids: List[int], *columns):
     )
 
 
-async def _query_model_allocations(worker_ids: List[int]) -> Dict[int, Allocated]:
-    async with async_session() as session:
+async def _query_model_allocations(
+    worker_ids: List[int], *, session: Optional[AsyncSession] = None
+) -> Dict[int, Allocated]:
+    if session is None:
+        bound = _bound_session.get()
+        if bound is not None:
+            rows = (await bound.exec(model_bindings_statement(worker_ids))).all()
+        else:
+            async with async_session() as new_session:
+                rows = (
+                    await new_session.exec(model_bindings_statement(worker_ids))
+                ).all()
+    else:
         rows = (await session.exec(model_bindings_statement(worker_ids))).all()
     return compute_workers_allocated(rows, worker_ids)
 
 
 async def _fill_model_allocations(
-    entries: Dict[int, _AllocationEntry], worker_ids: List[int]
+    entries: Dict[int, _AllocationEntry],
+    worker_ids: List[int],
+    *,
+    session: Optional[AsyncSession] = None,
 ) -> None:
     async with AsyncExitStack() as stack:
         missing = []
@@ -144,20 +182,23 @@ async def _fill_model_allocations(
         if not missing:
             return
 
-        values = await _query_model_allocations(missing)
+        values = await _query_model_allocations(missing, session=session)
         for worker_id, value in values.items():
             entries[worker_id].value = value
 
 
 async def _get_model_workers_allocated(
-    worker_ids: Iterable[int], *, allow_partial: bool = False
+    worker_ids: Iterable[int],
+    *,
+    allow_partial: bool = False,
+    session: Optional[AsyncSession] = None,
 ) -> Dict[int, Allocated]:
     entries = await _allocation_entries(worker_ids)
     missing = [wid for wid, entry in entries.items() if entry.value is None]
     for start in range(0, len(missing), _ALLOCATION_BATCH_SIZE):
         batch = missing[start : start + _ALLOCATION_BATCH_SIZE]
         try:
-            await _fill_model_allocations(entries, batch)
+            await _fill_model_allocations(entries, batch, session=session)
         except Exception:
             if not allow_partial:
                 raise
@@ -167,7 +208,9 @@ async def _get_model_workers_allocated(
     }
 
 
-async def _get_model_worker_allocated(worker_id: int) -> Allocated:
+async def _get_model_worker_allocated(
+    worker_id: int, *, session: Optional[AsyncSession] = None
+) -> Allocated:
     # Watch events only need one worker. Avoid a batch and its lock on a hit.
     entry = await _model_cache.get_from_cache(_cache_key_for(worker_id))
     if entry is not None:
@@ -176,7 +219,7 @@ async def _get_model_worker_allocated(worker_id: int) -> Allocated:
         async with entry.lock:
             if entry.value is not None:
                 return entry.value
-    return (await _get_model_workers_allocated([worker_id]))[worker_id]
+    return (await _get_model_workers_allocated([worker_id], session=session))[worker_id]
 
 
 @locked_cached(key=CACHE_RAM_KEY)
@@ -185,7 +228,9 @@ async def _get_cache_ram_revision() -> str:
     return uuid4().hex
 
 
-async def _get_cache_workers_ram() -> Dict[int, int]:
+async def _get_cache_workers_ram(
+    *, session: Optional[AsyncSession] = None
+) -> Dict[int, int]:
     """Share one reservation snapshot across worker lists and watch subscribers."""
     from gpustack.server.cache_service_resources import get_cache_ram_by_worker
 
@@ -196,7 +241,14 @@ async def _get_cache_workers_ram() -> Dict[int, int]:
     async with _cache_ram_lock:
         revision = await _get_cache_ram_revision()
         if revision != _cache_ram_revision:
-            async with async_session() as session:
+            if session is None:
+                bound = _bound_session.get()
+                if bound is not None:
+                    ram = await get_cache_ram_by_worker(bound)
+                else:
+                    async with async_session() as new_session:
+                        ram = await get_cache_ram_by_worker(new_session)
+            else:
                 ram = await get_cache_ram_by_worker(session)
             # A commit can invalidate the revision while this read is in flight.
             # Keep its original revision so subsequent readers reload the snapshot.
@@ -221,36 +273,48 @@ def _with_ram(allocated: Allocated, ram: int = 0) -> Allocated:
     )
 
 
-async def get_worker_model_allocated(worker_id: int) -> Allocated:
+async def get_worker_model_allocated(
+    worker_id: int, *, session: Optional[AsyncSession] = None
+) -> Allocated:
     """Read model allocations without loading cache-service RAM claims."""
-    return _with_ram(await _get_model_worker_allocated(worker_id))
+    return _with_ram(await _get_model_worker_allocated(worker_id, session=session))
 
 
 async def get_workers_model_allocated(
     worker_ids: Iterable[int],
+    *,
+    session: Optional[AsyncSession] = None,
 ) -> Dict[int, Allocated]:
     """Read model allocations by worker without loading cache-service RAM claims."""
-    models = await _get_model_workers_allocated(worker_ids)
+    models = await _get_model_workers_allocated(worker_ids, session=session)
     return {wid: _with_ram(model) for wid, model in models.items()}
 
 
-async def get_worker_allocated(worker_id: int) -> Allocated:
+async def get_worker_allocated(
+    worker_id: int, *, session: Optional[AsyncSession] = None
+) -> Allocated:
     """Combine cached model allocations with committed cache reservations."""
-    model_allocated = await _get_model_worker_allocated(worker_id)
-    cache_ram = await _get_cache_workers_ram()
+    model_allocated = await _get_model_worker_allocated(worker_id, session=session)
+    cache_ram = await _get_cache_workers_ram(session=session)
     return _with_ram(model_allocated, cache_ram.get(worker_id, 0))
 
 
-async def get_workers_allocated(worker_ids: Iterable[int]) -> Dict[int, Allocated]:
+async def get_workers_allocated(
+    worker_ids: Iterable[int],
+    *,
+    session: Optional[AsyncSession] = None,
+) -> Dict[int, Allocated]:
     """Share the reservation snapshot with single-worker and watch lookups.
 
     Workers whose model allocations cannot be read are omitted, so callers can
     conservatively report their capacity as unavailable.
     """
-    models = await _get_model_workers_allocated(worker_ids, allow_partial=True)
+    models = await _get_model_workers_allocated(
+        worker_ids, allow_partial=True, session=session
+    )
     if not models:
         return {}
-    cache_ram = await _get_cache_workers_ram()
+    cache_ram = await _get_cache_workers_ram(session=session)
     return {
         wid: _with_ram(model, cache_ram.get(wid, 0)) for wid, model in models.items()
     }

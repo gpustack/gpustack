@@ -51,6 +51,7 @@ from gpustack.api.tenant import (
 from gpustack.schemas.clusters import Cluster, ClusterTopology
 from gpustack.schemas.workers import Worker
 from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_allocated_cache import bind_allocation_session
 from gpustack.server.worker_derived_cache import (
     WorkerDerivedCache,
     release_clean_read_transaction,
@@ -315,15 +316,16 @@ async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: i
     async def _load() -> Tuple[Tuple[object, Any], bool]:
         workers = await _cluster_workers(session, ctx, id)
         await release_clean_read_transaction(session)
-        if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
-            payload, capacity_complete = await _view_public_json(
-                cluster_topology, workers, gather_refs
-            )
-            return (cluster_updated_at, payload), capacity_complete
-        return (
-            cluster_updated_at,
-            await _view_public(cluster_topology, workers, gather_refs),
-        ), False
+        with bind_allocation_session(session):
+            if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
+                payload, capacity_complete = await _view_public_json(
+                    cluster_topology, workers, gather_refs
+                )
+                return (cluster_updated_at, payload), capacity_complete
+            return (
+                cluster_updated_at,
+                await _view_public(cluster_topology, workers, gather_refs),
+            ), False
 
     _, body = await _TOPOLOGY_VIEW_STORE.get_or_load(
         session,
@@ -396,9 +398,9 @@ async def preview_cluster_topology(
     assert_cluster_writable(ctx, cluster)
     topology = body.topology if body and body.topology is not None else cluster.topology
     workers = await _cluster_workers(session, ctx, id)
-    return await _view_public(
-        topology, workers, await _gather_references(session, ctx, id)
-    )
+    gather_refs = await _gather_references(session, ctx, id)
+    with bind_allocation_session(session):
+        return await _view_public(topology, workers, gather_refs)
 
 
 def _layers_public(
@@ -779,9 +781,9 @@ async def set_cluster_topology_locations(
     ]
 
     refreshed = await _cluster_workers(session, ctx, id)
-    return LocationsPublic(
-        previous=inverse,
-        topology=await _view_public(
-            cluster.topology, refreshed, await _gather_references(session, ctx, id)
-        ),
-    )
+    gather_refs = await _gather_references(session, ctx, id)
+    with bind_allocation_session(session):
+        return LocationsPublic(
+            previous=inverse,
+            topology=await _view_public(cluster.topology, refreshed, gather_refs),
+        )

@@ -183,7 +183,7 @@ def compute_allocatable(
 class GPUVram:
     """The claimed and remaining VRAM of one GPU, in bytes."""
 
-    allocated: int = 0
+    allocated: Optional[int] = 0
     # None when the capacity of the GPU is unknown.
     allocatable: Optional[int] = None
 
