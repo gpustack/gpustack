@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 import json
 import os
+import sys
 import uuid
 from pathlib import Path
 
@@ -353,8 +354,9 @@ class Worker:
             run_asyncio(self.start_async())
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
-        except Exception as e:
-            logger.error(f"Error serving worker APIs: {e}")
+        except Exception:
+            logger.exception("Error serving worker APIs")
+            sys.exit(1)
         finally:
             logger.info("Worker has shut down.")
 
@@ -377,6 +379,9 @@ class Worker:
             json.dumps(fields, indent=2, ensure_ascii=False),
         )
 
+    async def _graceful_shutdown(self) -> None:
+        await asyncio.to_thread(self._stop_trace_proxy)
+
     async def start_async(self):
         """
         Start the worker.
@@ -386,7 +391,10 @@ class Worker:
 
         # Periodic threads use this loop to run coroutines, e.g. tunnel updates.
         self._loop = asyncio.get_running_loop()
-        add_signal_handlers_in_loop()
+        add_signal_handlers_in_loop(
+            on_shutdown=self._graceful_shutdown,
+            graceful_exit=True,
+        )
 
         # Check version compatibility with server before registration
         await self._worker_manager.check_server_version()

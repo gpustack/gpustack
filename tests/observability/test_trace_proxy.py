@@ -949,7 +949,9 @@ async def test_worker_trace_proxy_lifecycle_runs_off_event_loop(monkeypatch):
     worker._config = SimpleNamespace(reload_worker_config=MagicMock())
     worker._default_config = None
     worker.log_worker_config = MagicMock(side_effect=RuntimeError("startup failed"))
-    monkeypatch.setattr(worker_module, "add_signal_handlers_in_loop", lambda: None)
+    monkeypatch.setattr(
+        worker_module, "add_signal_handlers_in_loop", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(worker_module, "run_periodically_in_thread", MagicMock())
     loop_thread = get_ident()
     calls = []
