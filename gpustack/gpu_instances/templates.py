@@ -1,16 +1,20 @@
 import asyncio
 import hashlib
 import json
-from typing import Any, Dict, FrozenSet, List, Union
+import logging
+from typing import Any, Dict, FrozenSet, List, Tuple, Union
 
 import aiofiles
 import yaml
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.utils.compat_importlib import pkg_resources
 from gpustack.schemas.common import ItemList
 from gpustack.schemas import GPUInstanceTemplate
 from gpustack.schemas.gpu_instance_templates import GPUInstanceSpecTemplate
-from sqlmodel.ext.asyncio.session import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 # Canonical SHA-256 fingerprints of the current built-in templates shipped in
 # gpu-instance-templates.yaml. Used at startup and in offline drift tests to
@@ -244,33 +248,209 @@ async def get_builtin_templates() -> List[GPUInstanceTemplate]:
     return page.items
 
 
-async def sync_builtin_templates_to_db(session: AsyncSession):
-    """
-    Syncs the built-in GPU instance templates to the database.
+async def _create_builtin_template_row(
+    session: AsyncSession,
+    template: GPUInstanceTemplate,
+) -> None:
+    row = GPUInstanceTemplate(
+        name=template.name,
+        display_name=template.display_name,
+        description=template.description,
+        manufacturer=template.manufacturer,
+        owner_principal_id=None,
+        spec=normalize_template_spec(template.spec),
+    )
+    await GPUInstanceTemplate.create(
+        session=session,
+        source=row,
+        auto_commit=False,
+    )
 
-    Only creates templates that do not already exist in the database,
-    ensuring that built-in templates are always available without overwriting any user-defined templates.
-    """
 
-    templates = await get_builtin_templates()
+async def _update_builtin_template_row(
+    session: AsyncSession,
+    row: GPUInstanceTemplate,
+    template: GPUInstanceTemplate,
+) -> None:
+    await row.update(
+        session=session,
+        source={
+            "display_name": template.display_name,
+            "description": template.description,
+            "manufacturer": template.manufacturer,
+            "spec": normalize_template_spec(template.spec),
+        },
+        auto_commit=False,
+    )
+
+
+async def _delete_template_rows(
+    session: AsyncSession,
+    rows: List[GPUInstanceTemplate],
+) -> int:
+    for row in rows:
+        await row.delete(session=session, auto_commit=False)
+    return len(rows)
+
+
+async def _reconcile_duplicate_template_rows(
+    session: AsyncSession,
+    template: GPUInstanceTemplate,
+    rows: List[GPUInstanceTemplate],
+    current_fp: str,
+    superseded_fps: FrozenSet[str],
+) -> Tuple[int, int]:
+    """Reconcile multiple active global rows sharing a built-in template name.
+
+    Preserves every admin-edited row, keeps the lowest-id current row when one
+    exists, or refreshes the lowest-id superseded row in place while deleting
+    redundant unmodified built-in duplicates.
+
+    Returns:
+        A tuple of ``(refreshed_count, deduplicated_count)``.
+    """
+    current_rows: List[GPUInstanceTemplate] = []
+    superseded_rows: List[GPUInstanceTemplate] = []
+    edited_rows: List[GPUInstanceTemplate] = []
+
+    for row in rows:
+        row_fp = compute_template_fingerprint(row)
+        if row_fp == current_fp:
+            current_rows.append(row)
+        elif row_fp in superseded_fps:
+            superseded_rows.append(row)
+        else:
+            edited_rows.append(row)
+
+    if edited_rows:
+        redundant = current_rows + superseded_rows
+        return 0, await _delete_template_rows(session, redundant)
+
+    if current_rows:
+        redundant = current_rows[1:] + superseded_rows
+        return 0, await _delete_template_rows(session, redundant)
+
+    await _update_builtin_template_row(session, superseded_rows[0], template)
+    deleted = await _delete_template_rows(session, superseded_rows[1:])
+    return 1, deleted
+
+
+async def _reconcile_current_templates(
+    session: AsyncSession,
+    templates: List[GPUInstanceTemplate],
+    existing_by_name: Dict[str, List[GPUInstanceTemplate]],
+) -> Tuple[int, int, int]:
+    """Create missing built-ins, refresh unmodified superseded rows, and deduplicate."""
+    created = 0
+    refreshed = 0
+    deduplicated = 0
+
     for template in reversed(templates):
-        # Skip templates without a name.
-        if not template.name:
-            continue
+        name = template.name
+        current_fp = BUILTIN_TEMPLATE_CURRENT_FINGERPRINTS.get(
+            name
+        ) or compute_template_fingerprint(template)
+        superseded_fps = BUILTIN_TEMPLATE_SUPERSEDED_FINGERPRINTS.get(name, frozenset())
+        rows = existing_by_name.get(name, [])
 
-        existed = await GPUInstanceTemplate.exist_by_fields(
-            session=session,
-            fields={
-                "owner_principal_id": None,
-                "name": template.name,
-            },
-        )
-        if existed:
-            continue
+        if not rows:
+            await _create_builtin_template_row(session, template)
+            created += 1
+        elif len(rows) == 1:
+            if compute_template_fingerprint(rows[0]) in superseded_fps:
+                await _update_builtin_template_row(session, rows[0], template)
+                refreshed += 1
+        else:
+            dup_refreshed, dup_deleted = await _reconcile_duplicate_template_rows(
+                session=session,
+                template=template,
+                rows=rows,
+                current_fp=current_fp,
+                superseded_fps=superseded_fps,
+            )
+            refreshed += dup_refreshed
+            deduplicated += dup_deleted
 
-        # Ensure the owner_principal_id is set to None for built-in templates.
-        template.owner_principal_id = None
-        await GPUInstanceTemplate.create(
-            session=session,
-            source=template,
+    return created, refreshed, deduplicated
+
+
+async def _reconcile_retired_templates(
+    session: AsyncSession,
+    current_names: FrozenSet[str],
+    existing_by_name: Dict[str, List[GPUInstanceTemplate]],
+) -> int:
+    """Delete unmodified active global rows for retired built-in templates."""
+    retired = 0
+    for name, superseded_fps in BUILTIN_TEMPLATE_SUPERSEDED_FINGERPRINTS.items():
+        if name in current_names:
+            continue
+        for row in existing_by_name.get(name, []):
+            if compute_template_fingerprint(row) in superseded_fps:
+                await row.delete(session=session, auto_commit=False)
+                retired += 1
+    return retired
+
+
+async def _sync_builtin_templates_unlocked(session: AsyncSession) -> bool:
+    """Reconcile built-in GPU instance templates without committing.
+
+    Args:
+        session: Caller-owned async database session.
+
+    Returns:
+        ``True`` if any template rows were created, refreshed, retired, or
+        deduplicated and require a commit; ``False`` if the database is already
+        up to date.
+    """
+    templates = [t for t in await get_builtin_templates() if t.name]
+    current_names = frozenset(t.name for t in templates)
+
+    statement = (
+        select(GPUInstanceTemplate)
+        .where(
+            col(GPUInstanceTemplate.owner_principal_id).is_(None),
+            col(GPUInstanceTemplate.deleted_at).is_(None),
         )
+        .order_by(col(GPUInstanceTemplate.id).asc())
+    )
+    existing_rows = (await session.exec(statement)).all()
+
+    existing_by_name: Dict[str, List[GPUInstanceTemplate]] = {}
+    for row in existing_rows:
+        existing_by_name.setdefault(row.name, []).append(row)
+
+    created, refreshed, deduplicated = await _reconcile_current_templates(
+        session=session,
+        templates=templates,
+        existing_by_name=existing_by_name,
+    )
+    retired = await _reconcile_retired_templates(
+        session=session,
+        current_names=current_names,
+        existing_by_name=existing_by_name,
+    )
+
+    dirty = (created + refreshed + deduplicated + retired) > 0
+    if dirty:
+        logger.info(
+            "Synced built-in GPU instance templates: created=%d, refreshed=%d, "
+            "retired=%d, deduplicated=%d",
+            created,
+            refreshed,
+            retired,
+            deduplicated,
+        )
+    return dirty
+
+
+async def sync_builtin_templates_to_db(session: AsyncSession) -> None:
+    """Sync built-in GPU instance templates to the database.
+
+    Creates missing built-in templates, refreshes unmodified superseded global
+    rows in place, removes unmodified retired built-ins, and deduplicates
+    redundant unmodified global rows while preserving admin edits and
+    tenant-owned rows. Commits once only when database writes occurred.
+    """
+    dirty = await _sync_builtin_templates_unlocked(session)
+    if dirty:
+        await session.commit()
