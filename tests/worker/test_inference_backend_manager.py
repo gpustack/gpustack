@@ -507,3 +507,68 @@ def test_create_event_adds_new_org_scope():
 
     view = manager.get_backend_by_name("vLLM", 42)
     assert set(view.version_configs.root.keys()) == {"0.11.0", "a-custom"}
+
+
+def test_init_rejects_error_envelope_dict_and_retries_until_list_returned(monkeypatch):
+    """An HTTP-200 JSON error object (e.g. {'code': 500, 'message': '...'})
+    must not iterate over dict keys as InferenceBackend models, and transient
+    init failures must retry rather than crashing the worker."""
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_RETRY_WAIT_SECONDS", 0.0
+    )
+    platform_row = create_backend(id=1, version_configs={"0.11.0": built_in_version()})
+
+    error_resp = MagicMock()
+    error_resp.json.return_value = {
+        "code": 503,
+        "reason": "ServiceUnavailable",
+        "message": "upstream busy",
+    }
+    ok_resp = MagicMock()
+    ok_resp.json.return_value = [platform_row.model_dump(mode="json")]
+
+    clientset = MagicMock()
+    clientset.http_client.get_httpx_client.return_value.get.side_effect = [
+        error_resp,
+        ok_resp,
+    ]
+
+    manager = InferenceBackendManager(clientset)
+
+    assert clientset.http_client.get_httpx_client.return_value.get.call_count == 2
+    view = manager.get_backend_by_name("vLLM")
+    assert view is not None
+    assert set(view.version_configs.root.keys()) == {"0.11.0"}
+
+
+def test_init_exhaustion_degrades_to_empty_cache_and_self_heals_on_lookup(monkeypatch):
+    """When all startup attempts fail under a fleet registration burst, the
+    manager keeps the worker alive with an empty cache and populates on demand
+    once the server becomes reachable."""
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_MAX_ATTEMPTS", 3
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_RETRY_WAIT_SECONDS", 0.0
+    )
+    platform_row = create_backend(id=1, version_configs={"0.11.0": built_in_version()})
+
+    bad_resp = MagicMock()
+    bad_resp.raise_for_status.side_effect = RuntimeError("503 Service Unavailable")
+
+    clientset = MagicMock()
+    http = clientset.http_client.get_httpx_client.return_value
+    http.get.return_value = bad_resp
+
+    manager = InferenceBackendManager(clientset)
+    assert http.get.call_count == 3
+    assert manager.backends_cache == {}
+    assert manager._last_refresh == 0.0
+
+    # Server recovers: even a Platform-scoped lookup (owner_principal_id=None)
+    # triggers an immediate refresh and populates the cache.
+    serve_rows(manager, [platform_row])
+    view = manager.get_backend_by_name("vLLM")
+    assert view is not None
+    assert set(view.version_configs.root.keys()) == {"0.11.0"}
+    assert http.get.call_count == 4
