@@ -2,6 +2,7 @@ from typing import Optional, Tuple
 
 from kubernetes_asyncio import client
 
+from gpustack import envs
 from gpustack.schemas.principals import (
     PLATFORM_PRINCIPAL_NAME,
     Principal,
@@ -22,9 +23,9 @@ def _hoist_meta(spec: dict, owner) -> dict:
     ``spec``. Each CRD-bound dict_* function calls this so the on-wire
     payload matches the Go shape.
     """
-    if getattr(owner, "display_name") is not None:
+    if owner.display_name is not None:
         spec["displayName"] = owner.display_name
-    if getattr(owner, "description") is not None:
+    if owner.description is not None:
         spec["description"] = owner.description
     return spec
 
@@ -119,15 +120,79 @@ def get_k8s_client_config(
     return api_config
 
 
+def _is_watch_query(query_params) -> bool:
+    if not query_params:
+        return False
+    items = query_params.items() if isinstance(query_params, dict) else query_params
+    for item in items:
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == "watch":
+            if str(item[1]).lower() in ("true", "1"):
+                return True
+    return False
+
+
+class _BoundedApiClient(client.api_client.ApiClient):
+    """ApiClient enforcing a default request timeout on non-watch calls."""
+
+    def __init__(
+        self,
+        configuration=None,
+        *,
+        default_request_timeout: Optional[float] = None,
+        **kwargs,
+    ):
+        super().__init__(configuration=configuration, **kwargs)
+        self._default_request_timeout = default_request_timeout
+
+    def request(
+        self,
+        method,
+        url,
+        query_params=None,
+        headers=None,
+        post_params=None,
+        body=None,
+        _preload_content=True,
+        _request_timeout=None,
+    ):
+        if (
+            _request_timeout is None
+            and self._default_request_timeout is not None
+            and self._default_request_timeout > 0
+            and _preload_content is not False
+            and not _is_watch_query(query_params)
+        ):
+            _request_timeout = self._default_request_timeout
+        return super().request(
+            method,
+            url,
+            query_params=query_params,
+            headers=headers,
+            post_params=post_params,
+            body=body,
+            _preload_content=_preload_content,
+            _request_timeout=_request_timeout,
+        )
+
+
 def get_k8s_client(
     server_api_port: int,
     cluster_id: int,
     cluster_registration_token: str,
+    request_timeout: Optional[float] = None,
 ) -> client.api_client.ApiClient:
+    default_timeout = (
+        envs.GPU_INSTANCE_CLUSTER_REQUEST_TIMEOUT
+        if request_timeout is None
+        else request_timeout
+    )
     api_config = get_k8s_client_config(
         server_api_port, cluster_id, cluster_registration_token
     )
-    api = client.api_client.ApiClient(configuration=api_config)
+    api = _BoundedApiClient(
+        configuration=api_config,
+        default_request_timeout=default_timeout,
+    )
     api.user_agent = "gpustack/gpustack"
     return api
 
