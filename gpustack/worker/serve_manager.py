@@ -7368,7 +7368,10 @@ def _resolve_engine_api_headers(
     parameters = model.backend_parameters or []
     injected = (mi.injected_backend_parameters or []) if mi is not None else []
     env = model.env or {}
-    family = require_backend_family(get_backend(model), backend_family, role=role)
+    try:
+        family = require_backend_family(get_backend(model), backend_family, role=role)
+    except ValueError:
+        family = get_backend(model)
     if family == BackendEnum.SGLANG:
         version = get_engine_version(model)
         key, _ = sglang_sleep_keys(parameters, env, version)
@@ -7710,9 +7713,7 @@ def is_inference_ready(
                 f"with status {response.status_code} for endpoint {endpoint_path}"
             )
         finally:
-            close = getattr(response, "close", None)
-            if close is not None:
-                close()
+            _close_response(response)
     except Exception as e:
         logger.debug(
             f"Error checking model instance {mi.name} inference at {endpoint_path}: {e}"
