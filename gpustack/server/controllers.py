@@ -4769,23 +4769,11 @@ async def find_scale_down_candidates(
         if pairing_max_score is None:
             pairing_max_score = envs.SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE
 
-        if session is None:
-            async with async_session() as owned_session:
-                final_candidates = await _score_scale_down_with_session(
-                    owned_session,
-                    instances,
-                    model,
-                    roles=roles,
-                    peers=peers,
-                    status_max_score=status_max_score,
-                    offload_max_score=offload_max_score,
-                    placement_max_score=placement_max_score,
-                    pairing_max_score=pairing_max_score,
-                    total_max_score=total_max_score,
-                )
-        else:
-            final_candidates = await _score_scale_down_with_session(
-                session,
+        async def _run_scoring(
+            active_session: AsyncSession,
+        ) -> List[ModelInstanceScore]:
+            return await _score_scale_down_with_session(
+                active_session,
                 instances,
                 model,
                 roles=roles,
@@ -4796,6 +4784,12 @@ async def find_scale_down_candidates(
                 pairing_max_score=pairing_max_score,
                 total_max_score=total_max_score,
             )
+
+        if session is None:
+            async with async_session() as owned_session:
+                final_candidates = await _run_scoring(owned_session)
+        else:
+            final_candidates = await _run_scoring(session)
         final_candidates = sorted(
             final_candidates, key=lambda x: x.score, reverse=False
         )
@@ -4805,6 +4799,11 @@ async def find_scale_down_candidates(
             f"Failed to find scale down candidates for model {model.name}: {e}"
         )
         logger.error(state_message)
+        if session is not None:
+            # Queries executed on the caller's open transaction may leave it in
+            # an aborted state; propagate so the caller does not issue writes
+            # on a poisoned session.
+            raise
         return []
 
 

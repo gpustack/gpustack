@@ -44,15 +44,17 @@ class StatusScorer(ModelInstanceScorer):
         )
         worker_map = {}
         if worker_ids:
+
+            async def _get_workers(sess: AsyncSession) -> List[Worker]:
+                return await Worker.all_by_ids(
+                    sess, worker_ids, options=[defer(Worker.status)]
+                )
+
             if self._session is None:
                 async with async_session() as db_session:
-                    workers = await Worker.all_by_ids(
-                        db_session, worker_ids, options=[defer(Worker.status)]
-                    )
+                    workers = await _get_workers(db_session)
             else:
-                workers = await Worker.all_by_ids(
-                    self._session, worker_ids, options=[defer(Worker.status)]
-                )
+                workers = await _get_workers(self._session)
             worker_map = {worker.id: worker for worker in workers}
 
         scored_instances = []

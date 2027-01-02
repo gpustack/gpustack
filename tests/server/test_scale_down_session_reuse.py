@@ -300,3 +300,39 @@ async def test_scale_down_callers_forward_session_to_find_scale_down_candidates(
             assert captured_sessions[-1] is caller_session
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_find_scale_down_candidates_reraises_on_caller_session_error(monkeypatch):
+    engine = await _make_scale_down_engine()
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as caller_session:
+            model = Model(
+                id=1,
+                name="m-err",
+                replicas=1,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/repo",
+            )
+            i1 = ModelInstance(
+                id=41,
+                name="m-err-1",
+                model_id=1,
+                model_name="m-err",
+                worker_id=1,
+                state=ModelInstanceStateEnum.RUNNING,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/repo",
+            )
+
+            async def boom(*_args, **_kwargs):
+                raise RuntimeError("db failure on caller session")
+
+            monkeypatch.setattr(controllers, "load_resource_view", boom)
+
+            with pytest.raises(RuntimeError, match="db failure on caller session"):
+                await controllers.find_scale_down_candidates(
+                    [i1], model, session=caller_session
+                )
+    finally:
+        await engine.dispose()

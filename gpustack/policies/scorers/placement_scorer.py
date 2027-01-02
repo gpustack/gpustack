@@ -138,19 +138,19 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         ):
             return {wid: self._worker_map[wid] for wid in unique_ids}
         options = [defer(Worker.status)] if defer_status else None
+
+        async def _get_workers(sess: AsyncSession) -> List[Worker]:
+            return (
+                await Worker.all_by_ids(sess, unique_ids, options=options)
+                if options
+                else await Worker.all_by_ids(sess, unique_ids)
+            )
+
         if self._session is None:
             async with async_session() as db_session:
-                workers = (
-                    await Worker.all_by_ids(db_session, unique_ids, options=options)
-                    if options
-                    else await Worker.all_by_ids(db_session, unique_ids)
-                )
+                workers = await _get_workers(db_session)
         else:
-            workers = (
-                await Worker.all_by_ids(self._session, unique_ids, options=options)
-                if options
-                else await Worker.all_by_ids(self._session, unique_ids)
-            )
+            workers = await _get_workers(self._session)
         return {worker.id: worker for worker in workers}
 
     async def score_instances(
