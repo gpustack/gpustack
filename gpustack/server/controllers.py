@@ -9809,7 +9809,19 @@ class WorkerProvisioningController:
             ):
                 return
             for field_name, value in updates.items():
-                setattr(current, field_name, value)
+                if field_name == "provider_config" and isinstance(value, dict):
+                    merged_cfg = dict(current.provider_config or {})
+                    for cfg_key, cfg_val in value.items():
+                        if (
+                            cfg_key == "volume_ids"
+                            and not cfg_val
+                            and merged_cfg.get("volume_ids")
+                        ):
+                            continue
+                        merged_cfg[cfg_key] = cfg_val
+                    current.provider_config = merged_cfg
+                else:
+                    setattr(current, field_name, value)
             cluster = getattr(current, "cluster", None)
             if cluster_provisioned and cluster is not None:
                 if cluster.state != ClusterStateEnum.PROVISIONED:
@@ -9923,11 +9935,12 @@ class WorkerProvisioningController:
         if loaded is None:
             return
         worker, credential, preloaded_ssh_key = loaded
-        client = get_client_from_provider(
-            worker.cluster.provider,
-            credential=credential,
-        )
+        client: Optional[ProviderClientBase] = None
         try:
+            client = get_client_from_provider(
+                worker.cluster.provider,
+                credential=credential,
+            )
             if worker.state == WorkerStateEnum.PENDING:
                 await self.check_server_external_url(worker.cluster.server_url)
 
@@ -9973,7 +9986,8 @@ class WorkerProvisioningController:
                 if current is not None:
                     await self._mark_worker_error(session, current, e)
         finally:
-            await self._close_provider_client(client)
+            if client is not None:
+                await self._close_provider_client(client)
 
     @staticmethod
     async def _mark_worker_error(

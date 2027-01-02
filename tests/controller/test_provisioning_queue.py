@@ -368,6 +368,48 @@ async def test_instance_creation_failure_reports_the_provider_error(
     client.create_instance.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_provider_client_construction_failure_parks_the_worker_in_error(
+    database, monkeypatch
+):
+    await _seed()
+    client = _client()
+    async with _running(monkeypatch, client, backoff=0.01):
+        monkeypatch.setattr(
+            controllers,
+            "get_client_from_provider",
+            MagicMock(side_effect=ValueError("malformed provider credential")),
+        )
+        await _update(state_message="trigger")
+        await _eventually(lambda: _state_is(WorkerStateEnum.ERROR))
+
+    assert "malformed provider credential" in (await _load()).state_message
+
+
+@pytest.mark.asyncio
+async def test_persist_polled_provisioning_preserves_concurrent_provider_config_keys(
+    database,
+):
+    await _seed(provider_config={"concurrent_tag": "keep", "volume_ids": ["vol-1"]})
+
+    await controllers.WorkerProvisioningController._persist_polled_provisioning(
+        1,
+        updates={
+            "provider_config": {"ssh_host": "198.51.100.5", "volume_ids": []},
+            "state": WorkerStateEnum.INITIALIZING,
+        },
+        cluster_provisioned=False,
+    )
+
+    refreshed = await _load()
+    assert refreshed.state == WorkerStateEnum.INITIALIZING
+    assert refreshed.provider_config == {
+        "concurrent_tag": "keep",
+        "volume_ids": ["vol-1"],
+        "ssh_host": "198.51.100.5",
+    }
+
+
 async def _state_is(state):
     return (await _load()).state == state
 
