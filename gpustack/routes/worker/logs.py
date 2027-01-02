@@ -212,6 +212,14 @@ async def _group_log_generator(paths: List[str], options: LogOptions):
                 yield line
 
 
+def _start_log_reader(reads, paths, options):
+    if options.tail > 0:
+        lines = tail_log_generator([Path(p) for p in paths], options)
+    else:
+        lines = _group_log_generator(paths, options)
+    reads[asyncio.create_task(anext(lines))] = lines
+
+
 async def merged_log_generator(
     log_path_groups: List[List[str]],
     options: LogOptions,
@@ -230,18 +238,15 @@ async def merged_log_generator(
         options,
         stop_event=stop_event,
         drain_on_stop=container_source is not None and options.follow,
+        # A finite replay has no monitor that could introduce another group.
+        batch_replay=len(log_path_groups) == 1
+        and not options.follow
+        and options.tail <= 0,
     )
     reads = {}
 
-    def start_reader(paths):
-        if options.tail > 0:
-            lines = tail_log_generator([Path(p) for p in paths], options)
-        else:
-            lines = _group_log_generator(paths, options)
-        reads[asyncio.create_task(anext(lines))] = lines
-
     for paths in log_path_groups:
-        start_reader(paths)
+        _start_log_reader(reads, paths, options)
 
     monitor = None
     if container_source is not None and options.follow:
@@ -261,20 +266,30 @@ async def merged_log_generator(
                 files = monitor.result()
                 monitor = None
                 if files:
-                    start_reader([str(path) for path in files])
+                    _start_log_reader(reads, [str(path) for path in files], options)
                     if not stop_event.is_set():
                         monitor = asyncio.create_task(
                             monitor_container_content(container_source, stop_event)
                         )
             for task in done:
-                lines = reads.pop(task)
+                lines = reads[task]
                 try:
                     chunk = task.result()
                 except StopAsyncIteration:
+                    del reads[task]
                     continue
                 except Exception as exc:
+                    del reads[task]
                     logger.error(f"Error reading logs: {exc}")
                     continue
+                if options.batch_replay and isinstance(chunk, list):
+                    # Keep the reader registered for cleanup during partial delivery.
+                    # Start the next read only when yielding the last buffered line.
+                    for line in chunk[:-1]:
+                        yield line
+                        await asyncio.sleep(0)
+                    chunk = chunk[-1]
+                del reads[task]
                 reads[asyncio.create_task(anext(lines))] = lines
                 yield chunk
     finally:
