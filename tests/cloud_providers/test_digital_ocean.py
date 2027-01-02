@@ -141,3 +141,30 @@ async def test_create_volumes_and_attach(do_client):
         12, '12345', 'nyc3', Volume(size_gb=10, format='ext4')
     )
     assert volume_ids == ['vol-1']
+
+
+@pytest.mark.asyncio
+async def test_delete_ignores_not_found_and_aclose_closes_client(
+    do_client, monkeypatch
+):
+    class NotFoundError(Exception):
+        status_code = 404
+
+    monkeypatch.setattr(
+        do_client.client.droplets,
+        'destroy_with_associated_resources_dangerous',
+        AsyncMock(side_effect=NotFoundError('not found')),
+    )
+    monkeypatch.setattr(
+        do_client.client.ssh_keys,
+        'delete',
+        AsyncMock(side_effect=NotFoundError('not found')),
+    )
+    close = AsyncMock()
+    do_client.client.close = close
+
+    await do_client.delete_instance('12345')
+    await do_client.delete_ssh_key('ssh-1')
+    await do_client.aclose()
+
+    close.assert_awaited_once()

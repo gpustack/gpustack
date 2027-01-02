@@ -429,3 +429,209 @@ async def test_deleting_flow(monkeypatch):
 
     await WorkerProvisioningController._deleting_instance(session, client, worker)
     client.delete_instance.assert_awaited_with("instance-id")
+
+
+@pytest.mark.asyncio
+async def test_deleting_instance_error_preserves_tracking_and_retries_in_queue(
+    monkeypatch,
+):
+    """A failed upstream VM deletion keeps the soft-deleted worker in DELETING
+    with its external_id and SSH key intact, and re-queues with backoff."""
+    import asyncio
+    from gpustack.server import controllers
+    from gpustack.server.bus import Event, EventType
+
+    session = AsyncMock()
+    session.expunge_all = MagicMock()
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=session)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(controllers, "async_session", lambda: cm)
+
+    cluster = Cluster(
+        id=1,
+        name="cloud",
+        owner_principal_id=101,
+        provider=ClusterProvider.Shuihua,
+        region="cn",
+        credential_id=1,
+    )
+    pool = WorkerPool(id=1, cluster=cluster)
+    worker = Worker(
+        id=7,
+        name="deleting-worker",
+        cluster=cluster,
+        worker_pool=pool,
+        cluster_id=1,
+        owner_principal_id=101,
+        state=WorkerStateEnum.DELETING,
+        external_id="vm-42",
+        ssh_key_id=9,
+        deleted_at="2026-01-02T00:00:00",
+    )
+    credential = CloudCredential(
+        id=1,
+        name="cred",
+        owner_principal_id=101,
+        provider=ClusterProvider.Shuihua,
+        secret="secret",
+    )
+    ssh_key = MagicMock(id=9, external_id="key-9", delete=AsyncMock())
+    client = SimpleNamespace(
+        delete_instance=AsyncMock(
+            side_effect=TimeoutError("cannot terminate while creating")
+        ),
+        delete_ssh_key=AsyncMock(),
+        aclose=AsyncMock(),
+    )
+    delete_worker = AsyncMock()
+    update_worker = AsyncMock()
+
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        CloudCredential, "one_by_id", AsyncMock(return_value=credential)
+    )
+    monkeypatch.setattr(
+        "gpustack.schemas.clusters.Credential.one_by_id",
+        AsyncMock(return_value=ssh_key),
+    )
+    monkeypatch.setattr(
+        controllers, "get_client_from_provider", lambda provider, credential: client
+    )
+    monkeypatch.setattr(
+        controllers,
+        "WorkerService",
+        lambda _session: SimpleNamespace(delete=delete_worker, update=update_worker),
+    )
+
+    controller = WorkerProvisioningController(MagicMock())
+    controller._queue.add_rate_limited = MagicMock()
+    event = Event(type=EventType.UPDATED, data=worker)
+    controller.enqueue(event)
+    work_event = await asyncio.wait_for(controller._queue.get(), timeout=2)
+    await controller._process(work_event)
+
+    delete_worker.assert_not_awaited()
+    ssh_key.delete.assert_not_awaited()
+    assert worker.external_id == "vm-42"
+    assert worker.state == WorkerStateEnum.DELETING
+    controller._queue.add_rate_limited.assert_called_once_with(work_event)
+    client.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_provisioning_releases_db_session_across_cloud_wait_and_does_not_block_enqueue(
+    monkeypatch,
+):
+    """Long cloud polling neither holds an active DB session across provider I/O
+    nor blocks WorkerProvisioningController.enqueue on the caller loop."""
+    import asyncio
+    from gpustack.server import controllers
+    from gpustack.server.bus import Event, EventType
+
+    active_sessions = 0
+    sessions_during_wait = []
+
+    class _TrackingCM:
+        async def __aenter__(self):
+            nonlocal active_sessions
+            active_sessions += 1
+            s = AsyncMock()
+            s.expunge_all = MagicMock()
+            return s
+
+        async def __aexit__(self, exc_type, exc, tb):
+            nonlocal active_sessions
+            active_sessions -= 1
+            return False
+
+    monkeypatch.setattr(controllers, "async_session", lambda: _TrackingCM())
+
+    cluster = Cluster(
+        id=1,
+        name="cloud",
+        owner_principal_id=101,
+        provider=ClusterProvider.DigitalOcean,
+        region="nyc3",
+        credential_id=1,
+        server_url="https://server.example",
+    )
+    pool = WorkerPool(id=1, cluster=cluster, cloud_options=CloudOptions())
+    worker = Worker(
+        id=11,
+        name="prov-worker",
+        cluster=cluster,
+        worker_pool=pool,
+        cluster_id=1,
+        owner_principal_id=101,
+        state=WorkerStateEnum.PROVISIONING,
+        ssh_key_id=3,
+        external_id="droplet-11",
+    )
+    credential = CloudCredential(
+        id=1,
+        name="cred",
+        owner_principal_id=101,
+        provider=ClusterProvider.DigitalOcean,
+        secret="secret",
+    )
+
+    entered_wait = asyncio.Event()
+    release_wait = asyncio.Event()
+
+    async def slow_wait_for_started(external_id):
+        sessions_during_wait.append(active_sessions)
+        entered_wait.set()
+        await release_wait.wait()
+        return CloudInstance(
+            name="prov-worker",
+            image="",
+            type="",
+            region="nyc3",
+            external_id=external_id,
+            status=InstanceState.RUNNING,
+        )
+
+    client = SimpleNamespace(
+        get_instance=AsyncMock(
+            return_value=CloudInstance(
+                name="prov-worker",
+                image="",
+                type="",
+                region="nyc3",
+                external_id="droplet-11",
+                status=InstanceState.CREATED,
+            )
+        ),
+        wait_for_started=slow_wait_for_started,
+        aclose=AsyncMock(),
+    )
+
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(
+        CloudCredential, "one_by_id", AsyncMock(return_value=credential)
+    )
+    monkeypatch.setattr(
+        controllers, "get_client_from_provider", lambda provider, credential: client
+    )
+    update_worker = AsyncMock()
+    monkeypatch.setattr(
+        controllers,
+        "WorkerService",
+        lambda _session: SimpleNamespace(update=update_worker, delete=AsyncMock()),
+    )
+
+    controller = WorkerProvisioningController(MagicMock())
+    controller.start()
+    try:
+        # enqueue returns immediately without waiting for slow_wait_for_started.
+        controller.enqueue(Event(type=EventType.UPDATED, data=worker))
+        await asyncio.wait_for(entered_wait.wait(), timeout=2)
+        assert sessions_during_wait == [0]
+        release_wait.set()
+        await asyncio.sleep(0.05)
+    finally:
+        await controller.stop()
+
+    update_worker.assert_awaited_once()
+    client.aclose.assert_awaited_once()
