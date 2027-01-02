@@ -53,6 +53,7 @@ from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
     get_computed_ram_claim,
+    get_main_worker_from_model_env,
     get_model_num_attention_heads,
     get_model_vision_num_attention_heads,
     get_vram_claim_from_model_env,
@@ -1378,6 +1379,7 @@ class ScheduleCandidatesSelector(ABC):
                         )
                     )
                     candidates.extend(worker_candidates)
+                candidates = self._keep_preferred_main_worker(candidates)
 
         if not candidates:
             return []
@@ -1505,13 +1507,13 @@ class ScheduleCandidatesSelector(ABC):
             len(worker.status.gpu_devices),
         )
 
-    def _rank_manual_workers(
+    def _sort_manual_workers(
         self,
         workers: List[Worker],
         gpu_memory_utilization: float,
         gpu_type: Optional[str],
     ) -> List[Worker]:
-        """Order the pinned Workers with the primary first."""
+        """Sort the pinned Workers by their resources, keeping ties in pin order."""
         return sorted(
             workers,
             key=lambda worker: self._manual_multi_worker_sort_key(
@@ -1519,6 +1521,47 @@ class ScheduleCandidatesSelector(ABC):
             ),
             reverse=True,
         )
+
+    def _rank_manual_workers(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        gpu_type: Optional[str],
+    ) -> List[Worker]:
+        """Order the pinned Workers with the primary first."""
+        preferred = self._preferred_main_worker()
+        return sorted(
+            self._sort_manual_workers(workers, gpu_memory_utilization, gpu_type),
+            key=lambda worker: worker.name != preferred,
+        )
+
+    def _preferred_main_worker(self) -> Optional[str]:
+        """Return the worker named by GPUSTACK_MAIN_WORKER if it has pinned GPUs."""
+        preferred = get_main_worker_from_model_env(self._model)
+        return preferred if preferred in (self._selected_gpu_workers or []) else None
+
+    def _keep_preferred_main_worker(
+        self, candidates: List[ModelInstanceScheduleCandidate]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Drop multi-worker candidates led by another worker, if any can be led by
+        the worker named in GPUSTACK_MAIN_WORKER. Otherwise, warn and keep them all.
+        """
+        preferred = get_main_worker_from_model_env(self._model)
+        if not preferred or not candidates:
+            return candidates
+        led = [c for c in candidates if c.worker.name == preferred]
+        if led:
+            return led
+        reason = (
+            "it is not available for this placement"
+            if self._preferred_main_worker()
+            else "no GPUs are selected on it"
+        )
+        logger.warning(
+            f"GPUSTACK_MAIN_WORKER of model {self._model.name} names {preferred}, "
+            f"but {reason}."
+        )
+        return candidates
 
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,

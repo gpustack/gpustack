@@ -255,6 +255,13 @@ def get_vram_claim_from_model_env(model: Model) -> Optional[int]:
     return None
 
 
+def get_main_worker_from_model_env(model: Model) -> Optional[str]:
+    """
+    Get the main worker name from model environment variable 'GPUSTACK_MAIN_WORKER' if set.
+    """
+    return ((model.env or {}).get('GPUSTACK_MAIN_WORKER') or '').strip() or None
+
+
 def should_skip_gpu_count_check(
     model: Model, *, backend_family: Optional[str] = None
 ) -> bool:
@@ -1097,7 +1104,8 @@ def sort_selected_workers_by_gpu_type_and_resource(
 
     This function selects workers whose names are in `selected_gpu_workers`,
     then sorts their GPU devices by allocatable VRAM rate (ascending),
-    and finally sorts the workers by the number of GPUs (descending).
+    and finally sorts the workers by the number of GPUs (descending). Workers
+    with the same number of GPUs keep the order in which they were selected.
     """
     selected_workers_by_gpu_type = {
         gpu_type: [] for gpu_type in selected_gpu_indexes_by_gpu_type_and_worker.keys()
@@ -1137,7 +1145,16 @@ def sort_selected_workers_by_gpu_type_and_resource(
             w.status.gpu_devices = sorted_gpus
             selected_workers_by_gpu_type[gpu_type].append(w)
 
-    # Sort workers by GPU count
-    for gpu_type in selected_workers_by_gpu_type:
-        sort_workers_by_gpu_count(selected_workers_by_gpu_type[gpu_type])
+    # Sort workers by GPU count, then by selection order. The first worker becomes
+    # the main worker of a distributed instance, so ties must follow the user's
+    # selection and not the order of `workers`.
+    for gpu_type, selected_workers in selected_workers_by_gpu_type.items():
+        selection_order = {
+            name: position
+            for position, name in enumerate(
+                selected_gpu_indexes_by_gpu_type_and_worker[gpu_type]
+            )
+        }
+        selected_workers.sort(key=lambda worker: selection_order[worker.name])
+        sort_workers_by_gpu_count(selected_workers)
     return selected_workers_by_gpu_type

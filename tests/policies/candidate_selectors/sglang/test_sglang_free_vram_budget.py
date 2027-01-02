@@ -2150,6 +2150,64 @@ async def test_manual_router_overcommit_fallback_promotes_last_of_three_workers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [True, False], ids=["managed", "legacy"])
+@pytest.mark.parametrize("pinned", [2, 3], ids=["whole-workers", "split-stages"])
+@pytest.mark.parametrize(
+    "sizes,low_ram,env,main_worker,expected",
+    [
+        ([52, 51, 50], "", {}, "c", "ca"),
+        ([52, 51, 50], "", CHECK_OFF, "c", "ca"),
+        ([52, 51, 50], "a", {}, "c", "cb"),
+        ([52, 51, 50], "a", CHECK_OFF, "c", "cb"),
+        ([52, 51, 50], "", {}, "b", "ba"),
+        # The smallest card follows, so it sets the memory fraction.
+        ([80, 48, 80], "a", CHECK_OFF, "c", "cb"),
+        # The smallest card leads although the other two have more VRAM.
+        ([80, 80, 48], "", CHECK_OFF, "c", "ca"),
+        # The smallest card is outside the group and must not set the fraction.
+        ([80, 48, 80], "", {}, "c", "ca"),
+        ([80, 48, 80], "", CHECK_OFF, "c", "ca"),
+    ],
+)
+async def test_manual_main_worker_is_kept_when_group_is_trimmed(
+    config, text_model, managed, pinned, sizes, low_ram, env, main_worker, expected
+):
+    """The named Worker leads even if it ranks below the first two Workers."""
+    workers = _workers_of({name: (pinned, size) for name, size in zip("abc", sizes)})
+    for worker in workers:
+        if worker.name in low_ram:
+            worker.system_reserved.ram = worker.status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        None,
+        parameters=["--tp=2", "--pp-size=2"],
+        managed_sglang=managed,
+        backend_version="1.0.0",
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env.update(
+        env, GPUSTACK_MAIN_WORKER=main_worker, GPUSTACK_MODEL_RAM_CLAIM=str(GIB)
+    )
+
+    [candidate] = await selector.select_candidates(workers)
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.name + follower.worker_name == expected
+    assert len(candidate.gpu_indexes) == len(follower.gpu_indexes) == 2
+    assert not candidate.overcommit
+
+    fractions = {size: selector._fraction("cuda", size * GIB) for size in sizes}
+    assert len(set(fractions.values())) == len(set(sizes))
+    smallest = min(size for name, size in zip("abc", sizes) if name in expected)
+    for member in (candidate, follower):
+        claim = member.computed_resource_claim
+        assert claim.vram_utilization == fractions[smallest]
+
+
+@pytest.mark.asyncio
 async def test_manual_router_main_worker_promotion_keeps_overcommit_warning(
     config, caplog
 ):
