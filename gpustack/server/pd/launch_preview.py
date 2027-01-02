@@ -31,6 +31,10 @@ from gpustack.utils.command import (
     safe_split,
 )
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
+from gpustack.utils.pd_router_command import (
+    normalize_vllm_igw_policy,
+    uses_vllm_igw_policy,
+)
 from gpustack.validation.pd.effective import argument_groups, suppressed_parameters
 
 _PRUNE = object()
@@ -601,7 +605,27 @@ def _build_router_preview(
         exclude_flags=overridden | run_flags | _normalized_flag_set(required_args),
     )
 
-    return [*prefix, *run_args, *required_args, *peer_args, *cleaned_backend_args]
+    body_args = [*run_args, *required_args, *peer_args]
+    if uses_vllm_igw_policy(plan.mode_spec.name, body_args + cleaned_backend_args):
+        explicit_policy = any(
+            name == "--policy"
+            for name, _ in argument_groups(
+                body_args + cleaned_backend_args, tokenized=True
+            )
+        )
+        body_args, cleaned_backend_args = normalize_vllm_igw_policy(
+            body_args, cleaned_backend_args
+        )
+        if any(
+            name == "--policy"
+            for name, _ in argument_groups(backend_tokens, tokenized=True)
+        ):
+            cleaned_backend_args += body_args[-2:]
+            del body_args[-2:]
+        elif "--policy" in suppressed and not explicit_policy:
+            del body_args[-2:]
+
+    return [*prefix, *body_args, *cleaned_backend_args]
 
 
 def _build_conductor_preview(
