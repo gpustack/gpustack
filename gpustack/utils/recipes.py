@@ -384,6 +384,38 @@ def _vllm_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     return rest, spec
 
 
+def _valid_draft_model(draft: Any) -> bool:
+    return draft is None or (
+        isinstance(draft, str)
+        and bool(draft)
+        and "$" not in draft
+        and "/path/to" not in draft
+    )
+
+
+def vllm_draft_model_override(
+    params: List[str], *, method: Optional[str] = None
+) -> Tuple[bool, Optional[str]]:
+    """Return whether to override the configured draft and which model to load.
+
+    Prompt lookup uses the target model even if a draft name is retained.
+    Otherwise an explicit null clears the draft and an absent key inherits it.
+    """
+    try:
+        _, spec = _vllm_speculative(params)
+    except ValueError:
+        spec = {}
+    method = spec.get("algorithm", method)
+    draft = spec.get("draft_model")
+    if method in ("ngram", "[ngram]", "ngram_gpu") or (
+        method is None and draft in ("ngram", "[ngram]")
+    ):
+        return True, None
+    if not _valid_draft_model(draft):
+        return False, None
+    return "draft_model" in spec, draft
+
+
 def _sglang_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     rest: List[str] = []
     spec: Dict[str, Any] = {}
@@ -428,10 +460,7 @@ def split_speculative(
     # Neither names what to run: the config would write nothing of its own.
     if "algorithm" not in spec and "draft_model" not in spec:
         return params, None
-    draft = spec.get("draft_model")
-    if draft is not None and (
-        not isinstance(draft, str) or not draft or "$" in draft or "/path/to" in draft
-    ):
+    if not _valid_draft_model(spec.get("draft_model")):
         return params, None
     for field in _SPECULATIVE_COUNTS:
         if field in spec:

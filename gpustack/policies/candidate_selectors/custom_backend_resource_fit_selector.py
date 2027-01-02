@@ -268,7 +268,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
             self._record_gpu_count_workers(workers)
             # Estimate VRAM requirements using actual model weight
             self._vram_claim = await estimate_model_vram(
-                self._model, self._config.huggingface_token, workers
+                self._model,
+                self._config.huggingface_token,
+                workers,
+                backend_family=self._backend_family,
             )
 
             # Estimate RAM requirements (conservative estimate)

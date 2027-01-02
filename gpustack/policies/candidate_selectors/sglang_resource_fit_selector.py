@@ -390,6 +390,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._event_collector = EventCollector(self._model, logger)
 
         self._param_mem_fraction_static = 0
+        self._reserved_draft_bytes = 0
         self._mem_fraction_static_by_gpu_type = {"*": 0}
         self._fractions_by_capacity: Dict[str, Dict[int, float]] = {}
         self._layout_calculators: Dict[str, MemFractionStaticCalculator] = {}
@@ -877,8 +878,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 if lookup_estimate.vram_bytes
                 else {}
             )
+            if self._reserved_draft_bytes:
+                estimate_kwargs["reserved_draft_bytes"] = self._reserved_draft_bytes
             self._vram_claim = await estimate_model_vram(
-                self._model, self._config.huggingface_token, workers, **estimate_kwargs
+                self._model,
+                self._config.huggingface_token,
+                workers,
+                backend_family=self._backend_family,
+                **estimate_kwargs,
             )
         self._evaluated_workers = workers
         # Reserve one full table set per worker, assuming local DP sharing.
@@ -1029,6 +1036,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._model.gpu_selector.gpu_ids
         )
         exhausted = set()
+        reservations = []
         for gpu_type, group in group_workers_by_gpu_type(workers).items():
             if selected and gpu_type not in selected:
                 continue
@@ -1046,6 +1054,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._layout_calculators[gpu_type] = calculator
             if fraction is not None:
                 self._mem_fraction_static_by_gpu_type[gpu_type] = fraction
+                if any(w.status and w.status.gpu_devices for w in group):
+                    reservations.append(
+                        calculator.draft_reservation_mib * 1024**2
+                        if calculator.fractions_by_capacity
+                        else 0
+                    )
             if (
                 not fixed_pins
                 and len(set(calculator.fractions_by_capacity.values())) > 1
@@ -1060,6 +1074,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     f"weights and KV cache on {byte_to_gib(total):g} GiB {gpu_type} devices.",
                 )
 
+        # One model estimate serves all layouts. Credit only the reservation
+        # common to eligible GPU types, excluding CPU-only and exhausted groups.
+        self._reserved_draft_bytes = min(reservations, default=0)
         if not exhausted:
             return workers
         return self._exclude_exhausted_gpus(workers, exhausted)
@@ -3155,18 +3172,19 @@ class MemFractionStaticCalculator:
             return None
         return fractions.get(total, 0.88)
 
+    @property
+    def draft_reservation_mib(self) -> int:
+        """Memory SGLang reserves for a draft model and its CUDA graphs."""
+        if self._speculative_algorithm in (None, "NGRAM"):
+            return 0
+        return (6 if self._speculative_algorithm == "STANDALONE" else 2) * 1024
+
     def _fraction_for_capacity(self, gpu_mem: float, is_npu: bool) -> float:
         if not gpu_mem:
             return 0.88
         reserved_mem = self._runtime_reserve_mib(gpu_mem, is_npu)
 
-        if self._speculative_algorithm is not None:
-            if self._speculative_algorithm == "STANDALONE":
-                # standalonedraft model and cuda graphs
-                reserved_mem += 6 * 1024
-            elif self._speculative_algorithm != "NGRAM":
-                # eagle draft models and cuda graphs
-                reserved_mem += 2 * 1024
+        reserved_mem += self.draft_reservation_mib
 
         if (
             self._role != "decode"
