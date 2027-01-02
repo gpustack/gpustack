@@ -1,9 +1,12 @@
 """Dashboard model activity respects both tenant and cluster boundaries."""
 
 from datetime import date
+import operator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from fastapi import FastAPI
+import httpx
 import pytest
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.sql import visitors
@@ -11,11 +14,12 @@ from sqlalchemy.sql.elements import BinaryExpression
 from sqlmodel import col, select
 
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
-from gpustack.api.tenant import TenantContext
+from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import dashboard as route
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.server.db import get_session
 
 
 def _ctx(owner_id=10, role=OrgRole.OWNER, admin=False, grants=(7,)):
@@ -281,6 +285,95 @@ async def test_empty_cluster_usage_does_not_fall_back_to_platform_totals():
     assert result.prompt_token_history == []
     for call in session.exec.await_args_list:
         _assert_usage_scope(call.args[0], 7, None)
+
+
+class _FixedDate(date):
+    @classmethod
+    def today(cls) -> date:
+        return date(2026, 12, 15)
+
+
+def _date_bounds(expression):
+    lower = None
+    upper = None
+    for node in visitors.iterate(expression):
+        if (
+            isinstance(node, BinaryExpression)
+            and getattr(node.left, 'name', None) == 'date'
+            and hasattr(node.right, 'value')
+        ):
+            if node.operator is operator.ge:
+                lower = node.right.value
+            elif node.operator is operator.le:
+                upper = node.right.value
+    return lower, upper
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('helper_name', ['get_model_usage_stats', 'get_model_usages'])
+@pytest.mark.parametrize(
+    'start_date, end_date, expected_start, expected_end',
+    [
+        (None, None, date(2026, 11, 14), date(2026, 12, 15)),
+        (date(2026, 10, 1), None, date(2026, 10, 1), date(2026, 12, 15)),
+        (None, date(2026, 10, 15), date(2026, 9, 14), date(2026, 10, 15)),
+        (date(2026, 10, 1), date(2026, 10, 15), date(2026, 10, 1), date(2026, 10, 15)),
+    ],
+    ids=['both-omitted', 'start-only', 'end-only', 'both-provided'],
+)
+async def test_usage_date_defaults_preserve_supplied_bound(
+    monkeypatch,
+    helper_name,
+    start_date,
+    end_date,
+    expected_start,
+    expected_end,
+):
+    """Missing start_date or end_date defaults independently without
+    overwriting the other bound."""
+    monkeypatch.setattr(route, 'date', _FixedDate)
+    session = SimpleNamespace(exec=AsyncMock(return_value=MagicMock(all=lambda: [])))
+    helper = getattr(route, helper_name)
+
+    await helper(session, start_date=start_date, end_date=end_date)
+
+    statement = session.exec.await_args.args[0]
+    assert _date_bounds(statement.whereclause) == (expected_start, expected_end)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/v2/dashboard/usage', '/v2/dashboard/usage/stats'])
+@pytest.mark.parametrize(
+    'params, expected_start, expected_end',
+    [
+        ({}, date(2026, 11, 14), date(2026, 12, 15)),
+        ({'start_date': '2026-10-01'}, date(2026, 10, 1), date(2026, 12, 15)),
+        ({'end_date': '2026-10-15'}, date(2026, 9, 14), date(2026, 10, 15)),
+    ],
+    ids=['both-omitted', 'start-only', 'end-only'],
+)
+async def test_usage_routes_preserve_partial_date_bounds(
+    monkeypatch, path, params, expected_start, expected_end
+):
+    """Dashboard usage endpoints honor a single start_date or end_date
+    query parameter."""
+    monkeypatch.setattr(route, 'date', _FixedDate)
+    session = SimpleNamespace(exec=AsyncMock(return_value=MagicMock(all=lambda: [])))
+    app = FastAPI()
+    app.include_router(route.router, prefix='/v2/dashboard')
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_tenant_context] = lambda: _ctx(
+        owner_id=None, role=None, admin=True
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.get(path, params=params)
+
+    assert response.status_code == 200
+    statement = session.exec.await_args.args[0]
+    assert _date_bounds(statement.whereclause) == (expected_start, expected_end)
 
 
 @pytest.mark.asyncio

@@ -382,8 +382,9 @@ async def get_model_usage_stats(
     provider_model_names: Optional[Dict[int, Optional[List[str]]]] = None,
     owner_principal_id: Optional[int] = None,
 ) -> ModelUsageStats:
-    if start_date is None or end_date is None:
+    if end_date is None:
         end_date = date.today()
+    if start_date is None:
         start_date = end_date - timedelta(days=31)
     statement = (
         select(
@@ -749,8 +750,9 @@ async def get_model_usages(
     provider_model_names: Optional[Dict[int, Optional[List[str]]]] = None,
     owner_principal_id: Optional[int] = None,
 ) -> List[ModelUsage]:
-    if start_date is None or end_date is None:
+    if end_date is None:
         end_date = date.today()
+    if start_date is None:
         start_date = end_date - timedelta(days=31)
 
     statement = (
@@ -809,7 +811,10 @@ async def usage(
     ctx: TenantContextDep,
     start_date: Optional[date] = Query(
         None,
-        description="Start date for the usage data (YYYY-MM-DD). Defaults to 31 days ago.",
+        description=(
+            "Start date for the usage data (YYYY-MM-DD). "
+            "Defaults to 31 days before end_date."
+        ),
     ),
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
@@ -853,7 +858,10 @@ async def usage_stats(
     ctx: TenantContextDep,
     start_date: Optional[date] = Query(
         None,
-        description="Start date for the usage data (YYYY-MM-DD). Defaults to 31 days ago.",
+        description=(
+            "Start date for the usage data (YYYY-MM-DD). "
+            "Defaults to 31 days before end_date."
+        ),
     ),
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
