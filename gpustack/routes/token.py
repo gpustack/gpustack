@@ -4,7 +4,6 @@ from typing import Optional, Annotated, Tuple
 from cachetools import LRUCache
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import APIRouter, Request, Response, Depends
-from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import (
     NotFoundException,
     ForbiddenException,
@@ -163,7 +162,8 @@ async def _caller_priority(session, user, api_key) -> Optional[int]:
     The key's class and the user's are looked up together: two ids out of a
     small table, once per request, so that a class re-valued by an
     administrator takes effect on the next request rather than on the next
-    restart.
+    restart. On the other servers of an HA deployment it takes effect once the
+    change event reaches them.
     """
     if user is None:
         return None
@@ -185,7 +185,7 @@ async def _caller_priority(session, user, api_key) -> Optional[int]:
 
 
 async def _marker_caller(
-    session: object, marker: dict
+    session, marker: dict
 ) -> Tuple[Optional[int], Optional[ApiKey]]:
     """``(priority, key)`` for the caller a verified marker names, as of now.
 
@@ -224,26 +224,14 @@ async def _marker_caller(
     user_id = tail[len("gpustack-") :]
     if not user_id.isdigit():
         return None, None
-    # Direct unit-test callers may pass lightweight session/service stubs;
-    # dispatch through cached services whenever a real AsyncSession is active.
-    user_service = UserService(session) if isinstance(session, AsyncSession) else None
-    key_service = APIKeyService(session) if isinstance(session, AsyncSession) else None
-    user = (
-        await user_service.get_by_id(int(user_id))
-        if user_service is not None and hasattr(user_service, "get_by_id")
-        else await User.one_by_id(session, int(user_id))
-    )
+    user = await UserService(session).get_by_id(int(user_id))
     if user is None or not user.is_active:
         return None, None
     api_key = None
     if access_key:
         key_id = marker.get("key")
         if isinstance(key_id, int):
-            api_key = (
-                await key_service.get_by_id(key_id)
-                if key_service is not None and hasattr(key_service, "get_by_id")
-                else await ApiKey.one_by_id(session, key_id)
-            )
+            api_key = await APIKeyService(session).get_by_id(key_id)
             # The row behind the id must still be the key the marker was
             # minted for: same access key, same owner.
             if (
@@ -253,11 +241,7 @@ async def _marker_caller(
             ):
                 return None, None
         else:
-            api_key = (
-                await key_service.get_by_access_key(access_key)
-                if key_service is not None and hasattr(key_service, "get_by_access_key")
-                else await ApiKey.one_by_fields(session, {"access_key": access_key})
-            )
+            api_key = await APIKeyService(session).get_by_access_key(access_key)
             if api_key is None or api_key.user_id != user.id:
                 return None, None
         if api_key.deleted_at is not None or (

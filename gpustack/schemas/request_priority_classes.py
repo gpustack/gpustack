@@ -17,8 +17,9 @@ sign-flipped where the engine reads the other way; see
 """
 
 import re
+import time
 from datetime import datetime
-from typing import Any, ClassVar, Dict, Iterable, List, Optional
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import Boolean, false, inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
@@ -311,7 +312,12 @@ async def request_priority_class_by_name(
     return await RequestPriorityClass.one_by_field(session, "name", name)
 
 
-_priority_class_values_cache: Optional[Dict[int, int]] = None
+# Bounds how long a value can be served after a change whose event this server
+# never received, or that was read from a transaction snapshot older than it.
+_PRIORITY_CLASS_CACHE_TTL_SECONDS = 60
+
+# The snapshot and the monotonic time it expires at.
+_priority_class_values_cache: Optional[Tuple[Dict[int, int], float]] = None
 _priority_class_cache_version: int = 0
 
 
@@ -336,20 +342,28 @@ async def request_priority_class_values(
     wanted = {class_id for class_id in class_ids if class_id is not None}
     if not wanted:
         return {}
-    if is_bypass_locked_cache() or not isinstance(session, AsyncSession):
+    if is_bypass_locked_cache():
         rows = await RequestPriorityClass.all_by_fields(
             session, extra_conditions=[RequestPriorityClass.id.in_(wanted)]
         )
         return {row.id: row.value for row in rows}
-    cached = _priority_class_values_cache
-    if cached is None:
+    values: Optional[Dict[int, int]] = None
+    if _priority_class_values_cache is not None:
+        cached, expires_at = _priority_class_values_cache
+        # An id missing from the snapshot may be a class added since it was
+        # taken, so only a snapshot that covers every wanted id answers.
+        if time.monotonic() < expires_at and wanted <= cached.keys():
+            values = cached
+    if values is None:
         version_before = _priority_class_cache_version
         rows = await RequestPriorityClass.all(session)
-        loaded = {row.id: row.value for row in rows if row.id is not None}
+        values = {row.id: row.value for row in rows if row.id is not None}
         if _priority_class_cache_version == version_before:
-            _priority_class_values_cache = loaded
-        cached = loaded
-    return {class_id: cached[class_id] for class_id in wanted if class_id in cached}
+            _priority_class_values_cache = (
+                values,
+                time.monotonic() + _PRIORITY_CLASS_CACHE_TTL_SECONDS,
+            )
+    return {class_id: values[class_id] for class_id in wanted if class_id in values}
 
 
 async def _retire_builtin_request_priority_classes(

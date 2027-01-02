@@ -2202,6 +2202,10 @@ def _install_key_lookups(monkeypatch, api_key=None, user=None):
             calls["by_access_key"].append(access_key)
             return api_key
 
+        async def get_by_id(self, key_id):
+            calls["by_id"].append(key_id)
+            return api_key
+
     class _UserService:
         def __init__(self, session):
             pass
@@ -2210,13 +2214,8 @@ def _install_key_lookups(monkeypatch, api_key=None, user=None):
             calls["user"].append(user_id)
             return user
 
-    async def _one_by_id(session, key_id):
-        calls["by_id"].append(key_id)
-        return api_key
-
     monkeypatch.setattr("gpustack.api.auth.APIKeyService", _APIKeyService)
     monkeypatch.setattr("gpustack.api.auth.UserService", _UserService)
-    monkeypatch.setattr("gpustack.api.auth.ApiKey.one_by_id", _one_by_id)
     return calls
 
 
