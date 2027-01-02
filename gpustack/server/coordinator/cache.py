@@ -10,6 +10,7 @@ from typing import Any, Dict, FrozenSet, Generic, NamedTuple, Optional, Tuple, T
 from cachetools import LRUCache
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.exc import DetachedInstanceError
 
 from gpustack.server.coordinator.base import event_field
 
@@ -41,7 +42,13 @@ def _strip_omitted_fields(obj: T, omitted: FrozenSet[str]) -> T:
             else:
                 try:
                     values[name] = getattr(obj, name, None)
-                except Exception:
+                except DetachedInstanceError:
+                    values[name] = None
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to read field {name!r} from cached {cls.__name__} "
+                        f"row: {e}"
+                    )
                     values[name] = None
         return cls.model_construct(**values)
     return obj
