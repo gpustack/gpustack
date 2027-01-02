@@ -635,3 +635,60 @@ async def test_provisioning_releases_db_session_across_cloud_wait_and_does_not_b
 
     update_worker.assert_awaited_once()
     client.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_persist_polled_provisioning_applies_only_changed_fields_to_fresh_row(
+    monkeypatch,
+):
+    """Persisting polled provisioning state reloads the worker in the write
+    session so concurrent updates (such as labels) survive and attached cluster
+    transitions do not conflict with detached relationships."""
+    from gpustack.server import controllers
+
+    session = AsyncMock()
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=session)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(controllers, "async_session", lambda: cm)
+
+    attached_cluster = MagicMock()
+    attached_cluster.state = ClusterStateEnum.PROVISIONING
+    attached_cluster.update = AsyncMock()
+    fresh_worker = Worker(
+        id=15,
+        name="fresh-worker",
+        cluster_id=1,
+        state=WorkerStateEnum.PROVISIONING,
+        labels={"env": "concurrent-edit"},
+        advertise_address="10.0.0.8",
+    )
+    fresh_worker.cluster = attached_cluster
+
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=fresh_worker))
+    monkeypatch.setattr(controllers, "populate_cluster_summary_counts", AsyncMock())
+    update_worker = AsyncMock()
+    monkeypatch.setattr(
+        controllers,
+        "WorkerService",
+        lambda _session: SimpleNamespace(update=update_worker),
+    )
+
+    await WorkerProvisioningController._persist_polled_provisioning(
+        15,
+        {
+            "state": WorkerStateEnum.INITIALIZING,
+            "state_message": "Initializing",
+            "provider_config": {"volume_ids": []},
+        },
+        cluster_provisioned=True,
+    )
+
+    assert fresh_worker.labels == {"env": "concurrent-edit"}
+    assert fresh_worker.state == WorkerStateEnum.INITIALIZING
+    assert attached_cluster.state == ClusterStateEnum.PROVISIONED
+    attached_cluster.update.assert_awaited_once_with(session=session, auto_commit=False)
+    update_worker.assert_awaited_once_with(
+        worker=fresh_worker, source=None, auto_commit=False
+    )
+    session.commit.assert_awaited_once()

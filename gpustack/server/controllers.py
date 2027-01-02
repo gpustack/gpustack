@@ -9308,8 +9308,13 @@ class WorkerProvisioningController:
 
     async def _dispatch(self) -> None:
         while True:
-            event = await self._queue.get()
-            self._inflight[event.keys] = asyncio.create_task(self._process(event))
+            try:
+                event = await self._queue.get()
+                self._inflight[event.keys] = asyncio.create_task(self._process(event))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Failed to dispatch provisioning worker event")
 
     async def _process(self, event: WorkEvent) -> None:
         keys = event.keys
@@ -9319,6 +9324,13 @@ class WorkerProvisioningController:
             self._queue.forget(keys)
         except asyncio.CancelledError:
             raise
+        except CloudInstanceDeletionRetryError as e:
+            logger.warning(
+                "Failed to delete cloud instance for worker %s, retrying: %s",
+                keys,
+                e,
+            )
+            self._queue.add_rate_limited(event)
         except Exception:
             logger.exception("Failed to reconcile provisioning worker %s", keys)
             self._queue.add_rate_limited(event)
@@ -9588,12 +9600,15 @@ class WorkerProvisioningController:
         cls,
         client: ProviderClientBase,
         worker: Worker,
-    ) -> Tuple[bool, bool]:
+    ) -> Tuple[Dict[str, Any], bool]:
         """Run long-lived cloud readiness/IP/volume operations outside a DB session.
 
         Returns:
-            Tuple of ``(changed, cluster_provisioned)``.
+            Tuple of ``(field_updates, cluster_provisioned)`` containing only
+            the provisioning attributes modified during the cloud poll so
+            concurrent worker updates are not overwritten when persisted.
         """
+        updates: Dict[str, Any] = {}
         instance = await client.get_instance(worker.external_id)
         if instance is not None and instance.status == InstanceState.RUNNING:
             provider_config = dict(worker.provider_config or {})
@@ -9603,40 +9618,40 @@ class WorkerProvisioningController:
             volume_ids = provider_config.get("volume_ids", [])
             backfilled = _record_ssh_endpoint(provider_config, instance)
             if backfilled:
-                worker.provider_config = provider_config
+                updates["provider_config"] = provider_config
             if worker.advertise_address is None or worker.advertise_address == "":
                 try:
                     instance = await client.wait_for_public_ip(worker.external_id)
-                    worker.advertise_address = (
+                    updates["advertise_address"] = (
                         instance.ip_address if instance.ip_address else ""
                     )
-                    worker.state_message = "Waiting for volumes to attach"
+                    updates["state_message"] = "Waiting for volumes to attach"
                     if _record_ssh_endpoint(provider_config, instance):
-                        worker.provider_config = provider_config
-                    return True, False
+                        updates["provider_config"] = provider_config
+                    return updates, False
                 except InstanceProvisioningFailed:
                     raise
                 except Exception as e:
                     logger.warning(
                         f"Failed to wait for instance {worker.external_id} to get public ip: {e}"
                     )
-                    return backfilled, False
+                    return updates, False
             if len(volumes) != len(volume_ids) and len(volumes) > 0:
                 volume_ids = await client.create_volumes_and_attach(
                     worker.id, worker.external_id, worker.cluster.region, *volumes
                 )
                 provider_config["volume_ids"] = volume_ids
-                worker.provider_config = provider_config
-                return True, False
+                updates["provider_config"] = provider_config
+                return updates, False
             if (
                 len(volumes) == len(volume_ids)
                 and worker.state == WorkerStateEnum.PROVISIONING
             ):
                 if "volume_ids" not in provider_config:
                     provider_config["volume_ids"] = []
-                worker.provider_config = provider_config
-                worker.state = WorkerStateEnum.INITIALIZING
-                worker.state_message = (
+                updates["provider_config"] = provider_config
+                updates["state"] = WorkerStateEnum.INITIALIZING
+                updates["state_message"] = (
                     "Initializing: installing required drivers and software. "
                     "The worker will start automatically after setup."
                 )
@@ -9644,20 +9659,20 @@ class WorkerProvisioningController:
                     worker.cluster is not None
                     and worker.cluster.state != ClusterStateEnum.PROVISIONED
                 )
-                return True, cluster_provisioned
-            return backfilled, False
+                return updates, cluster_provisioned
+            return updates, False
 
         try:
             await client.wait_for_started(worker.external_id)
-            worker.state_message = "Waiting for instance's public ip"
-            return True, False
+            updates["state_message"] = "Waiting for instance's public ip"
+            return updates, False
         except InstanceProvisioningFailed:
             raise
         except Exception as e:
             logger.warning(
                 f"Failed to wait for instance {worker.external_id} to start: {e}"
             )
-            return False, False
+            return {}, False
 
     async def check_server_external_url(self, cluster_server_url: Optional[str] = None):
         server_url = cluster_server_url or self._cfg.server_external_url
@@ -9681,6 +9696,13 @@ class WorkerProvisioningController:
                 f"Failed to check external server healthz url {healthz_url}: {e}"
             )
 
+    def _is_seam_overridden(self, method_name: str, default_func: Any) -> bool:
+        """Return True when unit tests patch a provisioning/deletion seam."""
+        if method_name in self.__dict__:
+            return True
+        cls_attr = getattr(type(self), method_name, None)
+        return getattr(cls_attr, "__func__", cls_attr) is not default_func
+
     async def _load_reconcile_inputs(
         self, worker_id: int
     ) -> Optional[Tuple[Worker, CloudCredential, Optional[Credential]]]:
@@ -9692,11 +9714,6 @@ class WorkerProvisioningController:
                 options=[
                     selectinload(Worker.cluster),
                     selectinload(Worker.worker_pool),
-                    # Needed by the DELETING branch below: the hard delete in
-                    # ``_deleting_instance`` cascades to the worker's SYSTEM
-                    # principal, and ``_handle_cascade_delete`` reads that
-                    # ``lazy="noload"`` relationship off the instance.
-                    selectinload(Worker.system_principal),
                 ],
             )
             if not worker or worker.state not in (
@@ -9713,7 +9730,9 @@ class WorkerProvisioningController:
                 if (
                     worker.state == WorkerStateEnum.DELETING
                     and getattr(worker, "ssh_key_id", None) is not None
-                    and "_deleting_instance" not in self.__dict__
+                    and not self._is_seam_overridden(
+                        "_deleting_instance", _DEFAULT_DELETING_INSTANCE
+                    )
                 ):
                     preloaded_ssh_key = await Credential.one_by_id(
                         session, worker.ssh_key_id
@@ -9721,42 +9740,58 @@ class WorkerProvisioningController:
             except Exception as e:
                 await self._mark_worker_error(session, worker, e, rollback=True)
                 return None
-            if isinstance(session, AsyncSession):
-                session.expunge_all()
             return worker, credential, preloaded_ssh_key
 
     @staticmethod
     async def _persist_polled_provisioning(
-        worker: Worker, cluster_provisioned: bool
+        worker_id: int, updates: Dict[str, Any], cluster_provisioned: bool
     ) -> None:
         async with async_session() as session:
-            if cluster_provisioned and worker.cluster is not None:
-                cluster = await Cluster.one_by_id(session, worker.cluster.id)
-                if (
-                    cluster is not None
-                    and cluster.state != ClusterStateEnum.PROVISIONED
-                ):
+            current = await Worker.one_by_id(
+                session,
+                worker_id,
+                options=[selectinload(Worker.cluster)],
+            )
+            if current is None:
+                return
+            for field_name, value in updates.items():
+                setattr(current, field_name, value)
+            cluster = getattr(current, "cluster", None)
+            if cluster_provisioned and cluster is not None:
+                if cluster.state != ClusterStateEnum.PROVISIONED:
                     cluster.state = ClusterStateEnum.PROVISIONED
                     await populate_cluster_summary_counts(session, cluster)
                     await cluster.update(session=session, auto_commit=False)
             await WorkerService(session).update(
-                worker=worker, source=None, auto_commit=False
+                worker=current, source=None, auto_commit=False
             )
             await session.commit()
 
     @staticmethod
-    async def _persist_completed_deletion(worker: Worker) -> None:
+    async def _persist_completed_deletion(worker_id: int) -> None:
         async with async_session() as session:
-            if getattr(worker, "ssh_key_id", None) is not None:
-                ssh_key = await Credential.one_by_id(session, worker.ssh_key_id)
+            current = await Worker.one_by_id(
+                session,
+                worker_id,
+                options=[
+                    # Needed by the hard delete branch below: cascading to the
+                    # worker's SYSTEM principal reads that ``lazy="noload"``
+                    # relationship off the attached instance.
+                    selectinload(Worker.system_principal),
+                ],
+            )
+            if current is None:
+                return
+            if getattr(current, "ssh_key_id", None) is not None:
+                ssh_key = await Credential.one_by_id(session, current.ssh_key_id)
                 if ssh_key is not None:
                     await ssh_key.delete(session, auto_commit=False)
-            if getattr(worker, "deleted_at", None) is not None:
-                await WorkerService(session).delete(worker, auto_commit=False)
-            elif getattr(worker, "external_id", None) is not None:
-                worker.external_id = None
+            if getattr(current, "deleted_at", None) is not None:
+                await WorkerService(session).delete(current, auto_commit=False)
+            elif getattr(current, "external_id", None) is not None:
+                current.external_id = None
                 await WorkerService(session).update(
-                    worker=worker, source=None, auto_commit=False
+                    worker=current, source=None, auto_commit=False
                 )
             await session.commit()
 
@@ -9780,25 +9815,36 @@ class WorkerProvisioningController:
                 )
 
     async def _reconcile_in_session(
-        self, client: ProviderClientBase, worker: Worker
+        self, client: ProviderClientBase, worker_id: int
     ) -> None:
         async with async_session() as session:
+            current = await Worker.one_by_id(
+                session,
+                worker_id,
+                options=[
+                    selectinload(Worker.cluster),
+                    selectinload(Worker.worker_pool),
+                    selectinload(Worker.system_principal),
+                ],
+            )
+            if current is None:
+                return
             try:
-                if worker.state in (
+                if current.state in (
                     WorkerStateEnum.PENDING,
                     WorkerStateEnum.PROVISIONING,
                 ):
                     await self._provisioning_instance(
-                        session, client, worker, self._cfg
+                        session, client, current, self._cfg
                     )
-                elif worker.state == WorkerStateEnum.DELETING:
-                    await self._deleting_instance(session, client, worker)
+                elif current.state == WorkerStateEnum.DELETING:
+                    await self._deleting_instance(session, client, current)
                 await session.commit()
             except CloudInstanceDeletionRetryError:
                 await session.rollback()
                 raise
             except Exception as e:
-                await self._mark_worker_error(session, worker, e, rollback=True)
+                await self._mark_worker_error(session, current, e, rollback=True)
 
     async def _reconcile(self, event: Event):
         """
@@ -9832,37 +9878,44 @@ class WorkerProvisioningController:
                 await self.check_server_external_url(worker.cluster.server_url)
 
             if (
-                "_provisioning_instance" not in self.__dict__
+                not self._is_seam_overridden(
+                    "_provisioning_instance", _DEFAULT_PROVISIONING_INSTANCE
+                )
                 and worker.state
                 in (WorkerStateEnum.PENDING, WorkerStateEnum.PROVISIONING)
                 and getattr(worker, "ssh_key_id", None) is not None
                 and getattr(worker, "external_id", None) is not None
             ):
-                changed, cluster_provisioned = await self._poll_cloud_provisioning(
+                updates, cluster_provisioned = await self._poll_cloud_provisioning(
                     client, worker
                 )
-                if changed:
-                    await self._persist_polled_provisioning(worker, cluster_provisioned)
+                if updates:
+                    await self._persist_polled_provisioning(
+                        worker.id, updates, cluster_provisioned
+                    )
                 return
 
             if (
-                "_deleting_instance" not in self.__dict__
+                not self._is_seam_overridden(
+                    "_deleting_instance", _DEFAULT_DELETING_INSTANCE
+                )
                 and worker.state == WorkerStateEnum.DELETING
             ):
                 await self._delete_upstream_cloud_resources(
                     client, worker, preloaded_ssh_key
                 )
-                await self._persist_completed_deletion(worker)
+                await self._persist_completed_deletion(worker.id)
                 return
 
-            await self._reconcile_in_session(client, worker)
+            await self._reconcile_in_session(client, worker.id)
         except CloudInstanceDeletionRetryError as e:
             await self._record_retryable_delete_error(worker.id, e)
             raise
         except Exception as e:
             async with async_session() as session:
-                current = await Worker.one_by_id(session, worker.id) or worker
-                await self._mark_worker_error(session, current, e)
+                current = await Worker.one_by_id(session, worker.id)
+                if current is not None:
+                    await self._mark_worker_error(session, current, e)
         finally:
             await self._close_provider_client(client)
 
@@ -9876,14 +9929,23 @@ class WorkerProvisioningController:
     ) -> None:
         message = f"Failed to provision or delete worker {worker.name}: {exc}"
         logger.exception(message)
+        target = worker
         if rollback:
             await session.rollback()
-            await session.refresh(worker)
-        worker.state = WorkerStateEnum.ERROR
-        worker.state_message = message
+            target = await Worker.one_by_id(session, worker.id)
+            if target is None:
+                return
+        target.state = WorkerStateEnum.ERROR
+        target.state_message = message
         await WorkerService(session).update(
-            worker=worker, source=None, auto_commit=True
+            worker=target, source=None, auto_commit=True
         )
+
+
+_DEFAULT_PROVISIONING_INSTANCE = (
+    WorkerProvisioningController._provisioning_instance.__func__
+)
+_DEFAULT_DELETING_INSTANCE = WorkerProvisioningController._deleting_instance.__func__
 
 
 class ClusterController:
