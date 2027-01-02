@@ -775,3 +775,86 @@ async def test_broken_download_pool_reports_error_and_recreates_pool(
     assert manager._download_pool is third_pool
     third_pool.submit.assert_called_once()
     assert len(updates) == 1
+
+
+@pytest.mark.asyncio
+async def test_broken_sync_manager_and_submit_failure_handled_safely(
+    monkeypatch, config
+):
+    """Broken SyncManager shuts down before recreation, and unrecoverable submit
+    errors mark the model file ERROR without escaping _create_download_task."""
+    from concurrent.futures import Future
+
+    first_file = ModelFile(
+        id=31,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/broken-manager',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+    second_file = ModelFile(
+        id=32,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/unrecoverable-submit',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+
+    updates = []
+
+    def record_update(id, model_update):
+        updates.append((id, model_update.state, model_update.state_message))
+
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(
+            get=lambda id: first_file if id == 31 else second_file,
+            update=record_update,
+        )
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, config)
+
+    ok_future = Future()
+    ok_future.set_result(None)
+
+    first_sync_manager = MagicMock()
+    first_sync_manager.Event.side_effect = EOFError('manager pipe closed')
+    second_sync_manager = MagicMock()
+    second_sync_manager.Event.return_value = MagicMock()
+    sync_managers = [first_sync_manager, second_sync_manager]
+
+    first_pool = MagicMock()
+    first_pool.submit.return_value = ok_future
+    second_pool = MagicMock()
+    second_pool.submit.side_effect = RuntimeError('pool shut down permanently')
+    pools = [first_pool, second_pool]
+
+    monkeypatch.setattr(
+        model_file_manager,
+        'SyncManager',
+        MagicMock(side_effect=lambda **kwargs: sync_managers.pop(0)),
+    )
+    monkeypatch.setattr(
+        model_file_manager,
+        'ProcessPoolExecutor',
+        MagicMock(side_effect=lambda **kwargs: pools.pop(0)),
+    )
+
+    manager._prerun()
+
+    # Broken SyncManager shuts down the old instance and recreates a working one.
+    manager._create_download_task(first_file)
+    await asyncio.gather(*list(manager._background_tasks))
+    first_sync_manager.shutdown.assert_called_once()
+    assert manager._mp_manager is second_sync_manager
+    assert updates == []
+
+    # RuntimeError on submit recreates the pool, and if the retry also fails,
+    # marks the model file ERROR instead of propagating out of _create_download_task.
+    first_pool.submit.side_effect = RuntimeError('cannot schedule new futures')
+    manager._create_download_task(second_file)
+    await asyncio.gather(*list(manager._background_tasks))
+
+    first_pool.shutdown.assert_called_once()
+    assert updates == [
+        (32, ModelFileStateEnum.ERROR, 'pool shut down permanently'),
+    ]

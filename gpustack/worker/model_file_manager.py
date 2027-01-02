@@ -138,6 +138,13 @@ class ModelFileManager:
         self._active_downloads: Dict[int, Tuple] = {}
         self._mp_manager = None
         self._download_pool = None
+        self._background_tasks: set = set()
+
+    def _spawn_background_task(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     async def watch_model_files(self):
         self._prerun()
@@ -170,6 +177,13 @@ class ModelFileManager:
     def _start_mp_manager(self, spawn=None):
         if spawn is None:
             spawn = get_context("spawn")
+        old_manager = self._mp_manager
+        self._mp_manager = None
+        if old_manager is not None:
+            try:
+                old_manager.shutdown()
+            except Exception as e:
+                logger.debug(f"Error shutting down old SyncManager: {e}")
         self._mp_manager = SyncManager(ctx=spawn)
         self._mp_manager.start(
             initializer=setproctitle.setproctitle,
@@ -206,7 +220,7 @@ class ModelFileManager:
         logger.trace(f"Received model file event: {event.type} {mf.id} {mf.state}")
 
         if event.type == EventType.DELETED:
-            asyncio.create_task(self._handle_deletion(mf))
+            self._spawn_background_task(self._handle_deletion(mf))
         elif event.type in {EventType.CREATED, EventType.UPDATED}:
             if mf.state != ModelFileStateEnum.DOWNLOADING:
                 return
@@ -440,38 +454,39 @@ class ModelFileManager:
         if model_file.id in self._active_downloads:
             return
 
-        if self._mp_manager is None:
-            self._start_mp_manager()
         try:
-            cancel_flag = self._mp_manager.Event()
-        except (EOFError, OSError):
-            logger.warning("Download SyncManager unavailable, recreating manager.")
-            self._start_mp_manager()
-            cancel_flag = self._mp_manager.Event()
+            if self._mp_manager is None:
+                self._start_mp_manager()
+            try:
+                cancel_flag = self._mp_manager.Event()
+            except (EOFError, OSError):
+                logger.warning("Download SyncManager unavailable, recreating manager.")
+                self._start_mp_manager()
+                cancel_flag = self._mp_manager.Event()
 
-        if self._download_pool is None:
-            self._start_download_pool()
+            if self._download_pool is None:
+                self._start_download_pool()
 
-        download_task = ModelFileDownloadTask(model_file, self._config, cancel_flag)
-        try:
-            future = self._download_pool.submit(download_task.run)
-        except BrokenProcessPool:
-            logger.warning(
-                "Download process pool broke before submit, recreating pool."
-            )
-            self._recreate_download_pool()
+            download_task = ModelFileDownloadTask(model_file, self._config, cancel_flag)
             try:
                 future = self._download_pool.submit(download_task.run)
-            except Exception as e:
-                logger.error(f"Failed to submit model file download task: {e}")
-                asyncio.create_task(
-                    self._update_model_file_async(
-                        model_file.id,
-                        state=ModelFileStateEnum.ERROR,
-                        state_message=str(e),
-                    )
+            except (BrokenProcessPool, RuntimeError):
+                logger.warning(
+                    "Download process pool unavailable before submit, recreating pool."
                 )
-                return
+                self._recreate_download_pool()
+                future = self._download_pool.submit(download_task.run)
+        except Exception as e:
+            logger.error(f"Failed to submit model file download task: {e}")
+            self._spawn_background_task(
+                self._update_model_file_async(
+                    model_file.id,
+                    state=ModelFileStateEnum.ERROR,
+                    state_message=str(e),
+                )
+            )
+            return
+
         self._active_downloads[model_file.id] = (future, cancel_flag)
 
         logger.debug(f"Created download task for {model_file.readable_source}")
@@ -500,7 +515,7 @@ class ModelFileManager:
 
             logger.debug(f"Download completed for {model_file.readable_source}")
 
-        asyncio.create_task(_check_completion())
+        self._spawn_background_task(_check_completion())
 
 
 class ModelFileDownloadTask:
