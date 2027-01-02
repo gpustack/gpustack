@@ -474,6 +474,11 @@ def bypass_locked_cache() -> Iterator[None]:
         _bypass_locked_cache.reset(token)
 
 
+def is_bypass_locked_cache() -> bool:
+    """Return True when ``bypass_locked_cache`` is active in this context."""
+    return _bypass_locked_cache.get()
+
+
 _CACHE_TTL_JITTER_MIN_SECONDS = 60
 _CACHE_TTL_JITTER_MIN_RATIO = 0.8
 

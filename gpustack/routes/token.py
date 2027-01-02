@@ -4,13 +4,19 @@ from typing import Optional, Annotated, Tuple
 from cachetools import LRUCache
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import APIRouter, Request, Response, Depends
+from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import (
     NotFoundException,
     ForbiddenException,
     UnauthorizedException,
     BadRequestException,
 )
-from gpustack.server.services import ModelRouteService, UserService
+from gpustack.server.services import (
+    APIKeyService as _CachedAPIKeyService,
+    ModelRouteService,
+    UserService,
+    UserService as _CachedUserService,
+)
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.users import User
 from gpustack.schemas.models import AccessPolicyEnum
@@ -219,14 +225,23 @@ async def _marker_caller(
     user_id = tail[len("gpustack-") :]
     if not user_id.isdigit():
         return None, None
-    user = await User.one_by_id(session, int(user_id))
+    use_cached_services = isinstance(session, AsyncSession)
+    user = (
+        await _CachedUserService(session).get_by_id(int(user_id))
+        if use_cached_services
+        else await User.one_by_id(session, int(user_id))
+    )
     if user is None or not user.is_active:
         return None, None
     api_key = None
     if access_key:
         key_id = marker.get("key")
         if isinstance(key_id, int):
-            api_key = await ApiKey.one_by_id(session, key_id)
+            api_key = (
+                await _CachedAPIKeyService(session).get_by_id(key_id)
+                if use_cached_services
+                else await ApiKey.one_by_id(session, key_id)
+            )
             # The row behind the id must still be the key the marker was
             # minted for: same access key, same owner.
             if (
@@ -236,7 +251,11 @@ async def _marker_caller(
             ):
                 return None, None
         else:
-            api_key = await ApiKey.one_by_fields(session, {"access_key": access_key})
+            api_key = (
+                await _CachedAPIKeyService(session).get_by_access_key(access_key)
+                if use_cached_services
+                else await ApiKey.one_by_fields(session, {"access_key": access_key})
+            )
             if api_key is None or api_key.user_id != user.id:
                 return None, None
         if api_key.deleted_at is not None or (

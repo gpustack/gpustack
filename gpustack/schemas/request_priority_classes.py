@@ -18,7 +18,7 @@ sign-flipped where the engine reads the other way; see
 
 import re
 from datetime import datetime
-from typing import ClassVar, Dict, Iterable, List, Optional
+from typing import Any, ClassVar, Dict, Iterable, List, Optional
 
 from sqlalchemy import Boolean, false, inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
@@ -26,12 +26,14 @@ from sqlmodel import Column, Field, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
+from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.schemas.common import ListParams, PaginatedList
 from gpustack.schemas.principals import (
     REQUEST_PRIORITY_MAX,
     REQUEST_PRIORITY_MIN,
     PrincipalType,
 )
+from gpustack.server.cache import is_bypass_locked_cache, register_cache_clear_hook
 
 # A class name is spelled the way a code identifier is: what a grant carries
 # in a header or a config file, and what an operator types to name one.
@@ -240,6 +242,7 @@ async def _sync_builtin_request_priority_classes_once(
     default = await default_request_priority_class(session)
     if default is not None:
         await _convert_legacy_request_priorities(session, default.id)
+    invalidate_request_priority_class_cache()
     return (await session.exec(select(RequestPriorityClass))).all()
 
 
@@ -308,17 +311,45 @@ async def request_priority_class_by_name(
     return await RequestPriorityClass.one_by_field(session, "name", name)
 
 
+_priority_class_values_cache: Optional[Dict[int, int]] = None
+_priority_class_cache_version: int = 0
+
+
+def invalidate_request_priority_class_cache(*_args: Any) -> None:
+    """Drop the in-memory ``{id: value}`` priority-class snapshot."""
+    global _priority_class_values_cache, _priority_class_cache_version
+    _priority_class_cache_version += 1
+    _priority_class_values_cache = None
+
+
+register_post_commit_hook(
+    "requestpriorityclass", invalidate_request_priority_class_cache
+)
+register_cache_clear_hook(invalidate_request_priority_class_cache)
+
+
 async def request_priority_class_values(
     session: AsyncSession, class_ids: Iterable[Optional[int]]
 ) -> Dict[int, int]:
     """``{id: value}`` for the classes among ``class_ids``, ignoring the rest."""
+    global _priority_class_values_cache
     wanted = {class_id for class_id in class_ids if class_id is not None}
     if not wanted:
         return {}
-    rows = await RequestPriorityClass.all_by_fields(
-        session, extra_conditions=[RequestPriorityClass.id.in_(wanted)]
-    )
-    return {row.id: row.value for row in rows}
+    if is_bypass_locked_cache() or not isinstance(session, AsyncSession):
+        rows = await RequestPriorityClass.all_by_fields(
+            session, extra_conditions=[RequestPriorityClass.id.in_(wanted)]
+        )
+        return {row.id: row.value for row in rows}
+    cached = _priority_class_values_cache
+    if cached is None:
+        version_before = _priority_class_cache_version
+        rows = await RequestPriorityClass.all(session)
+        loaded = {row.id: row.value for row in rows if row.id is not None}
+        if _priority_class_cache_version == version_before:
+            _priority_class_values_cache = loaded
+        cached = loaded
+    return {class_id: cached[class_id] for class_id in wanted if class_id in cached}
 
 
 async def _retire_builtin_request_priority_classes(
