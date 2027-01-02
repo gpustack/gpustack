@@ -95,8 +95,8 @@ spec:
         gpustack.ai/log-source: application
         {{- end }}
         {{- if $multiVendor }}
-        app.kubernetes.io/name: {{ $.Chart.Name }}
-        app.kubernetes.io/instance: {{ $.Release.Name }}
+        app.kubernetes.io/name: {{ $.Chart.Name | quote }}
+        app.kubernetes.io/instance: {{ $.Release.Name | quote }}
         app.kubernetes.io/component: worker
         gpustack.io/runtime: {{ $w.name }}
         {{- end }}
@@ -408,8 +408,8 @@ spec:
             - topologyKey: kubernetes.io/hostname
               labelSelector:
                 matchLabels:
-                  app.kubernetes.io/name: {{ $.Chart.Name }}
-                  app.kubernetes.io/instance: {{ $.Release.Name }}
+                  app.kubernetes.io/name: {{ $.Chart.Name | quote }}
+                  app.kubernetes.io/instance: {{ $.Release.Name | quote }}
                   app.kubernetes.io/component: worker
       {{- end }}
       {{- if $w.nodeSelector }}
