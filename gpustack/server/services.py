@@ -1243,7 +1243,11 @@ def _invalidate_user_cache_on_commit(event: Event) -> None:
 
 def _invalidate_api_key_cache_on_commit(event: Event) -> None:
     data = getattr(event, "data", None)
-    access_key = getattr(data, "access_key", None)
+    access_key = (
+        data.get("access_key")
+        if isinstance(data, dict)
+        else getattr(data, "access_key", None)
+    )
     if access_key is not None:
         invalidate_cache_by_key_sync(
             APIKeyService.get_by_access_key, access_key, sync_coordinator=False
