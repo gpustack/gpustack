@@ -1571,6 +1571,51 @@ class TestServerAndWorker:
             "gpustack-worker-amd",
         }
 
+    def test_multi_vendor_anti_affinity_is_scoped_to_release_and_namespace(self):
+        docs = render(
+            "--namespace",
+            "inference",
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia,amd}",
+        )
+        expected_selector = {
+            "app.kubernetes.io/name": "gpustack-chart",
+            "app.kubernetes.io/instance": "gpustack",
+            "app.kubernetes.io/component": "worker",
+        }
+        worker_daemonsets = [
+            d
+            for d in docs
+            if d["kind"] == "DaemonSet"
+            and d["metadata"]["name"].startswith("gpustack-worker")
+        ]
+        assert {d["metadata"]["name"] for d in worker_daemonsets} == {
+            "gpustack-worker",
+            "gpustack-worker-nvidia",
+            "gpustack-worker-amd",
+        }
+        for ds in worker_daemonsets:
+            assert ds["spec"]["selector"]["matchLabels"] == {
+                "app": ds["metadata"]["name"]
+            }
+            pod_labels = ds["spec"]["template"]["metadata"]["labels"]
+            assert expected_selector.items() <= pod_labels.items()
+            terms = ds["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+            assert len(terms) == 1
+            assert terms[0]["labelSelector"]["matchLabels"] == expected_selector
+            assert "namespaceSelector" not in terms[0]
+
+        service = next(
+            d
+            for d in docs
+            if d["kind"] == "Service" and d["metadata"]["name"] == "worker"
+        )
+        assert service["spec"]["selector"] == expected_selector
+
 
 class TestWorkerProbes:
     """Worker probes are values, so a worker that is slow to register or busy
@@ -1731,6 +1776,11 @@ class TestCPUWorkerDisabled:
         )
         labels = daemonset["spec"]["template"]["metadata"]["labels"]
         assert service["spec"]["selector"].items() <= labels.items()
+        assert service["spec"]["selector"] == {
+            "app.kubernetes.io/name": "gpustack-chart",
+            "app.kubernetes.io/instance": "gpustack",
+            "app.kubernetes.io/component": "worker",
+        }
 
     def test_refuses_a_release_with_no_worker_left_to_deploy(self):
         error = render_error(
