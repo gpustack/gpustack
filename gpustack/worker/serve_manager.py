@@ -163,6 +163,7 @@ from gpustack.schemas.models import (
     frozen_backend_family,
     is_frozen_pd_role,
     get_backend,
+    get_engine_version,
     instance_gpu_type_selector,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
@@ -195,6 +196,7 @@ from gpustack.utils.model_instance_workers import (
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
+from gpustack.utils.command import find_last_parameter
 from gpustack.utils.device_pools import refuses_own_gpu
 from gpustack.utils.engine_endpoints import (
     local_engine_host,
@@ -204,6 +206,7 @@ from gpustack.utils.engine_endpoints import (
 from gpustack.utils.engine_sleep import (
     TAKES_MEDIA,
     may_not_know_sleep,
+    sglang_sleep_keys,
     sleep_enabled,
     sleeps_in_pool,
 )
@@ -4185,6 +4188,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
                         f'http://{mi.worker_ip}:{main.api_port}',
                         timeout,
                         main.router_version,
+                        model=model,
                     )
                 else:
                     check.future = self._rank_health_executor.submit(
@@ -7316,6 +7320,151 @@ def _pd_component_readiness(
     return None
 
 
+_ORIGINAL_REQUESTS_GET = requests.get
+_ORIGINAL_REQUESTS_POST = requests.post
+_PUBLIC_ENGINE_HEALTH_PATHS = frozenset(
+    {
+        "/health",
+        "/healthz",
+        "/ready",
+        "/readyz",
+        "/readiness",
+        "/live",
+        "/livez",
+        "/ping",
+        "/info",
+    }
+)
+
+
+def _resolve_served_model_name(model: Model, mi: Optional[ModelInstance] = None) -> str:
+    served_name_flags = ["served-model-name", "served_model_name"]
+    return (
+        find_last_parameter(model.backend_parameters or [], served_name_flags)
+        or (
+            find_last_parameter(
+                mi.injected_backend_parameters or [],
+                served_name_flags,
+                tokenized=True,
+            )
+            if mi is not None
+            else None
+        )
+        or model.name
+    )
+
+
+def _resolve_engine_api_headers(
+    model: Optional[Model],
+    mi: Optional[ModelInstance] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    if model is None:
+        return None
+    role = getattr(mi, "role", None) if mi is not None else None
+    if is_managed_router(model, role):
+        return None
+    parameters = model.backend_parameters or []
+    injected = (mi.injected_backend_parameters or []) if mi is not None else []
+    env = model.env or {}
+    family = require_backend_family(get_backend(model), backend_family, role=role)
+    if family == BackendEnum.SGLANG:
+        version = get_engine_version(model)
+        key, _ = sglang_sleep_keys(parameters, env, version)
+        if not key and injected:
+            key, _ = sglang_sleep_keys(injected, env, version, tokenized=True)
+    else:
+        api_key_flags = ["api-key", "api_key"]
+        key = (
+            find_last_parameter(parameters, api_key_flags)
+            or (
+                find_last_parameter(injected, api_key_flags, tokenized=True)
+                if injected
+                else None
+            )
+            or env.get("VLLM_API_KEY")
+        )
+    return {"Authorization": f"Bearer {key}"} if key else None
+
+
+def _health_path_uses_engine_auth(health_check_path: Optional[str]) -> bool:
+    if not health_check_path:
+        return False
+    normalized = "/" + health_check_path.split("?", 1)[0].strip("/")
+    return normalized.lower() not in _PUBLIC_ENGINE_HEALTH_PATHS
+
+
+def _resolve_health_probe_headers(
+    model: Optional[Model],
+    mi: Optional[ModelInstance],
+    backend_family: Optional[str],
+    health_check_path: Optional[str],
+) -> Optional[Dict[str, str]]:
+    if not _health_path_uses_engine_auth(health_check_path):
+        return None
+    return _resolve_engine_api_headers(model, mi, backend_family=backend_family)
+
+
+def _close_response(response: object) -> None:
+    close = getattr(response, "close", None)
+    if close is not None:
+        close()
+
+
+def _local_engine_request(
+    method: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    **kwargs,
+) -> requests.Response:
+    if headers:
+        kwargs["headers"] = headers
+        kwargs["allow_redirects"] = False
+    if method == "GET" and requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    if method == "POST" and requests.post is not _ORIGINAL_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.request(method, url, **kwargs)
+
+
+def _default_health_check_path(
+    backend: str,
+    mi: ModelInstance,
+    model: Optional[Model],
+    *,
+    custom_image: bool,
+    is_built_in: bool,
+) -> Tuple[Optional[str], Optional[bool]]:
+    if backend == BackendEnum.ASCEND_MINDIE:
+        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
+        # /info provides metadata information and requires more time to respond. Use it for health check.
+        return "/info", None
+    if backend == BackendEnum.SGLANG and model and is_image_or_video_model(model):
+        version = mi.backend_version or model.backend_version
+        if custom_image:
+            # A custom image's version key does not establish which health
+            # endpoints its server implements.
+            return "/health", None
+        if not version:
+            # version may be empty at initialization, consider it not ready.
+            return None, False
+        if compare_versions(version, "0.5.5.post3") >= 0:
+            # SGLang Diffusion supported health check path at v0.5.5.post3
+            return "/health", None
+        # Older versions do not support health check, consider it always ready.
+        return None, True
+    if backend in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return "/health", None
+    if is_built_in and backend != BackendEnum.CUSTOM:
+        # VoxBox uses the OpenAI model list as its default health endpoint.
+        return "/v1/models", None
+    return None, None
+
+
 def is_ready(
     backend: str,
     mi: ModelInstance,
@@ -7350,35 +7499,12 @@ def is_ready(
         # If custom backend does not have health check path, consider it always ready.
         return True
 
-    if backend == BackendEnum.ASCEND_MINDIE and not health_check_path:
-        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
-        # /info provides metadata information and requires more time to respond. Use it for health check.
-        health_check_path = "/info"
-    elif (
-        backend == BackendEnum.SGLANG
-        and model
-        and is_image_or_video_model(model)
-        and not health_check_path
-    ):
-        version = mi.backend_version or model.backend_version
-        if custom_image:
-            # A custom image's version key does not establish which health
-            # endpoints its server implements.
-            health_check_path = "/health"
-        elif not version:
-            # version may be empty at initialization, consider it not ready.
-            return False
-        elif compare_versions(version, "0.5.5.post3") >= 0:
-            # SGLang Diffusion supported health check path at v0.5.5.post3
-            health_check_path = "/health"
-        else:
-            # Older versions do not support health check, consider it always ready.
-            return True
-    elif backend in (BackendEnum.VLLM, BackendEnum.SGLANG) and not health_check_path:
-        health_check_path = "/health"
-    elif is_built_in and backend != BackendEnum.CUSTOM and not health_check_path:
-        # VoxBox uses the OpenAI model list as its default health endpoint.
-        health_check_path = "/v1/models"
+    if not health_check_path:
+        health_check_path, immediate = _default_health_check_path(
+            backend, mi, model, custom_image=custom_image, is_built_in=is_built_in
+        )
+        if immediate is not None:
+            return immediate
 
     if timeout is None:
         timeout = (
@@ -7388,26 +7514,34 @@ def is_ready(
     try:
         host = network.format_url_host(local_engine_host(mi))
         health_check_url = f"http://{host}:{mi.port}{health_check_path}"
-        response = requests.get(health_check_url, timeout=timeout)
-        if response.status_code == 200:
-            return True
-        if allow_missing_health_route and response.status_code == 404:
-            logger.warning(
-                "Model instance %s uses a custom image without %s; accepting "
-                "HTTP 404 only confirms the server responds and does not "
-                "confirm model readiness. Set GPUSTACK_MODEL_HEALTH_CHECK_PATH "
-                "to an endpoint that reports model readiness.",
-                mi.name,
-                health_check_path,
-            )
-            return True
+        headers = _resolve_health_probe_headers(model, mi, backend, health_check_path)
+        response = _local_engine_request(
+            "GET", health_check_url, timeout=timeout, headers=headers
+        )
+        try:
+            if response.status_code == 200:
+                return True
+            if allow_missing_health_route and response.status_code == 404:
+                logger.warning(
+                    "Model instance %s uses a custom image without %s; accepting "
+                    "HTTP 404 only confirms the server responds and does not "
+                    "confirm model readiness. Set GPUSTACK_MODEL_HEALTH_CHECK_PATH "
+                    "to an endpoint that reports model readiness.",
+                    mi.name,
+                    health_check_path,
+                )
+                return True
+        finally:
+            _close_response(response)
     except Exception as e:
         logger.debug(f"Error checking model instance {mi.name} health: {e}")
         pass
     return False
 
 
-def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None:
+def _get_inference_endpoint_and_payload(
+    model: Model, mi: Optional[ModelInstance] = None
+) -> tuple[str, dict] | None:
     """Return a minimal inference request, or None for health endpoint fallback."""
     categories = model.categories or []
     skip_categories = {
@@ -7426,19 +7560,21 @@ def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None
     if CategoryEnum.DECISION in categories and CategoryEnum.LLM not in categories:
         return None
 
+    served_name = _resolve_served_model_name(model, mi)
+
     # Return endpoint and payload based on model type (priority order)
     if CategoryEnum.EMBEDDING in categories:
-        return "/v1/embeddings", {"model": model.name, "input": "test"}
+        return "/v1/embeddings", {"model": served_name, "input": "test"}
 
     if CategoryEnum.RERANKER in categories:
         return "/v1/rerank", {
-            "model": model.name,
+            "model": served_name,
             "query": "test",
             "documents": ["test"],
         }
 
     return "/v1/chat/completions", {
-        "model": model.name,
+        "model": served_name,
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 1,
         "max_completion_tokens": 1,
@@ -7543,7 +7679,7 @@ def is_inference_ready(
         return False
 
     # Get endpoint and payload, None means skip health check
-    result = _get_inference_endpoint_and_payload(model)
+    result = _get_inference_endpoint_and_payload(model, mi)
     if not result:
         logger.debug(f"Skipping inference check for {mi.name}")
         return True
@@ -7554,19 +7690,29 @@ def is_inference_ready(
         return False
     host = network.format_url_host(engine_host)
     inference_url = f"http://{host}:{mi.port}{endpoint_path}"
+    headers = _resolve_engine_api_headers(model, mi, backend_family=backend_family)
 
     try:
         options = {} if allow_redirects else {"allow_redirects": False}
-        response = requests.post(
-            inference_url, json=payload, timeout=timeout, **options
+        response = _local_engine_request(
+            "POST",
+            inference_url,
+            json=payload,
+            timeout=timeout,
+            headers=headers,
+            **options,
         )
-        if response.status_code == 200:
-            return True
-        else:
+        try:
+            if response.status_code == 200:
+                return True
             logger.warning(
                 f"Model instance {mi.name} inference health check failed "
                 f"with status {response.status_code} for endpoint {endpoint_path}"
             )
+        finally:
+            close = getattr(response, "close", None)
+            if close is not None:
+                close()
     except Exception as e:
         logger.debug(
             f"Error checking model instance {mi.name} inference at {endpoint_path}: {e}"
@@ -7590,7 +7736,18 @@ def _probe_rank_health(
             )
             return healthy, 'inference request failed' if not healthy else ''
         url = f"http://{network.format_url_host(local_engine_host(mi))}:{mi.port}{path}"
-        response = requests.get(url, timeout=timeout, allow_redirects=False)
+        headers = (
+            _resolve_engine_api_headers(model, mi, backend_family=backend_family)
+            if _health_path_uses_engine_auth(path)
+            else None
+        )
+        response = _local_engine_request(
+            "GET",
+            url,
+            timeout=timeout,
+            headers=headers,
+            allow_redirects=False,
+        )
         try:
             reason = f'HTTP {response.status_code}'
             if response.status_code == 404:
@@ -7606,11 +7763,19 @@ def _probe_rank_health(
         return False, type(exc).__name__
 
 
-def _component_get(url: str, deadline: float) -> requests.Response:
+def _component_get(
+    url: str, deadline: float, headers: Optional[Dict[str, str]] = None
+) -> requests.Response:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise requests.Timeout('component probe budget exhausted')
-    response = requests.get(url, timeout=remaining, allow_redirects=False)
+    response = _local_engine_request(
+        "GET",
+        url,
+        timeout=remaining,
+        headers=headers,
+        allow_redirects=False,
+    )
     if time.monotonic() >= deadline:
         response.close()
         raise requests.Timeout('component probe budget exhausted')
@@ -7625,8 +7790,10 @@ def _component_status(url: str, deadline: float) -> int:
         response.close()
 
 
-def _component_json(url: str, deadline: float) -> dict:
-    response = _component_get(url, deadline)
+def _component_json(
+    url: str, deadline: float, headers: Optional[Dict[str, str]] = None
+) -> dict:
+    response = _component_get(url, deadline, headers=headers)
     try:
         if response.status_code != 200:
             raise ValueError(f'HTTP {response.status_code}')
@@ -7677,6 +7844,8 @@ def _probe_sglang_component_health(
     engine_url: str,
     timeout: float,
     router_version: Optional[str] = None,
+    *,
+    model: Optional[Model] = None,
 ) -> Tuple[bool, str]:
     """Probe pinned native response contracts within one absolute time budget."""
     deadline = time.monotonic() + timeout
@@ -7686,7 +7855,12 @@ def _probe_sglang_component_health(
             status = _component_status(f'{url}/health', deadline)
             if status != 200:
                 return False, f'Engine health HTTP {status}'
-            response = _component_get(f'{url}/server_info', deadline)
+            engine_headers = _resolve_engine_api_headers(
+                model, mi, backend_family=BackendEnum.SGLANG
+            )
+            response = _component_get(
+                f'{url}/server_info', deadline, headers=engine_headers
+            )
             try:
                 fallback = (
                     response.status_code == 404
@@ -7698,7 +7872,9 @@ def _probe_sglang_component_health(
             finally:
                 response.close()
             if fallback:
-                info = _component_json(f'{url}/get_server_info', deadline)
+                info = _component_json(
+                    f'{url}/get_server_info', deadline, headers=engine_headers
+                )
             return _sglang_engine_readiness(mi, info, expected_dp, router_version)
         if router_version == SGLANG_NATIVE_ROUTER_VERSION:
             status = _component_status(f'{url}/readyz', deadline)
