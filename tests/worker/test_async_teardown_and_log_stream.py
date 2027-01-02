@@ -189,3 +189,72 @@ def test_container_log_persister_closes_follow_stream_on_exit(
 
     assert len(created_streams) == 1
     assert created_streams[0].closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'event_type,state',
+    [
+        (EventType.UPDATED, BenchmarkStateEnum.STOPPED),
+        (EventType.DELETED, BenchmarkStateEnum.QUEUED),
+    ],
+)
+async def test_benchmark_stopped_while_starting_launches_no_process(
+    tmp_path, event_type, state
+):
+    """The teardown runs on another thread, so it can finish before the start it
+    is meant to undo has launched anything."""
+
+    def benchmark(benchmark_state):
+        return Benchmark(
+            id=43,
+            name='bm-43',
+            cluster_id=1,
+            worker_id=1,
+            model_instance_name='mi-1',
+            state=benchmark_state,
+            dataset_name='Random',
+            profile='Latency',
+            run_id='r1',
+        )
+
+    cfg = SimpleNamespace(
+        log_dir=str(tmp_path / 'logs'),
+        benchmark_dir=str(tmp_path / 'benchmarks'),
+        system_default_container_registry=None,
+    )
+    mgr = BenchmarkManager(lambda: 1, lambda: MagicMock(), cfg)
+    mgr._finalize_partial_analysis = lambda _b: None
+    mgr._dump_benchmark_logs_to_file = lambda _b: None
+
+    looking_up = threading.Event()
+    finish_lookup = threading.Event()
+
+    def slow_lookup(_name):
+        looking_up.set()
+        assert finish_lookup.wait(timeout=2.0)
+        return None
+
+    module = 'gpustack.worker.benchmark_manager'
+    with (
+        patch(f'{module}.get_workload', side_effect=slow_lookup),
+        patch(f'{module}.delete_workload'),
+        patch(f'{module}.registration.determine_default_registry', return_value=None),
+        patch(f'{module}.multiprocessing.Process') as process,
+    ):
+        start = asyncio.create_task(
+            mgr._start_benchmark(benchmark(BenchmarkStateEnum.QUEUED))
+        )
+        assert await asyncio.to_thread(looking_up.wait, 1.0)
+        mgr._handle_benchmark_event(Event(type=event_type, data=benchmark(state)))
+        finish_lookup.set()
+        await start
+        for _ in range(50):
+            if mgr._is_torn_down(43):
+                break
+            await asyncio.sleep(0.02)
+
+    process.return_value.start.assert_not_called()
+    assert mgr._is_torn_down(43)
+    assert mgr._provisioning_processes == {}
+    assert mgr._active_benchmark_id is None

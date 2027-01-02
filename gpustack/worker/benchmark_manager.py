@@ -48,7 +48,6 @@ from gpustack.worker.schemas.benchmark_runner import (
 )
 
 logger = logging.getLogger(__name__)
-_ORIGINAL_CREATE_TASK = asyncio.create_task
 
 HTTP_ERROR_PATTERN = re.compile(
     r"^HTTP\s+(?P<status>\d+):\s+(?P<msg>.*)\s+\(type=(?P<type>[^,]+),\s*code=(?P<code>[^)]+)\)$"
@@ -347,13 +346,12 @@ class BenchmarkManager:
                 # Same as the DELETED branch above: the watch replays STOPPED
                 # rows on every reconnect, and the teardown is not repeatable.
                 return
-            if asyncio.create_task is _ORIGINAL_CREATE_TASK:
-                try:
-                    asyncio.get_running_loop()
-                except RuntimeError:
-                    if self._claim_teardown(benchmark.id):
-                        self._teardown_stopped_benchmark(benchmark)
-                    return
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                if self._claim_teardown(benchmark.id):
+                    self._teardown_stopped_benchmark(benchmark)
+                return
             asyncio.create_task(self._handle_stop_benchmark_event(benchmark))
 
     def _teardown_deleted_benchmark(self, benchmark: Benchmark) -> None:
@@ -693,6 +691,20 @@ class BenchmarkManager:
             else:
                 await asyncio.sleep(1)
 
+    def _remove_previous_outputs(self, benchmark: Benchmark, log_file_path: str):
+        """Drop the log and result files an earlier run of this row left."""
+        try:
+            if os.path.exists(log_file_path):
+                os.remove(log_file_path)
+        except Exception as error:
+            logger.warning(f"Failed to remove old log file {log_file_path}: {error}")
+
+        for name in artifacts.list_benchmark_files(self._benchmark_dir, benchmark.id):
+            try:
+                os.remove(os.path.join(self._benchmark_dir, name))
+            except FileNotFoundError:
+                continue
+
     async def _start_benchmark(self, benchmark: Benchmark):
         """
         Start benchmark through a subprocess.
@@ -710,21 +722,7 @@ class BenchmarkManager:
             if getattr(benchmark, "state", None) == BenchmarkStateEnum.QUEUED:
                 if await self._adopt_queued_workload(benchmark):
                     return
-            try:
-                if os.path.exists(log_file_path):
-                    os.remove(log_file_path)
-            except Exception as error:
-                logger.warning(
-                    f"Failed to remove old log file {log_file_path}: {error}"
-                )
-
-            for name in artifacts.list_benchmark_files(
-                self._benchmark_dir, benchmark.id
-            ):
-                try:
-                    os.remove(os.path.join(self._benchmark_dir, name))
-                except FileNotFoundError:
-                    continue
+            self._remove_previous_outputs(benchmark, log_file_path)
 
             fallback_registry = registration.determine_default_registry(
                 self._config.system_default_container_registry
@@ -740,6 +738,16 @@ class BenchmarkManager:
                 ),
             )
             process.daemon = False
+            # A stop can arrive while the workload lookup above is awaited, and
+            # its teardown runs on another thread that finds no process to
+            # terminate. Nothing is awaited between this check and the
+            # registration below, so a later stop always finds the process.
+            if self._is_canceled(benchmark):
+                logger.info(
+                    f"Skipping start of benchmark {benchmark.name}"
+                    f"(id={benchmark.id}); it was canceled while starting."
+                )
+                return
             process.start()
 
             self._provisioning_processes[benchmark.id] = process
