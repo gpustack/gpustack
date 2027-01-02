@@ -615,3 +615,300 @@ def test_glob_base_within_dir_edge_cases(tmp_path, monkeypatch):
     assert not model_file_manager._glob_base_within_dir(
         f'{cache_dir}/\x00*', str(cache_dir)
     )
+
+
+@pytest.mark.asyncio
+async def test_delete_model_file_error_updates_status_off_event_loop(
+    monkeypatch, tmp_path, config
+):
+    """A deletion error reports ERROR through a worker thread without blocking
+    the event loop or awaiting a synchronous None return value."""
+    model_dir = tmp_path / 'model'
+    model_dir.mkdir()
+    (model_dir / 'weights.safetensors').write_bytes(b'weights')
+    manager_config = config.model_copy(
+        update={'cache_dir': str(tmp_path), 'log_dir': str(tmp_path / 'logs')}
+    )
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    responsive = []
+
+    existing = ModelFile(
+        id=11,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/model',
+        state=ModelFileStateEnum.READY,
+        cleanup_on_delete=True,
+        resolved_paths=[str(model_dir)],
+    )
+
+    def blocking_get(id):
+        loop.call_soon_threadsafe(entered.set)
+        responsive.append(release.wait(2))
+        return existing
+
+    update = MagicMock()
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(get=blocking_get, update=update)
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, manager_config)
+    monkeypatch.setattr(
+        model_file_manager,
+        'delete_path',
+        MagicMock(side_effect=PermissionError('read-only filesystem')),
+    )
+
+    task = asyncio.create_task(manager._delete_model_file(existing))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert responsive == [True]
+    update.assert_called_once()
+    assert update.call_args.kwargs['id'] == 11
+    updated_payload = update.call_args.kwargs['model_update']
+    assert updated_payload.state == ModelFileStateEnum.ERROR
+    assert 'Deletion failed: read-only filesystem' in updated_payload.state_message
+
+
+@pytest.mark.asyncio
+async def test_broken_download_pool_reports_error_and_recreates_pool(
+    monkeypatch, config
+):
+    """A crashed download pool marks the failed download ERROR without raising
+    TypeError and replaces the executor so subsequent downloads succeed."""
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    existing = ModelFile(
+        id=21,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/broken-first',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+    second = ModelFile(
+        id=22,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/recovered-second',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+
+    updates = []
+
+    def record_update(id, model_update):
+        updates.append((id, model_update.state, model_update.state_message))
+
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(
+            get=lambda id: existing if id == 21 else second,
+            update=record_update,
+        )
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, config)
+
+    broken_future = Future()
+    broken_future.set_exception(
+        BrokenProcessPool('A process in the process pool was terminated abruptly')
+    )
+    ok_future = Future()
+    ok_future.set_result(None)
+
+    first_pool = MagicMock()
+    first_pool.submit.side_effect = [
+        broken_future,
+        BrokenProcessPool('A child process terminated abruptly'),
+    ]
+    second_pool = MagicMock()
+    second_pool.submit.return_value = ok_future
+    third_pool = MagicMock()
+    third_pool.submit.return_value = ok_future
+
+    created_pools = [first_pool, second_pool, third_pool]
+    pool_factory = MagicMock(side_effect=lambda **kwargs: created_pools.pop(0))
+    sync_manager = MagicMock()
+    sync_manager.Event.return_value = MagicMock()
+    monkeypatch.setattr(model_file_manager, 'ProcessPoolExecutor', pool_factory)
+    monkeypatch.setattr(
+        model_file_manager, 'SyncManager', MagicMock(return_value=sync_manager)
+    )
+
+    created_tasks = []
+    real_create_task = asyncio.create_task
+
+    def track_task(coro):
+        t = real_create_task(coro)
+        created_tasks.append(t)
+        return t
+
+    monkeypatch.setattr(model_file_manager.asyncio, 'create_task', track_task)
+
+    manager._prerun()
+    assert manager._download_pool is first_pool
+
+    # Case 1: in-flight future fails with BrokenProcessPool.
+    manager._create_download_task(existing)
+    await asyncio.gather(*created_tasks)
+    created_tasks.clear()
+
+    assert updates == [
+        (
+            21,
+            ModelFileStateEnum.ERROR,
+            'A process in the process pool was terminated abruptly',
+        )
+    ]
+    first_pool.shutdown.assert_called_once()
+    assert manager._download_pool is second_pool
+
+    # Case 2: submit() itself raises BrokenProcessPool before returning a future.
+    second_pool.submit.side_effect = BrokenProcessPool('pool broke before submit')
+    manager._create_download_task(second)
+    await asyncio.gather(*created_tasks)
+
+    second_pool.shutdown.assert_called_once()
+    assert manager._download_pool is third_pool
+    third_pool.submit.assert_called_once()
+    assert len(updates) == 1
+
+
+@pytest.mark.asyncio
+async def test_broken_sync_manager_and_submit_failure_handled_safely(
+    monkeypatch, config
+):
+    """Broken SyncManager shuts down before recreation, and unrecoverable submit
+    errors mark the model file ERROR without escaping _create_download_task."""
+    from concurrent.futures import Future
+
+    first_file = ModelFile(
+        id=31,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/broken-manager',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+    second_file = ModelFile(
+        id=32,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/unrecoverable-submit',
+        state=ModelFileStateEnum.DOWNLOADING,
+    )
+
+    updates = []
+
+    def record_update(id, model_update):
+        updates.append((id, model_update.state, model_update.state_message))
+
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(
+            get=lambda id: first_file if id == 31 else second_file,
+            update=record_update,
+        )
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, config)
+
+    ok_future = Future()
+    ok_future.set_result(None)
+
+    first_sync_manager = MagicMock()
+    first_sync_manager.Event.side_effect = EOFError('manager pipe closed')
+    second_sync_manager = MagicMock()
+    second_sync_manager.Event.return_value = MagicMock()
+    sync_managers = [first_sync_manager, second_sync_manager]
+
+    first_pool = MagicMock()
+    first_pool.submit.return_value = ok_future
+    second_pool = MagicMock()
+    second_pool.submit.side_effect = RuntimeError('pool shut down permanently')
+    pools = [first_pool, second_pool]
+
+    monkeypatch.setattr(
+        model_file_manager,
+        'SyncManager',
+        MagicMock(side_effect=lambda **kwargs: sync_managers.pop(0)),
+    )
+    monkeypatch.setattr(
+        model_file_manager,
+        'ProcessPoolExecutor',
+        MagicMock(side_effect=lambda **kwargs: pools.pop(0)),
+    )
+
+    manager._prerun()
+
+    # Broken SyncManager shuts down the old instance and recreates a working one.
+    manager._create_download_task(first_file)
+    await asyncio.gather(*list(manager._background_tasks))
+    first_sync_manager.shutdown.assert_called_once()
+    assert manager._mp_manager is second_sync_manager
+    assert updates == []
+
+    # RuntimeError on submit recreates the pool, and if the retry also fails,
+    # marks the model file ERROR instead of propagating out of _create_download_task.
+    first_pool.submit.side_effect = RuntimeError('cannot schedule new futures')
+    manager._create_download_task(second_file)
+    await asyncio.gather(*list(manager._background_tasks))
+
+    first_pool.shutdown.assert_called_once()
+    assert updates == [
+        (32, ModelFileStateEnum.ERROR, 'pool shut down permanently'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_one_pool_break_replaces_the_pool_once(monkeypatch, config):
+    """All downloads in flight fail when their pool breaks. Only the first
+    replaces it, so a download already running on the new pool is left alone."""
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    def model_file(id):
+        return ModelFile(
+            id=id,
+            worker_id=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id=f'test/file-{id}',
+            state=ModelFileStateEnum.DOWNLOADING,
+        )
+
+    pools = []
+
+    def create_pool(**kwargs):
+        pool = MagicMock()
+        pool.futures = []
+
+        def submit(_):
+            pool.futures.append(Future())
+            return pool.futures[-1]
+
+        pool.submit.side_effect = submit
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(model_file_manager, 'ProcessPoolExecutor', create_pool)
+    monkeypatch.setattr(model_file_manager, 'SyncManager', MagicMock())
+    update = MagicMock()
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(get=model_file, update=update)
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, config)
+    manager._prerun()
+
+    for id in (41, 42, 43):
+        manager._create_download_task(model_file(id))
+    in_flight = list(manager._background_tasks)
+    await asyncio.sleep(0)
+    for future in pools[0].futures:
+        future.set_exception(BrokenProcessPool('terminated abruptly'))
+    await asyncio.wait_for(asyncio.gather(*in_flight), timeout=5)
+
+    assert len(pools) == 2
+    assert manager._download_pool is pools[1]
+    pools[0].shutdown.assert_called_once()
+    pools[1].shutdown.assert_not_called()
+    assert sorted(call.kwargs['id'] for call in update.call_args_list) == [41, 42, 43]
