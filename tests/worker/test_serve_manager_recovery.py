@@ -27,6 +27,7 @@ from gpustack.server.bus import Event, EventType
 from gpustack.utils.model_instance_workers import model_instance_metrics_sources
 from gpustack.worker import serve_manager
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
+from tests.utils.engine_requests import engine_request
 from tests.utils.model import (
     new_model,
     new_model_instance,
@@ -111,7 +112,7 @@ def recovery(monkeypatch, config):
     state.get_workload = MagicMock(side_effect=lambda *args: state.workload)
     state.health = MagicMock(return_value=SimpleNamespace(status_code=200))
     monkeypatch.setattr(serve_manager, "get_workload", state.get_workload)
-    monkeypatch.setattr(serve_manager.requests, "get", state.health)
+    monkeypatch.setattr('requests.Session.request', engine_request('GET', state.health))
     monkeypatch.setattr(
         serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )

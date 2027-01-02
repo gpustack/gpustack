@@ -75,6 +75,7 @@ from gpustack.worker.serve_manager import (
     _LogPersistence,
 )
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
+from tests.utils.engine_requests import engine_request, patch_engine_request
 from tests.utils.model import new_model, new_model_instance, new_model_instance_workload
 
 
@@ -4345,8 +4346,8 @@ def test_running_probe_uses_health_endpoint_for_unsupported_categories(
     manager._model_cache_by_instance[mi.id] = model
 
     with (
-        patch("gpustack.worker.serve_manager.requests.get") as get,
-        patch("gpustack.worker.serve_manager.requests.post") as post,
+        patch_engine_request('GET') as get,
+        patch_engine_request('POST') as post,
         patch("gpustack.worker.serve_manager.time.time", return_value=100) as clock,
         patch.object(manager, "_update_model_instance") as update,
     ):
@@ -4415,9 +4416,7 @@ def test_running_probe_discards_failure_after_local_assignment_changes(
 
     method = "get" if category == CategoryEnum.TEXT_TO_SPEECH else "post"
     with (
-        patch(
-            f"gpustack.worker.serve_manager.requests.{method}", side_effect=fail_probe
-        ) as probe,
+        patch_engine_request(method, side_effect=fail_probe) as probe,
         patch.object(manager, "_report_model_instance") as report,
     ):
         manager.sync_model_instances_inference_health()
@@ -4523,8 +4522,8 @@ def test_running_probe_uses_configured_custom_backend_health_endpoint(
     mi.worker_ip, mi.port = "10.0.0.1", 8000
 
     with (
-        patch("gpustack.worker.serve_manager.requests.get") as get,
-        patch("gpustack.worker.serve_manager.requests.post") as post,
+        patch_engine_request('GET') as get,
+        patch_engine_request('POST') as post,
     ):
         get.return_value.status_code = 200
         assert manager._probe_running_instance(mi, model, timeout=23) is True
@@ -4550,7 +4549,7 @@ def test_the_managed_router_is_not_skipped_as_a_custom_backend():
     router.worker_ip = "192.168.13.3"
     router.port = 40054
 
-    with patch("gpustack.worker.serve_manager.requests.post") as post:
+    with patch_engine_request('POST') as post:
         post.return_value = SimpleNamespace(status_code=200)
         assert is_inference_ready(router, projected) is True
 
@@ -4576,7 +4575,7 @@ def test_a_genuinely_custom_backend_is_still_skipped(backend):
     )
     mi.worker_ip, mi.port = "192.168.13.3", 40054
 
-    with patch("gpustack.worker.serve_manager.requests.post") as post:
+    with patch_engine_request('POST') as post:
         assert is_inference_ready(mi, model, backend_family=backend) is True
     post.assert_not_called()
 
@@ -4602,8 +4601,8 @@ def test_running_probe_uses_health_endpoint_for_implicit_custom_gguf(health_chec
     mi.worker_ip, mi.port = "10.0.0.1", 8000
 
     with (
-        patch("gpustack.worker.serve_manager.requests.get") as get,
-        patch("gpustack.worker.serve_manager.requests.post") as post,
+        patch_engine_request('GET') as get,
+        patch_engine_request('POST') as post,
     ):
         get.return_value.status_code = 200
         assert manager._probe_running_instance(mi, model, timeout=23) is True
@@ -4640,7 +4639,7 @@ def test_independent_backend_posts_inference_health_probe(family, status, ready)
     )
     mi.worker_ip, mi.port = "192.168.13.3", 40054
 
-    with patch("gpustack.worker.serve_manager.requests.post") as post:
+    with patch_engine_request('POST') as post:
         post.return_value.status_code = status
         assert (
             is_inference_ready(
@@ -4756,7 +4755,7 @@ def test_readiness_keeps_its_own_fast_timeout():
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=200)
         assert is_ready(BackendEnum.VLLM, mi) is True
 
@@ -4780,7 +4779,7 @@ def test_built_in_readiness_paths(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=status_code)
         assert is_ready(backend, mi) is expected_ready
 
@@ -4813,7 +4812,7 @@ def test_custom_builtin_without_health_route_is_ready_with_warning(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=404)
         assert is_ready(backend, mi, model=model) is True
 
@@ -4851,7 +4850,7 @@ def test_unhealthy_builtin_is_not_ready(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=status_code)
         assert is_ready(backend, mi, path, model) is False
 
@@ -4861,7 +4860,7 @@ def test_health_connection_failure_is_not_ready():
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.side_effect = ConnectionError("server unavailable")
         assert is_ready(BackendEnum.SGLANG, mi) is False
 
@@ -4871,7 +4870,7 @@ def test_sglang_explicit_probe_timeout_is_preserved():
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=200)
         assert is_ready(BackendEnum.SGLANG, mi, timeout=12) is True
 
@@ -4927,7 +4926,7 @@ def test_state_sync_waits_for_sglang_health_before_running(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
         ),
-        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch_engine_request('GET') as get,
     ):
         get.side_effect = [
             SimpleNamespace(status_code=first_status_code),
@@ -4992,7 +4991,7 @@ def test_state_sync_continues_after_model_is_deleted(cache_deleted_model):
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={},
         ),
-        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch_engine_request('GET') as get,
     ):
         get.return_value = SimpleNamespace(status_code=200)
         manager.sync_model_instances_state()
@@ -5059,7 +5058,7 @@ def test_sglang_diffusion_readiness_with_unknown_or_known_version(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=200)
         assert is_ready(BackendEnum.SGLANG, mi, None, model) is expected_ready
 
@@ -5088,7 +5087,7 @@ def test_auto_role_readiness_uses_the_resolved_instance_version(version, expecte
     )
     mi = new_model_instance(1, "diffusion", 1, worker_id=1)
     mi.worker_ip, mi.port, mi.backend_version = "10.0.0.1", 8000, version
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=200)
         assert is_ready(BackendEnum.SGLANG, mi, None, model) is True
     if expected_path:
@@ -5115,7 +5114,7 @@ def test_sglang_diffusion_custom_image_uses_explicit_health_path(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=status_code)
         assert is_ready(BackendEnum.SGLANG, mi, "/ready", model) is expected_ready
 
@@ -5138,7 +5137,7 @@ def test_sglang_diffusion_custom_image_without_health_route(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=status_code)
         assert is_ready(BackendEnum.SGLANG, mi, None, model) is expected_ready
 
@@ -5161,7 +5160,7 @@ def test_sglang_diffusion_custom_version_uses_health_path(
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=status_code)
         assert is_ready(BackendEnum.SGLANG, mi, None, model) is expected_ready
 
@@ -5184,7 +5183,7 @@ def test_sglang_diffusion_explicit_path_precedes_version_handling(backend_versio
     mi.worker_ip = "10.0.0.1"
     mi.port = 8000
 
-    with patch("gpustack.worker.serve_manager.requests.get") as get:
+    with patch_engine_request('GET') as get:
         get.return_value = SimpleNamespace(status_code=404)
         assert is_ready(BackendEnum.SGLANG, mi, "/ready", model) is False
 
@@ -5332,7 +5331,7 @@ def rank_health(monkeypatch):
     state.get = MagicMock(
         return_value=SimpleNamespace(status_code=200, close=lambda: None)
     )
-    monkeypatch.setattr('gpustack.worker.serve_manager.requests.get', state.get)
+    monkeypatch.setattr('requests.Session.request', engine_request('GET', state.get))
 
     def finish():
         jobs, state.jobs = state.jobs, []
@@ -5477,7 +5476,7 @@ def test_managed_optional_inference_does_not_mask_get_failures(
     s.model.env = {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED': 'true'}
     s.manager._last_successful_inference[s.mi.id] = s.now
     post = MagicMock(return_value=SimpleNamespace(status_code=200))
-    monkeypatch.setattr('gpustack.worker.serve_manager.requests.post', post)
+    monkeypatch.setattr('requests.Session.request', engine_request('POST', post))
     s.get.return_value.status_code = 503
     for _ in range(3):
         s.sync()
@@ -5501,7 +5500,7 @@ def test_managed_get_200_cannot_detect_stalled_inference(rank_health, monkeypatc
     s = rank_health
     s.mi.state = ModelInstanceStateEnum.RUNNING
     post = MagicMock(return_value=SimpleNamespace(status_code=503))
-    monkeypatch.setattr('gpustack.worker.serve_manager.requests.post', post)
+    monkeypatch.setattr('requests.Session.request', engine_request('POST', post))
     for _ in range(4):
         s.sync()
         s.finish()
@@ -5530,7 +5529,7 @@ def test_managed_failures_reset_per_rank_and_probe_kind(rank_health, monkeypatch
         'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL': '10',
     }
     post = MagicMock(return_value=SimpleNamespace(status_code=503))
-    monkeypatch.setattr('gpustack.worker.serve_manager.requests.post', post)
+    monkeypatch.setattr('requests.Session.request', engine_request('POST', post))
     for round_number in range(3):
         s.get.side_effect = (
             lambda url, round_number=round_number, **kw: SimpleNamespace(
@@ -5823,8 +5822,10 @@ def test_managed_successful_optional_probe_never_reports_failure(
         'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_FAILURE_THRESHOLD': threshold,
     }
     monkeypatch.setattr(
-        'gpustack.worker.serve_manager.requests.post',
-        MagicMock(return_value=SimpleNamespace(status_code=200)),
+        'requests.Session.request',
+        engine_request(
+            'POST', MagicMock(return_value=SimpleNamespace(status_code=200))
+        ),
     )
     s.sync()
     s.finish()
@@ -6697,7 +6698,7 @@ def test_router_without_a_resolved_launch_keeps_the_generic_probe(monkeypatch, k
         )
     router = _member(3, 'router')
     router.worker_ip, router.port = '10.0.0.3', 9000
-    with patch('gpustack.worker.serve_manager.requests.post') as post:
+    with patch_engine_request('POST') as post:
         post.return_value = SimpleNamespace(status_code=200)
         assert is_inference_ready(router, model) is True
     post.assert_not_called()
@@ -6734,7 +6735,7 @@ def test_independent_backend_readiness_uses_the_engine_route(
     instance.worker_ip = "10.0.0.1"
 
     projected = manager._get_model(instance)
-    with patch("gpustack.worker.serve_manager.requests.get") as request:
+    with patch_engine_request('GET') as request:
         request.return_value.status_code = status
         expected = ready and not (path and status == 404)
         assert (
@@ -6833,7 +6834,7 @@ def test_legacy_disaggregated_model_sends_merged_meta_unless_server_merges(
             "gpustack.worker.serve_manager.get_meta_from_running_instance",
             return_value={"n_ctx": 4096},
         ),
-        patch("gpustack.worker.serve_manager.requests.get") as get,
+        patch_engine_request('GET') as get,
     ):
         get.return_value = SimpleNamespace(status_code=200)
         manager.sync_model_instances_state()

@@ -9,6 +9,7 @@ import json
 import multiprocessing
 from multiprocessing.connection import Connection
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -7320,8 +7321,6 @@ def _pd_component_readiness(
     return None
 
 
-_ORIGINAL_REQUESTS_GET = requests.get
-_ORIGINAL_REQUESTS_POST = requests.post
 _PUBLIC_ENGINE_HEALTH_PATHS = frozenset(
     {
         "/health",
@@ -7354,6 +7353,13 @@ def _resolve_served_model_name(model: Model, mi: Optional[ModelInstance] = None)
     )
 
 
+def _run_command_tokens(model: Model) -> List[str]:
+    try:
+        return shlex.split(model.run_command or "")
+    except ValueError:
+        return []
+
+
 def _resolve_engine_api_headers(
     model: Optional[Model],
     mi: Optional[ModelInstance] = None,
@@ -7365,8 +7371,12 @@ def _resolve_engine_api_headers(
     role = getattr(mi, "role", None) if mi is not None else None
     if is_managed_router(model, role):
         return None
+    # Read from the deployment's own configuration, never from
+    # ``mi.injected_backend_parameters``: credentials are masked there. Backend
+    # parameters are appended to the run command, so they are the ones the
+    # engine ends up with.
     parameters = model.backend_parameters or []
-    injected = (mi.injected_backend_parameters or []) if mi is not None else []
+    run_command = _run_command_tokens(model)
     env = model.env or {}
     try:
         family = require_backend_family(get_backend(model), backend_family, role=role)
@@ -7375,20 +7385,20 @@ def _resolve_engine_api_headers(
     if family == BackendEnum.SGLANG:
         version = get_engine_version(model)
         key, _ = sglang_sleep_keys(parameters, env, version)
-        if not key and injected:
-            key, _ = sglang_sleep_keys(injected, env, version, tokenized=True)
+        if not key:
+            key, _ = sglang_sleep_keys(run_command, env, version, tokenized=True)
     else:
         api_key_flags = ["api-key", "api_key"]
         key = (
             find_last_parameter(parameters, api_key_flags)
-            or (
-                find_last_parameter(injected, api_key_flags, tokenized=True)
-                if injected
-                else None
-            )
+            or find_last_parameter(run_command, api_key_flags, tokenized=True)
             or env.get("VLLM_API_KEY")
         )
-    return {"Authorization": f"Bearer {key}"} if key else None
+    if not key or "{{" in key:
+        # A template is only rendered while the engine is launched, so its
+        # text is not the key the engine checks.
+        return None
+    return {"Authorization": f"Bearer {key}"}
 
 
 def _health_path_uses_engine_auth(health_check_path: Optional[str]) -> bool:
@@ -7425,10 +7435,6 @@ def _local_engine_request(
     if headers:
         kwargs["headers"] = headers
         kwargs["allow_redirects"] = False
-    if method == "GET" and requests.get is not _ORIGINAL_REQUESTS_GET:
-        return requests.get(url, **kwargs)
-    if method == "POST" and requests.post is not _ORIGINAL_REQUESTS_POST:
-        return requests.post(url, **kwargs)
     with requests.Session() as session:
         session.trust_env = False
         return session.request(method, url, **kwargs)
@@ -7537,7 +7543,10 @@ def is_ready(
         finally:
             _close_response(response)
     except Exception as e:
-        logger.debug(f"Error checking model instance {mi.name} health: {e}")
+        # Only the type: the message of an invalid header quotes the API key.
+        logger.debug(
+            f"Error checking model instance {mi.name} health: {type(e).__name__}"
+        )
         pass
     return False
 
@@ -7716,7 +7725,8 @@ def is_inference_ready(
             _close_response(response)
     except Exception as e:
         logger.debug(
-            f"Error checking model instance {mi.name} inference at {endpoint_path}: {e}"
+            f"Error checking model instance {mi.name} inference at "
+            f"{endpoint_path}: {type(e).__name__}"
         )
 
     return False
