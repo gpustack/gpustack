@@ -31,6 +31,7 @@ from gpustack.gateway.client import WasmPluginMatchRule, WasmPluginSpec
 from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_reconcile_spec_diff,
+    ext_auth_spec,
     model_route_prefix,
     route_match_regexes,
     route_policy_lists,
@@ -877,6 +878,7 @@ def test_a_deployment_with_no_skippable_routes_stops_rewriting_the_cr():
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
             "route_match_regexes": [r"^default/ai\-route\-route\-"],
         },
+        failStrategy="FAIL_CLOSE",
     )
 
     updated = ext_auth_reconcile_spec_diff(
@@ -1016,7 +1018,7 @@ def test_a_missing_cr_is_rebuilt_in_full():
     """``ensure_wasm_plugin`` hands whatever this returns straight to *create*
     when the CR is absent, so returning None would create one with no spec --
     which for this plugin means no authentication filter on any inference
-    route, served open and silent under FAIL_OPEN."""
+    route."""
     registry = MagicMock()
     registry.get_service_name.return_value = "gpustack.static"
     registry.port = 80
@@ -1047,6 +1049,62 @@ def test_a_missing_cr_is_rebuilt_in_full():
     # The static base is present too, not just the tables.
     assert spec.defaultConfig["authz"]["endpoint"]["path"] == "/token-auth"
     assert spec.phase == "AUTHN" and spec.priority == 360
+    assert spec.failStrategy == "FAIL_CLOSE"
+
+
+def test_ext_auth_spec_fails_closed_and_upgrades_live_fail_strategy():
+    """The authentication filter must fail closed so an ECDS/Wasm reload error
+    in Envoy rejects requests instead of bypassing authentication while
+    downstream ``ai-proxy`` injects upstream credentials."""
+    registry = MagicMock()
+    registry.get_service_name.return_value = "gpustack.static"
+    registry.port = 80
+
+    expected = ext_auth_spec(cfg=_cfg(), registry=registry)
+    assert expected.failStrategy == "FAIL_CLOSE"
+
+    live = expected.model_copy(
+        deep=True,
+        update={
+            "failStrategy": "FAIL_OPEN",
+            "defaultConfig": {
+                **expected.defaultConfig,
+                "local_auth": {
+                    "enabled": True,
+                    "keys": {"ak": {"digest": _CONFIG_DIGEST, "user_id": 7}},
+                    "refs": {},
+                },
+            },
+        },
+    )
+    merged = ext_auth_init_spec_diff(live, expected)
+    assert merged.failStrategy == "FAIL_CLOSE"
+    assert merged.defaultConfig["local_auth"]["keys"] == {
+        "ak": {"digest": _CONFIG_DIGEST, "user_id": 7}
+    }
+
+
+def test_reconcile_closes_a_cr_that_was_opened_after_startup():
+    """With an open strategy a failing filter lets unauthenticated requests
+    through, so the running reconciler restores the closed one."""
+    registry = MagicMock()
+    registry.get_service_name.return_value = "gpustack.static"
+    registry.port = 80
+    live = ext_auth_spec(cfg=_cfg(), registry=registry).model_copy(
+        deep=True, update={"failStrategy": "FAIL_OPEN"}
+    )
+
+    updated = ext_auth_reconcile_spec_diff(
+        live,
+        keys={},
+        refs={},
+        public_route_ids=[],
+        authed_route_ids=[],
+        cfg=_cfg(),
+        registry=registry,
+    )
+
+    assert updated.failStrategy == "FAIL_CLOSE"
 
 
 # --- The ModelRoute event filter ------------------------------------------
