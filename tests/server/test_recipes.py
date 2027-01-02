@@ -1793,7 +1793,7 @@ def test_a_disaggregated_variant_for_any_hardware_spans_its_roles_workers(
     [
         ([1, 1, 1, 1], (8, 2, 0)),
         ([8, 2, 2, 2], (8, 2, 1)),
-        ([8, 8, 2, 1], (2, 4, 3)),
+        ([8, 8, 2, 1], None),
         ([2, 8, 2, 8], None),
     ],
 )
@@ -1825,7 +1825,10 @@ def test_pd_checks_each_roles_worker_and_replica_counts(
             result.available_workers,
         ) == shortage
     else:
-        assert result.fit == RecipeFitEnum.MATCHED
+        expected = RecipeFitEnum.MATCHED
+        if named_hardware and counts == [8, 8, 2, 1]:
+            expected = RecipeFitEnum.COMPATIBLE
+        assert result.fit == expected
 
 
 def test_pd_roles_can_share_an_explicit_single_worker_layout():
@@ -1835,6 +1838,72 @@ def test_pd_roles_can_share_an_explicit_single_worker_layout():
         role.gpu_count = 4
     result = service.static_fit(pd, [linux_nvidia_26_H200_141gx8()], CUDA_VERSIONS)
     assert result.fit == RecipeFitEnum.MATCHED
+
+
+def epd_shared_worker_variant(synthesized_hardware):
+    epd = disaggregated_variant(hardware=None, vram_gb=None)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles = [
+        RecipeRole(name="encoder"),
+        RecipeRole(name="prefill", replicas=2),
+        RecipeRole(name="decode"),
+    ]
+    if synthesized_hardware:
+        epd.hardware = RecipeHardware(**H200, gpu_count=1, worker_count=4)
+    return epd
+
+
+@pytest.mark.parametrize("synthesized_hardware", [False, True])
+def test_epd_group_members_can_share_one_workers_cards(synthesized_hardware):
+    epd = epd_shared_worker_variant(synthesized_hardware)
+    worker = linux_nvidia_26_H200_141gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+
+    result = service.static_fit(epd, [worker], CUDA_VERSIONS)
+    assert service.declared_hardware_met(epd, [worker]) is not synthesized_hardware
+    assert result.fit == (
+        RecipeFitEnum.COMPATIBLE if synthesized_hardware else RecipeFitEnum.MATCHED
+    )
+    assert (
+        result.required_workers,
+        result.available_workers,
+        result.gpus_per_worker,
+    ) == (None, None, None)
+    rendered = service.render_variant(RECIPE, epd, {})
+    assert rendered.distributed_inference_across_workers is False
+
+
+@pytest.mark.asyncio
+async def test_epd_group_members_sharing_cards_are_still_scheduled(monkeypatch):
+    from gpustack.scheduler import scheduler
+
+    epd = epd_shared_worker_variant(synthesized_hardware=True)
+    recipe = RECIPE.model_copy(update={"variants": [epd]})
+    worker = linux_nvidia_26_H200_141gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    evaluate = AsyncMock(return_value=ModelEvaluationResult(compatible=True))
+    monkeypatch.setattr("gpustack.scheduler.evaluator.evaluate_model", evaluate)
+    monkeypatch.setattr(
+        scheduler,
+        "resolve_scheduling_backend_families",
+        AsyncMock(return_value={None: {}}),
+    )
+
+    response = await service.evaluate_recipe(
+        None, None, recipe, None, [worker], CUDA_VERSIONS, backend="vLLM"
+    )
+
+    assert evaluate.await_count == 1
+    spec = evaluate.await_args.args[2]
+    assert {
+        role.name: role.replicas for role in spec.roles if role.name != "router"
+    } == {
+        "encoder": 1,
+        "prefill": 2,
+        "decode": 1,
+    }
+    (fit,) = response.variants
+    assert fit.fit == RecipeFitEnum.COMPATIBLE
 
 
 def test_pd_vram_counts_each_replica_and_its_own_cards():
@@ -1850,6 +1919,7 @@ def test_pd_vram_counts_each_replica_and_its_own_cards():
     assert result.fit == RecipeFitEnum.INCOMPATIBLE
     assert result.required_vram_gb == 1800
     assert result.available_vram_gb == 1200
+    assert "largest 2 workers" in result.messages[0]
 
 
 def test_epd_does_not_budget_a_full_language_model_for_the_encoder():
@@ -1877,7 +1947,9 @@ def test_epd_encoder_cards_cannot_satisfy_checkpoint_memory(declare_hardware):
         worker.status.gpu_devices = worker.status.gpu_devices[:4]
         for gpu in worker.status.gpu_devices:
             gpu.memory.total = 16 * 1024**3
-    assert service.static_fit(epd, workers[:3], CUDA_VERSIONS).required_workers == 4
+    short = service.static_fit(epd, workers[:3], CUDA_VERSIONS)
+    assert short.fit == RecipeFitEnum.INCOMPATIBLE
+    assert short.required_vram_gb == 200
     result = service.static_fit(epd, workers, CUDA_VERSIONS)
     assert result.fit == RecipeFitEnum.INCOMPATIBLE
     assert result.required_vram_gb == 200
@@ -1901,6 +1973,93 @@ def test_epd_shared_workers_reserve_encoder_cards_for_the_vision_tower(
         gpu.memory.total = 100 * 1024**3
     result = service.static_fit(epd, [worker] * workers, CUDA_VERSIONS)
     assert result.available_vram_gb == 600
+
+
+def test_disaggregated_group_needs_enough_workers_for_each_roles_cards():
+    pd = disaggregated_variant(hardware=None)
+    prefill = pd.disaggregation.members[0]
+    decode = pd.disaggregation.members[1]
+    prefill.gpu_count = 8
+    prefill.worker_count = 1
+    decode.gpu_count = 2
+    decode.worker_count = 3
+    whole = linux_nvidia_26_H200_141gx8()
+    small = linux_nvidia_26_H200_141gx8()
+    small.status.gpu_devices = small.status.gpu_devices[:2]
+
+    result = service.static_fit(pd, [whole, small], CUDA_VERSIONS)
+
+    assert result.fit == RecipeFitEnum.INCOMPATIBLE
+    assert (
+        result.gpus_per_worker,
+        result.required_workers,
+        result.available_workers,
+    ) == (2, 3, 2)
+
+
+@pytest.mark.parametrize("cards, expected", [(1, "short"), (2, "fit")])
+def test_epd_checkpoint_memory_can_share_cards_on_one_worker(cards, expected):
+    epd = epd_shared_worker_variant(synthesized_hardware=True).model_copy(
+        update={"vram_gb": 20}
+    )
+    worker = linux_nvidia_26_H200_141gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:cards]
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 48 * 1024**3
+
+    result = service.static_fit(epd, [worker], CUDA_VERSIONS)
+
+    assert service.largest_worker_vram_gb(epd, [worker]) == 48 * cards
+    if expected == "short":
+        assert result.fit == RecipeFitEnum.INCOMPATIBLE
+        assert result.required_vram_gb == 60
+        assert result.available_vram_gb == 48
+        assert "largest worker has 48 GB" in result.messages[0]
+    else:
+        assert result.fit == RecipeFitEnum.COMPATIBLE
+        assert result.required_vram_gb is None
+        assert result.available_vram_gb is None
+
+
+@pytest.mark.parametrize("synthesized_hardware", [False, True])
+def test_pd_checkpoint_memory_allows_replicas_to_share_one_workers_cards(
+    synthesized_hardware,
+):
+    pd = disaggregated_variant(vram_gb=60)
+    pd.disaggregation.roles = [
+        RecipeRole(name="prefill", gpu_count=1, replicas=2),
+        RecipeRole(name="decode", gpu_count=1, replicas=2),
+    ]
+    if synthesized_hardware:
+        pd.hardware = RecipeHardware(**H200, gpu_count=1, worker_count=4)
+    else:
+        pd.hardware = None
+    worker = linux_nvidia_26_H200_141gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+
+    result = service.static_fit(pd, [worker], CUDA_VERSIONS)
+
+    assert service.largest_worker_vram_gb(pd, [worker]) == 282
+    assert result.fit == (
+        RecipeFitEnum.COMPATIBLE if synthesized_hardware else RecipeFitEnum.MATCHED
+    )
+    assert result.required_vram_gb is None
+
+
+def test_pd_checkpoint_memory_fits_a_declared_two_worker_layout_on_one_worker():
+    pd = disaggregated_variant(hardware=None, vram_gb=403)
+    for role in pd.disaggregation.members:
+        role.gpu_count = 4
+    pd.hardware = RecipeHardware(**H200, gpu_count=4, worker_count=2)
+    worker = linux_nvidia_26_H200_141gx8()
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 192 * 1024**3
+
+    result = service.static_fit(pd, [worker], CUDA_VERSIONS)
+
+    assert service.largest_worker_vram_gb(pd, [worker]) == 1536
+    assert result.fit == RecipeFitEnum.COMPATIBLE
+    assert result.required_vram_gb is None
 
 
 def catalog_spec_variant(**spec):

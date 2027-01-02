@@ -1377,6 +1377,19 @@ def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
     return _role_requirements(variant.disaggregation.members)
 
 
+def _minimum_shape_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
+    """Least workers per card count a group layout needs regardless of replicas."""
+    hardware = variant.hardware
+    if not variant.disaggregation or _shared_layout(variant):
+        return [(hardware.gpu_count, hardware.worker_count)] if hardware else []
+    required: Dict[int, int] = {}
+    for role in variant.disaggregation.members:
+        required[role.gpu_count] = max(
+            required.get(role.gpu_count, 0), role.worker_count
+        )
+    return sorted(required.items(), reverse=True)
+
+
 def _role_requirements(members: List[RecipeRole]) -> List[Tuple[int, int]]:
     counts = Counter()
     for role in members:
@@ -1587,27 +1600,40 @@ def _checkpoint_capacity(
 ) -> Tuple[int, int]:
     """Memory and worker count for the roles loading the full checkpoint."""
     pd = variant.disaggregation
-    if not pd or pd.topology != "epd":
+    if not pd:
         return _available_vram_gb(
             memory, _worker_requirements(variant)
         ), spanned_workers(variant)
 
-    members = [role for role in pd.members if role.name != ENCODER_ROLE]
-    requirements = _role_requirements(members)
-    spans = requirements[-1][1]
-    hardware = variant.hardware
-    if hardware and _shared_layout(variant):
-        # A shared layout does not say which workers host P/D. Bound capacity
-        # by both the group layout and the number of cards P/D can actually use.
-        spans = min(spans, hardware.worker_count)
-        requirements = [(hardware.gpu_count, spans)]
-        cards = sum(r.gpu_count * r.worker_count * r.replicas for r in members)
-        sizes = sorted(
-            (size for row in memory for size in row[: hardware.gpu_count]), reverse=True
-        )
-        limit = sum(sizes[:cards]) // (1024**3)
-        return min(limit, _available_vram_gb(memory, requirements)), spans
-    return _available_vram_gb(memory, requirements), spans
+    members = [
+        role for role in pd.members if pd.topology != "epd" or role.name != ENCODER_ROLE
+    ]
+    if not members:
+        return 0, 0
+
+    used = [0] * len(memory)
+    total = 0
+    contributors: Set[int] = set()
+    for role in sorted(members, key=lambda r: r.gpu_count, reverse=True):
+        # Each replica takes gpu_count cards on worker_count workers. Allow
+        # replicas and roles to share a worker's cards, counting each card's
+        # memory once, and prefer the largest remaining card groups.
+        slots = role.worker_count * role.replicas
+        increments = []
+        for index, row in enumerate(memory):
+            free = len(row) - used[index]
+            max_slots = min(role.replicas, free // role.gpu_count)
+            for slot in range(max_slots):
+                start = used[index] + slot * role.gpu_count
+                increments.append(
+                    (sum(row[start : start + role.gpu_count]), index, slot)
+                )
+        increments.sort(key=lambda item: (-item[0], item[1], item[2]))
+        for value, index, _ in increments[:slots]:
+            total += value
+            used[index] += role.gpu_count
+            contributors.add(index)
+    return total // (1024**3), len(contributors)
 
 
 def _available_vram_gb(
@@ -1678,7 +1704,7 @@ def static_fit(
             missing_vendors=vendors,
         )
     memory = _worker_memory(variant, workers)
-    for per_worker, required_workers in _worker_requirements(variant):
+    for per_worker, required_workers in _minimum_shape_requirements(variant):
         equipped = sum(len(row) >= per_worker for row in memory)
         if equipped < required_workers:
             cards = f"{per_worker} {' or '.join(vendors) or 'any'} accelerators"
