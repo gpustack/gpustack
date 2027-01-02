@@ -481,21 +481,12 @@ modes:
         - --prometheus-port
         - "{{ports.prometheus}}"
       tunable_args:
-        # Asymmetric on purpose. Prefill gets cache_aware — this router's own
-        # default — because prefix reuse is the only thing a prefill role can
-        # win, and it needs no tokenizer: the policy is an approximate radix
-        # tree over request text, entirely router-side.
-        #
-        # Decode keeps round_robin because prefix affinity buys it nothing (its
-        # prompt KV arrives over the connector, not from its own cache), so what
-        # matters is decode-slot load. The load-aware policy for that is
-        # power_of_two, not used yet because whether a vLLM worker answers what
-        # the router's load monitor asks is unverified.
-        - flag: --prefill-policy
+        # Under --enable-igw, vllm-router applies one global routing policy to
+        # both stages and ignores --prefill-policy / --decode-policy.
+        # cache_aware uses an approximate radix tree over request text without
+        # requiring a tokenizer.
+        - flag: --policy
           default: "cache_aware"
-          options: [random, round_robin, cache_aware, power_of_two, consistent_hash]
-        - flag: --decode-policy
-          default: "round_robin"
           options: [random, round_robin, cache_aware, power_of_two, consistent_hash]
         # These two only; everything the router's defaults cover is left to
         # them, the health check above all. The breaker runs on the request path
@@ -1615,13 +1606,10 @@ modes:
         - --prometheus-port
         - "{{ports.prometheus}}"
       tunable_args:
-        # Prefix affinity benefits prefill; decode rotates independently
-        # because its prompt KV arrives through the connector.
-        - flag: --prefill-policy
+        # Under --enable-igw, vllm-router applies one global routing policy to
+        # both stages and ignores --prefill-policy / --decode-policy.
+        - flag: --policy
           default: "cache_aware"
-          options: [random, round_robin, cache_aware, power_of_two, consistent_hash]
-        - flag: --decode-policy
-          default: "round_robin"
           options: [random, round_robin, cache_aware, power_of_two, consistent_hash]
         # The same two values and the same reasoning as vllm-nixl, including the
         # breaker being inert on this router's PD path. Everything else is left

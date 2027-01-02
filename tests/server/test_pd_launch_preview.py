@@ -447,14 +447,89 @@ def test_vllm_nixl_pd_and_kv_events_launch_preview():
     assert "--enable-igw" in router
     assert "--vllm-pd-disaggregation" in router
     assert _flag_value(router, "--kv-connector") == "nixl"
-    assert _flag_value(router, "--prefill-policy") == "cache_aware"
-    assert _flag_value(router, "--decode-policy") == "round_robin"
+    assert _flag_value(router, "--policy") == "cache_aware"
+    assert "--prefill-policy" not in router
+    assert "--decode-policy" not in router
     assert "--host" not in router
     assert "--port" not in router
     assert "--prometheus-host" not in router
     assert "--prometheus-port" not in router
     assert "--prefill" not in router
     assert "--decode" not in router
+
+    from gpustack.validation.pd.roles import validate_roles
+
+    # Submitting the resolved router backend_parameters back through model
+    # validation must succeed without stage-policy rejection.
+    submitted = ModelCreate.model_validate(
+        {
+            "name": "nixl-pd-submit",
+            "source": "local_path",
+            "local_path": "/models/nixl",
+            "backend": "vLLM",
+            "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+                {
+                    "name": "router",
+                    "backend_parameters": list(
+                        res.plan.roles["router"].backend_parameters
+                    ),
+                },
+            ],
+        }
+    )
+    validate_roles(submitted)
+
+    # Explicit --policy override renders once in launch_preview; a stored or
+    # custom-command role carrying legacy stage-policy flags normalizes to
+    # --policy in build_role_launch_preview to match worker runtime behavior.
+    override_igw = ModelCreate.model_validate(
+        {
+            "name": "nixl-pd-policy",
+            "source": "local_path",
+            "local_path": "/models/nixl",
+            "backend": "vLLM",
+            "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+                {
+                    "name": "router",
+                    "backend_parameters": ["--policy=consistent_hash"],
+                },
+            ],
+        }
+    )
+    override_res = resolve_pd_deployment(
+        override_igw,
+        {"nvidia"},
+        {},
+        {"vLLM": [_cuda_vllm_runner("0.33.0", router_version="0.1.18")]},
+    )
+    assert override_res.status == "satisfied", override_res.reasons
+    override_router = override_res.plan.roles["router"].launch_preview
+    assert override_router.count("--policy") == 1
+    assert _flag_value(override_router, "--policy") == "consistent_hash"
+    assert "--prefill-policy" not in override_router
+    assert "--decode-policy" not in override_router
+
+    from gpustack.server.pd.launch_preview import build_role_launch_preview
+
+    legacy_role = res.plan.roles["router"].model_copy(
+        update={
+            "backend_parameters": [
+                "--decode-policy=round_robin",
+                "--policy=consistent_hash",
+            ]
+        }
+    )
+    legacy_preview = build_role_launch_preview("router", legacy_role, res.plan, base)
+    assert legacy_preview.count("--policy") == 1
+    assert _flag_value(legacy_preview, "--policy") == "consistent_hash"
+    assert "--prefill-policy" not in legacy_preview
+    assert "--decode-policy" not in legacy_preview
 
     # Legacy KV event wrapper
     legacy_events = ModelCreate.model_validate(
