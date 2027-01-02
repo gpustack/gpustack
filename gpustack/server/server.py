@@ -1945,6 +1945,12 @@ class Server:
                 try:
                     await preload_cache(topic, model_class, session)
                 except Exception as e:
+                    try:
+                        await session.rollback()
+                    except Exception as rollback_err:
+                        logger.debug(
+                            f"Rollback after failed change-detection preload for {topic} raised: {rollback_err}"
+                        )
                     logger.warning(
                         f"Failed to preload change-detection cache for {topic}: {e}"
                     )
