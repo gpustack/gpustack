@@ -14,6 +14,7 @@ so the client connects with hostname/cert verification disabled — the unix-soc
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import json
 import logging
 import ssl
@@ -70,8 +71,9 @@ def is_gateway_configured() -> bool:
     return bool(_unix_path)
 
 
+@lru_cache(maxsize=1)
 def _ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx

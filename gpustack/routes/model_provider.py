@@ -64,6 +64,7 @@ from gpustack.api.tenant import (
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.worker_derived_cache import release_clean_read_transaction
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
 
@@ -1042,6 +1043,7 @@ async def get_models_from_specific_provider(
         proxy_url=proxy_url,
         require_token=True,
     )
+    await release_clean_read_transaction(session)
     return await get_models_from_provider(
         ProviderModelsInput(
             api_token=api_token,
@@ -1359,6 +1361,7 @@ async def try_decision_model_with_specific_provider(
         proxy_url=proxy_url,
         require_token=False,
     )
+    await release_clean_read_transaction(session)
     return await _try_decision_model(
         config,
         api_token,
@@ -1398,6 +1401,7 @@ async def try_model_with_specific_provider(
         proxy_url=proxy_url,
         require_token=True,
     )
+    await release_clean_read_transaction(session)
     return await try_model_with_provider(
         TestProviderModelInput(
             api_token=api_token,
