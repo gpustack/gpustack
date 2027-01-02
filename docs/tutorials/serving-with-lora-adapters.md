@@ -129,5 +129,5 @@ GPUStack injects these parameters automatically; you usually do not need to repe
 For full details and limits, see each backend's official documentation:
 
 - vLLM: [LoRA Adapters](https://docs.vllm.ai/en/stable/features/lora/)
-- SGLang: [LoRA Serving](https://docs.sglang.ai/backend/lora.html)
+- SGLang: [LoRA Serving](https://docs.sglang.io/docs/advanced_features/lora)
 - Ascend MindIE: [Multi-LoRA (Chinese only)](https://www.hiascend.com/document/detail/zh/mindie/300/mindiellm/llmdev/user_guide/feature/multi_lora.md)
