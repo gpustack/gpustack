@@ -477,6 +477,14 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 + ". Provide complete configuration metadata or explicit resource claims."
             )
 
+    def _is_valid_auto_tp_size(self, tp_size: int) -> bool:
+        """MindIE requires automatic tensor parallel size to be a power of 2."""
+        return (
+            tp_size > 0
+            and tp_size & (tp_size - 1) == 0
+            and self._is_tp_size_divisible(tp_size)
+        )
+
     async def _validate_parallelized(self) -> bool:
         for message in self._parallelism_errors():
             if not self._validation.warn(message):
@@ -671,7 +679,7 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 # Break if selected devices or requested VRAM are satisfied in automatic mode.
                 if world_size_remain < 0 and worker_vram_request_remain <= 0:
                     if world_size_remain < -1:
-                        if self._is_tp_size_divisible(abs(world_size_remain + 1)):
+                        if self._is_valid_auto_tp_size(abs(world_size_remain + 1)):
                             break
                     else:
                         break
@@ -715,9 +723,9 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             if world_size_remain > 0:
                 continue
 
-            # Skip if attention heads cannot be divided by the selected devices count in automatic mode.
+            # Skip when automatic selection is not a valid MindIE TP width.
             elif world_size_remain < -1:
-                if not self._is_tp_size_divisible(abs(world_size_remain + 1)):
+                if not self._is_valid_auto_tp_size(abs(world_size_remain + 1)):
                     continue
 
             # Skip if the worker does not have enough VRAM.
@@ -828,9 +836,8 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 )
                 while local_world_size > 1:
                     # Use the engine-compatible search widths for free placement.
-                    if not fixed_width_waiver and (
-                        local_world_size & (local_world_size - 1)
-                        or not self._is_tp_size_divisible(local_world_size)
+                    if not fixed_width_waiver and not self._is_valid_auto_tp_size(
+                        local_world_size
                     ):
                         local_world_size -= 1
                         continue
@@ -860,6 +867,16 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 for worker in worker_group:
                     # Break if selected devices are satisfied in semi-automatic mode.
                     if world_size_remain == 0:
+                        break
+
+                    # Break once automatic multi-worker selection satisfies VRAM
+                    # with a valid MindIE TP width.
+                    if (
+                        self._serving_params.world_size < 0
+                        and len(selected_workers) >= 2
+                        and worker_group_vram_request_remain <= 0
+                        and self._is_valid_auto_tp_size(abs(world_size_remain + 1))
+                    ):
                         break
 
                     # Construct candidate by the main worker.
@@ -973,9 +990,9 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 if world_size_remain > 0:
                     continue
 
-                # Skip if attention heads cannot be divided by the selected devices count in automatic mode.
-                elif world_size_remain < -1:
-                    if not self._is_tp_size_divisible(abs(world_size_remain + 1)):
+                # Skip when automatic selection is not a valid MindIE TP width.
+                elif self._serving_params.world_size < 0 and world_size_remain < -1:
+                    if not self._is_valid_auto_tp_size(abs(world_size_remain + 1)):
                         continue
 
                 # Skip if the worker group does not have enough VRAM.

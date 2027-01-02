@@ -23,6 +23,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.validation.scheduler import EngineCompatibilityError
+from gpustack.worker.backends.ascend_mindie import AscendMindIEParameters
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
     linux_ascend_2_910b_64gx8,
@@ -1353,10 +1354,8 @@ async def test_select_candidates_3x_64gx2(config, m, expected):
         ),
         # Automatic multi-workers selection 2.
         # Check point:
-        # - All devices of 2nd worker have allocated 40%,
-        #   can not satisfy the selection even indicates NPU memory fraction.
-        # - There are 3 workers available,
-        #   which cannot satisfy the attention head size.
+        # - All 3 workers meet the 0.6 NPU memory fraction, and the first 2 workers
+        #   already satisfy VRAM with a valid TP=16 width.
         (
             new_model(
                 id=1,
@@ -1369,7 +1368,65 @@ async def test_select_candidates_3x_64gx2(config, m, expected):
                     "--trust-remote-code",
                 ],
             ),
-            [],
+            [
+                {
+                    "worker_id": 1,
+                    "worker_name": "ascend_0",
+                    "gpu_indexes": [1, 2, 3, 4, 5, 6, 7, 0],
+                    "gpu_addresses": [
+                        "29.17.57.31",
+                        "29.17.51.57",
+                        "29.17.48.40",
+                        "29.17.45.215",
+                        "29.17.67.76",
+                        "29.17.114.31",
+                        "29.17.105.70",
+                        "29.17.48.39",
+                    ],
+                    "ram": 536870912,
+                    "vram": {
+                        0: 41231686041,
+                        1: 41231686041,
+                        2: 41231686041,
+                        3: 41231686041,
+                        4: 41231686041,
+                        5: 41231686041,
+                        6: 41231686041,
+                        7: 41231686041,
+                    },
+                    "subordinate_workers": [
+                        ModelInstanceSubordinateWorker(
+                            worker_id=3,
+                            worker_ip="192.168.50.4",
+                            total_gpus=8,
+                            gpu_indexes=[0, 1, 2, 3, 4, 5, 6, 7],
+                            gpu_addresses=[
+                                "29.17.48.41",
+                                "29.17.57.32",
+                                "29.17.51.78",
+                                "29.17.49.41",
+                                "29.17.45.216",
+                                "29.17.67.77",
+                                "29.17.114.32",
+                                "29.17.105.71",
+                            ],
+                            computed_resource_claim=ComputedResourceClaim(
+                                ram=536870912,
+                                vram={
+                                    0: 41231686041,
+                                    1: 41231686041,
+                                    2: 41231686041,
+                                    3: 41231686041,
+                                    4: 41231686041,
+                                    5: 41231686041,
+                                    6: 41231686041,
+                                    7: 41231686041,
+                                },
+                            ),
+                        )
+                    ],
+                }
+            ],
         ),
         # Automatic multi-workers selection 3.
         # Check point:
@@ -2729,3 +2786,196 @@ async def test_lora_vram_claim_in_diagnostic_message(config):
         await selector.select_candidates(workers)
 
     assert selector._diagnostic_messages == expect_msg
+
+
+@pytest.mark.asyncio
+async def test_automatic_single_worker_uses_power_of_two_tp(config):
+    """Automatic single-worker selection skips non-power-of-two TP widths."""
+    worker = linux_ascend_1_910b_64gx8()
+    model = new_model(
+        1,
+        "mindie-auto-single-pow2",
+        huggingface_repo_id="test/mindie-48h",
+        backend=BackendEnum.ASCEND_MINDIE,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(130 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = PretrainedConfig(num_attention_heads=48, vocab_size=92544)
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=pretrained),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert len(candidates) == 1
+    assert len(candidates[0].gpu_indexes) == 4
+    assert candidates[0].parallelism == {"tp": 4, "pp": 1, "dp": 1}
+    params = AscendMindIEParameters(local_world_size=4, world_size=4)
+    params.from_args_and_envs(["--trust-remote-code"], {})
+    assert params.tensor_parallel_size == 4
+
+
+@pytest.mark.asyncio
+async def test_automatic_single_worker_skips_worker_with_only_non_power_of_two_fit(
+    config,
+):
+    """Skip a single worker whose only VRAM-fitting width is not a power of two."""
+    workers = [
+        linux_ascend_1_910b_64gx8(return_device=3),
+        linux_ascend_2_910b_64gx8(return_device=3),
+    ]
+    model = new_model(
+        1,
+        "mindie-auto-skip-3gpu-single",
+        huggingface_repo_id="test/mindie-48h",
+        backend=BackendEnum.ASCEND_MINDIE,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(130 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = PretrainedConfig(num_attention_heads=48, vocab_size=92544)
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=pretrained),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert len(candidate.gpu_indexes) == 2
+    assert len(candidate.subordinate_workers) == 1
+    assert len(candidate.subordinate_workers[0].gpu_indexes) == 2
+    assert candidate.parallelism == {"tp": 4, "pp": 1, "dp": 1}
+
+
+@pytest.mark.parametrize(
+    "num_attention_heads, vocab_size",
+    [
+        (128, 129280),
+        (48, 92544),
+    ],
+    ids=["128_heads", "48_heads"],
+)
+@pytest.mark.asyncio
+async def test_automatic_multi_worker_stops_at_minimal_valid_tp_on_three_workers(
+    config, num_attention_heads, vocab_size
+):
+    """Automatic distributed placement stops once two workers satisfy VRAM and TP rules."""
+    workers = [
+        linux_ascend_1_910b_64gx8(),
+        linux_ascend_2_910b_64gx8(),
+        linux_ascend_3_910b_64gx8(),
+    ]
+    model = new_model(
+        1,
+        "mindie-auto-multi-3w",
+        huggingface_repo_id="test/mindie-large",
+        backend=BackendEnum.ASCEND_MINDIE,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(500 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = PretrainedConfig(
+        num_attention_heads=num_attention_heads, vocab_size=vocab_size
+    )
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=pretrained),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert len(candidate.gpu_indexes) == 8
+    assert len(candidate.subordinate_workers) == 1
+    assert len(candidate.subordinate_workers[0].gpu_indexes) == 8
+    assert candidate.parallelism == {"tp": 16, "pp": 1, "dp": 1}
+    params = AscendMindIEParameters(local_world_size=8, world_size=16)
+    params.from_args_and_envs(["--trust-remote-code"], {})
+    assert params.tensor_parallel_size == 16
+
+
+@pytest.mark.asyncio
+async def test_automatic_multi_worker_does_not_overallocate_extra_workers(config):
+    """Stop adding workers once automatic placement meets a valid TP width."""
+    workers = [
+        linux_ascend_1_910b_64gx8(),
+        linux_ascend_2_910b_64gx8(),
+        linux_ascend_3_910b_64gx8(),
+        linux_ascend_4_910b_64gx8(),
+    ]
+    model = new_model(
+        1,
+        "mindie-auto-multi-4w",
+        huggingface_repo_id="test/mindie-large",
+        backend=BackendEnum.ASCEND_MINDIE,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(500 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = PretrainedConfig(num_attention_heads=128, vocab_size=129280)
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=pretrained),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    per_worker_widths = {
+        len(c.gpu_indexes): 1 + len(c.subordinate_workers or []) for c in candidates
+    }
+    assert per_worker_widths[8] == 2
+    assert all(
+        c.parallelism["tp"] == 16
+        and c.parallelism["tp"] & (c.parallelism["tp"] - 1) == 0
+        for c in candidates
+    )
+
+
+@pytest.mark.asyncio
+async def test_automatic_multi_worker_reaches_four_workers_before_stopping_on_five(
+    config,
+):
+    """Continue past non-power-of-two worker counts and stop at the next valid TP."""
+    extra_worker = linux_ascend_4_910b_64gx8(return_device=4)
+    extra_worker.id = 5
+    extra_worker.name = "ascend_4"
+    extra_worker.ip = "192.168.50.8"
+    workers = [
+        linux_ascend_1_910b_64gx8(return_device=4),
+        linux_ascend_2_910b_64gx8(return_device=4),
+        linux_ascend_3_910b_64gx8(return_device=4),
+        linux_ascend_4_910b_64gx8(return_device=4),
+        extra_worker,
+    ]
+    model = new_model(
+        1,
+        "mindie-auto-multi-5w",
+        huggingface_repo_id="test/mindie-64h",
+        backend=BackendEnum.ASCEND_MINDIE,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(500 << 30)},
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = PretrainedConfig(num_attention_heads=64, vocab_size=152064)
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=pretrained),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert len(candidate.gpu_indexes) == 4
+    assert len(candidate.subordinate_workers) == 3
+    assert candidate.parallelism == {"tp": 16, "pp": 1, "dp": 1}
