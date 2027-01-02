@@ -1496,6 +1496,7 @@ class ModelRouteService:
             )
             for target in targets
             if target.model_id is not None
+            and not getattr(target, "fallback_status_codes", None)
         ]
 
     @locked_cached()

@@ -48,9 +48,11 @@ from gpustack.utils.model_instance_workers import (
     maintenance_inference_path_unavailable,
 )
 from gpustack.schemas.model_routes import (
+    FallbackStatusEnum,
     ModelRoute,
     ModelRouteTarget,
     MyModel,
+    TargetStateEnum,
     effective_route_name,
 )
 from gpustack.schemas.principals import Principal, platform_principal_id
@@ -934,9 +936,34 @@ async def _targets_of_unready_route(
     targets = await ModelRouteTarget.all_by_fields(
         session, fields={"route_id": unready_route.id, "deleted_at": None}
     )
+    primary_targets = [
+        target
+        for target in targets
+        if not getattr(target, "fallback_status_codes", None)
+    ]
+    fallback_5xx_targets = [
+        target
+        for target in targets
+        if FallbackStatusEnum.ERROR_500
+        in (getattr(target, "fallback_status_codes", None) or [])
+    ]
     route_targets = await _targets_serving_ahead_of_state(
-        session, targets
-    ) or await _targets_to_start(session, targets)
+        session, primary_targets
+    ) or await _targets_to_start(session, primary_targets)
+    if not route_targets and fallback_5xx_targets:
+        active_fallbacks = [
+            RouteTargetResolution(
+                model_id=target.model_id,
+                overridden_model_name=target.overridden_model_name,
+                weight=target.weight,
+            )
+            for target in fallback_5xx_targets
+            if target.model_id is not None
+            and getattr(target, "state", None) == TargetStateEnum.ACTIVE
+        ]
+        route_targets = active_fallbacks or await _targets_serving_ahead_of_state(
+            session, fallback_5xx_targets
+        )
     if not route_targets:
         await _attribute_unavailable_route(model_route_service, unready_route)
         raise ServiceUnavailableException(
