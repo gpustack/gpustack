@@ -220,7 +220,7 @@ async def test_system_load_collector_purges_expired_rows_in_batches(monkeypatch)
             )
             await session.commit()
 
-        collector = SystemLoadCollector()
+        collector = SystemLoadCollector(cleanup_interval=3600)
         await collector._collect_once()
 
         async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -228,6 +228,25 @@ async def test_system_load_collector_purges_expired_rows_in_batches(monkeypatch)
             timestamps = [row.timestamp for row in remaining]
             assert all(ts >= recent_ts for ts in timestamps)
             assert recent_ts in timestamps
+
+            # Inserting an old row before cleanup_interval elapses stays throttled,
+            # and setting SYSTEM_LOAD_RETENTION_DAYS <= 0 disables cleanup altogether.
+            session.add(SystemLoad(timestamp=expired_base, cpu=5.0))
+            await session.commit()
+
+        await collector._collect_once()
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            timestamps = [row.timestamp for row in await SystemLoad.all(session)]
+            assert expired_base in timestamps
+
+        collector._last_cleanup_monotonic = None
+        monkeypatch.setattr(
+            system_load_mod, "SYSTEM_LOAD_RETENTION_DAYS", 0, raising=False
+        )
+        await collector._collect_once()
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            timestamps = [row.timestamp for row in await SystemLoad.all(session)]
+            assert expired_base in timestamps
     finally:
         await engine.dispose()
 
