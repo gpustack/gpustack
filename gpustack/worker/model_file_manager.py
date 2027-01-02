@@ -206,7 +206,15 @@ class ModelFileManager:
             initargs=('gpustack_model_file_download',),
         )
 
-    def _recreate_download_pool(self):
+    def _recreate_download_pool(self, broken_pool):
+        """Replace ``broken_pool`` unless another download already did.
+
+        Every download in flight on a pool fails when it breaks, so each of them
+        asks for a replacement. Only the first may act: the pool in place by then
+        is healthy and may already run other downloads.
+        """
+        if self._download_pool is not broken_pool:
+            return
         old_pool = self._download_pool
         self._download_pool = None
         if old_pool is not None:
@@ -474,14 +482,16 @@ class ModelFileManager:
                 self._start_download_pool()
 
             download_task = ModelFileDownloadTask(model_file, self._config, cancel_flag)
+            pool = self._download_pool
             try:
-                future = self._download_pool.submit(download_task.run)
+                future = pool.submit(download_task.run)
             except (BrokenProcessPool, RuntimeError):
                 logger.warning(
                     "Download process pool unavailable before submit, recreating pool."
                 )
-                self._recreate_download_pool()
-                future = self._download_pool.submit(download_task.run)
+                self._recreate_download_pool(pool)
+                pool = self._download_pool
+                future = pool.submit(download_task.run)
         except Exception as e:
             logger.error(f"Failed to submit model file download task: {e}")
             self._spawn_background_task(
@@ -510,7 +520,7 @@ class ModelFileManager:
                     logger.warning(
                         "Download process pool terminated abruptly, recreating pool."
                     )
-                    self._recreate_download_pool()
+                    self._recreate_download_pool(pool)
                 await self._update_model_file_async(
                     model_file.id,
                     state=ModelFileStateEnum.ERROR,

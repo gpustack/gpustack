@@ -858,3 +858,57 @@ async def test_broken_sync_manager_and_submit_failure_handled_safely(
     assert updates == [
         (32, ModelFileStateEnum.ERROR, 'pool shut down permanently'),
     ]
+
+
+@pytest.mark.asyncio
+async def test_one_pool_break_replaces_the_pool_once(monkeypatch, config):
+    """All downloads in flight fail when their pool breaks. Only the first
+    replaces it, so a download already running on the new pool is left alone."""
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    def model_file(id):
+        return ModelFile(
+            id=id,
+            worker_id=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id=f'test/file-{id}',
+            state=ModelFileStateEnum.DOWNLOADING,
+        )
+
+    pools = []
+
+    def create_pool(**kwargs):
+        pool = MagicMock()
+        pool.futures = []
+
+        def submit(_):
+            pool.futures.append(Future())
+            return pool.futures[-1]
+
+        pool.submit.side_effect = submit
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(model_file_manager, 'ProcessPoolExecutor', create_pool)
+    monkeypatch.setattr(model_file_manager, 'SyncManager', MagicMock())
+    update = MagicMock()
+    clientset = SimpleNamespace(
+        model_files=SimpleNamespace(get=model_file, update=update)
+    )
+    manager = model_file_manager.ModelFileManager(1, clientset, config)
+    manager._prerun()
+
+    for id in (41, 42, 43):
+        manager._create_download_task(model_file(id))
+    in_flight = list(manager._background_tasks)
+    await asyncio.sleep(0)
+    for future in pools[0].futures:
+        future.set_exception(BrokenProcessPool('terminated abruptly'))
+    await asyncio.wait_for(asyncio.gather(*in_flight), timeout=5)
+
+    assert len(pools) == 2
+    assert manager._download_pool is pools[1]
+    pools[0].shutdown.assert_called_once()
+    pools[1].shutdown.assert_not_called()
+    assert sorted(call.kwargs['id'] for call in update.call_args_list) == [41, 42, 43]
