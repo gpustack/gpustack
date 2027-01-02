@@ -7,7 +7,7 @@ from uuid import uuid4
 import logging
 import functools
 from typing import Any, Callable, Iterator, Optional, TYPE_CHECKING, Union
-from cachetools import LRUCache
+from cachetools import LRUCache, TTLCache
 from aiocache import Cache, BaseCache, SimpleMemoryCache
 from aiocache.serializers import NullSerializer
 
@@ -22,7 +22,29 @@ logger = logging.getLogger(__name__)
 # Cache keys can contain authentication credentials and must not appear in logs.
 cache = Cache(Cache.MEMORY)
 _cache_clear_hooks: list[Callable[[], None]] = []
+_registered_negative_caches: list["NegativeCache"] = []
 _orig_cache_clear = cache.clear
+
+
+class NegativeCache(TTLCache):
+    """Keys known to be absent, bounded in size and age.
+
+    ``generation`` advances on every ``clear()`` so that a lookup already in
+    flight when the cache is cleared does not store its outdated miss.
+    """
+
+    def __init__(self, maxsize: int, ttl: float):
+        super().__init__(maxsize=maxsize, ttl=ttl)
+        self.generation = 0
+
+    def clear(self) -> None:
+        self.generation += 1
+        super().clear()
+
+
+def _evict_negative_caches(key: str) -> None:
+    for neg_cache in _registered_negative_caches:
+        neg_cache.pop(key, None)
 
 
 def register_cache_clear_hook(callback: Callable[[], None]) -> None:
@@ -33,6 +55,8 @@ def register_cache_clear_hook(callback: Callable[[], None]) -> None:
 
 async def _cache_clear_with_hooks(*args, **kwargs):
     result = await _orig_cache_clear(*args, **kwargs)
+    for neg_cache in _registered_negative_caches:
+        neg_cache.clear()
     for hook in list(_cache_clear_hooks):
         try:
             hook()
@@ -118,6 +142,7 @@ def _handle_cache_invalidate(event: "Event") -> None:
 async def _local_delete_cache(key: str) -> None:
     """Delete cache locally without broadcasting (for remote events)."""
     logger.trace("Deleting cache entry (from remote)")
+    _evict_negative_caches(key)
     if not _fast_delete_memory_cache_key(key):
         _bump_cache_version(key)
         await cache.delete(key)
@@ -213,6 +238,7 @@ async def delete_cache_by_key(
             raise ValueError("Either func or key must be provided")
         key = build_cache_key(func, *args, **kwargs)
     logger.trace("Deleting cache entry")
+    _evict_negative_caches(key)
     if not _fast_delete_memory_cache_key(key):
         _bump_cache_version(key)
         await cache.delete(key)
@@ -238,6 +264,7 @@ def _is_fast_memory_cache(target_cache: BaseCache) -> bool:
 
 def _fast_delete_memory_cache_key(key: str) -> bool:
     """Synchronously evict ``key`` from the default in-memory cache."""
+    _evict_negative_caches(key)
     if not _is_fast_memory_cache(cache):
         return False
     # Always bump the key version even when the key is currently absent so an
@@ -494,11 +521,18 @@ class locked_cached:
         ttl: Union[int, Callable[[], int]] = envs.SERVER_CACHE_TTL_SECONDS,
         cache: BaseCache = cache,
         key: str = None,
+        *,
+        negative_ttl: Optional[int] = None,
+        negative_maxsize: int = 4096,
     ):
         self.cache = cache
         self.ttl = ttl
         self.key = key
         self._is_fast_memory_cache = _is_fast_memory_cache(cache)
+        self._neg_cache: Optional[NegativeCache] = None
+        if negative_ttl is not None and negative_ttl > 0:
+            self._neg_cache = NegativeCache(maxsize=negative_maxsize, ttl=negative_ttl)
+            _registered_negative_caches.append(self._neg_cache)
 
     def __call__(self, f):
         @functools.wraps(f)
@@ -507,6 +541,7 @@ class locked_cached:
 
         wrapper.cache = self.cache
         wrapper.cache_key = self.key
+        wrapper.negative_cache = self._neg_cache
         return wrapper
 
     async def get_from_cache(self, key: str):
@@ -543,6 +578,8 @@ class locked_cached:
         )
         if value is not None:
             return value
+        if self._neg_cache is not None and key in self._neg_cache:
+            return None
 
         lock = _cache_locks.setdefault(key, asyncio.Lock())
 
@@ -554,14 +591,27 @@ class locked_cached:
             )
             if value is not None:
                 return value
+            if self._neg_cache is not None and key in self._neg_cache:
+                return None
 
             logger.trace(
                 "cache miss for %s", getattr(f, "__qualname__", type(f).__name__)
             )
             version_before = _cache_versions.get(key, 0)
+            neg_generation = (
+                self._neg_cache.generation if self._neg_cache is not None else 0
+            )
             result = await f(*args, **kwargs)
-            if result is not None and _cache_versions.get(key, 0) == version_before:
-                await self.set_in_cache(key, result)
+            if _cache_versions.get(key, 0) == version_before:
+                if result is not None:
+                    if self._neg_cache is not None:
+                        self._neg_cache.pop(key, None)
+                    await self.set_in_cache(key, result)
+                elif (
+                    self._neg_cache is not None
+                    and self._neg_cache.generation == neg_generation
+                ):
+                    self._neg_cache[key] = True
 
         return result
 
