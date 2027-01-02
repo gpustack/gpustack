@@ -1,20 +1,31 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
-from typing import Any, Dict, FrozenSet, List, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import aiofiles
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 import yaml
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.utils.compat_importlib import pkg_resources
+from gpustack.utils.db import (
+    _MYSQL_DB_HASH_LENGTH,
+    _MYSQL_MAX_LOCK_NAME_LENGTH,
+    _advisory_lock_key,
+)
 from gpustack.schemas.common import ItemList
 from gpustack.schemas import GPUInstanceTemplate
 from gpustack.schemas.gpu_instance_templates import GPUInstanceSpecTemplate
 
 logger = logging.getLogger(__name__)
+
+BUILTIN_TEMPLATE_SYNC_LOCK_NAME = "gpustack.builtin_gpu_instance_templates"
+BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS = 60
 
 # Canonical SHA-256 fingerprints of the current built-in templates shipped in
 # gpu-instance-templates.yaml. Used at startup and in offline drift tests to
@@ -443,14 +454,288 @@ async def _sync_builtin_templates_unlocked(session: AsyncSession) -> bool:
     return dirty
 
 
+def _has_missing_function_code(exc: BaseException) -> bool:
+    if getattr(exc, "sqlstate", None) == "42883":
+        return True
+    if getattr(exc, "pgcode", None) == "42883":
+        return True
+    if getattr(exc, "errno", None) == 1305:
+        return True
+    args = getattr(exc, "args", None)
+    if not args:
+        return False
+    return args[0] == 1305 or getattr(args[0], "errno", None) == 1305
+
+
+def _is_missing_function_error(exc: BaseException) -> bool:
+    """Return True when the database reports a missing advisory-lock function.
+
+    Matches SQLSTATE ``42883`` on PostgreSQL/openGauss, MySQL/OceanBase error
+    code ``1305``, and generic ``function ... does not exist`` messages.
+    """
+    seen: List[BaseException] = []
+    candidate: Optional[BaseException] = exc
+    while candidate is not None and candidate not in seen:
+        seen.append(candidate)
+        if _has_missing_function_code(candidate):
+            return True
+        candidate = getattr(candidate, "orig", None) or getattr(
+            candidate, "__cause__", None
+        )
+    message = str(exc).lower()
+    return "does not exist" in message and "function" in message
+
+
+def _resolve_session_bind(session: AsyncSession) -> Tuple[Any, Optional[str]]:
+    """Return ``(bind, dialect_name)`` for an async or mocked session.
+
+    Checks ``session.bind`` first so real SQLAlchemy ``AsyncSession`` instances
+    expose their ``AsyncEngine`` or ``AsyncConnection`` rather than the
+    underlying synchronous bind returned by ``session.get_bind()``.
+    """
+    bind = getattr(session, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if isinstance(dialect_name, str):
+        return bind, dialect_name
+
+    get_bind = getattr(session, "get_bind", None)
+    if callable(get_bind):
+        bind = get_bind()
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+        if isinstance(dialect_name, str):
+            return bind, dialect_name
+
+    return None, None
+
+
+async def _sync_builtin_templates_postgresql(session: AsyncSession) -> None:
+    """Serialize built-in template sync via a PostgreSQL/openGauss xact lock."""
+    pg_key = _advisory_lock_key(BUILTIN_TEMPLATE_SYNC_LOCK_NAME)
+    lock_acquired = False
+    try:
+        # Start at READ COMMITTED so PostgreSQL/openGauss does not freeze an
+        # MVCC snapshot before blocking on the advisory lock.
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(CAST(:key AS BIGINT))"),
+            {"key": pg_key},
+        )
+        lock_acquired = True
+    except Exception as exc:
+        if not _is_missing_function_error(exc):
+            raise
+        await session.rollback()
+        logger.warning(
+            "Could not acquire PostgreSQL advisory lock for built-in GPU "
+            "instance template sync (%s: %s); continuing without lock.",
+            type(exc).__name__,
+            exc,
+        )
+
+    try:
+        dirty = await _sync_builtin_templates_unlocked(session)
+        if dirty:
+            await session.commit()
+        elif lock_acquired:
+            await session.rollback()
+    except BaseException:
+        if lock_acquired:
+            await session.rollback()
+        raise
+
+
+async def _mysql_template_sync_lock_name(
+    lock_conn: Any,
+    bind: Any,
+    lock_name: str = BUILTIN_TEMPLATE_SYNC_LOCK_NAME,
+) -> str:
+    """Scope a MySQL/OceanBase ``GET_LOCK`` name to the target database (<=64 chars)."""
+    db_name: Optional[str] = None
+    for candidate in (getattr(lock_conn, "engine", None), bind):
+        url = getattr(candidate, "url", None)
+        raw_db = getattr(url, "database", None)
+        if isinstance(raw_db, str) and raw_db.strip():
+            db_name = raw_db.strip()
+            break
+
+    if not db_name:
+        result = await lock_conn.execute(text("SELECT DATABASE()"))
+        scalar_db = result.scalar()
+        db_name = scalar_db.strip() if isinstance(scalar_db, str) else ""
+
+    db_hash = hashlib.sha256(db_name.encode("utf-8")).hexdigest()[
+        :_MYSQL_DB_HASH_LENGTH
+    ]
+    max_prefix = _MYSQL_MAX_LOCK_NAME_LENGTH - 1 - _MYSQL_DB_HASH_LENGTH
+    return f"{lock_name[:max_prefix]}.{db_hash}"
+
+
+async def _invalidate_connection(lock_conn: Any) -> None:
+    """Invalidate a MySQL/OceanBase connection so a locked socket is never pooled."""
+    invalidate = getattr(lock_conn, "invalidate", None)
+    if not callable(invalidate):
+        return
+    result = invalidate()
+    if inspect.isawaitable(result):
+        await result
+    in_tx = getattr(lock_conn, "in_transaction", None)
+    if callable(in_tx) and in_tx():
+        await lock_conn.rollback()
+
+
+async def _release_mysql_template_sync_lock(
+    lock_conn: Any,
+    scoped_name: str,
+) -> None:
+    """Release a MySQL/OceanBase named lock, invalidating the connection on error."""
+    if getattr(lock_conn, "closed", False) or getattr(lock_conn, "invalidated", False):
+        return
+    try:
+        if lock_conn.in_transaction():
+            await lock_conn.rollback()
+        result = await lock_conn.execute(
+            text("SELECT RELEASE_LOCK(:name)"),
+            {"name": scoped_name},
+        )
+        release_status = result.scalar()
+        if release_status == 1:
+            await lock_conn.commit()
+            return
+        logger.warning(
+            "MySQL RELEASE_LOCK('%s') returned %r; invalidating lock connection.",
+            scoped_name,
+            release_status,
+        )
+        await _invalidate_connection(lock_conn)
+    except BaseException as exc:
+        logger.warning(
+            "Failed to release MySQL advisory lock '%s' (%s: %s); "
+            "invalidating lock connection.",
+            scoped_name,
+            type(exc).__name__,
+            exc,
+        )
+        try:
+            await _invalidate_connection(lock_conn)
+        except Exception:
+            logger.warning(
+                "Failed to invalidate MySQL lock connection for '%s'",
+                scoped_name,
+                exc_info=True,
+            )
+        if not isinstance(exc, Exception):
+            raise
+
+
+async def _run_sync_on_connection(lock_conn: Any) -> None:
+    """Execute the template sync inside a dedicated session on ``lock_conn``."""
+    async with AsyncSession(lock_conn, expire_on_commit=False) as lock_session:
+        dirty = await _sync_builtin_templates_unlocked(lock_session)
+        if dirty:
+            await lock_session.commit()
+        elif lock_session.in_transaction():
+            await lock_session.rollback()
+    if lock_conn.in_transaction():
+        await lock_conn.rollback()
+
+
+async def _open_mysql_lock_connection(bind: Any) -> Tuple[Any, bool]:
+    """Return ``(lock_conn, owns_conn)`` for an ``AsyncEngine`` or ``AsyncConnection``."""
+    if isinstance(bind, AsyncConnection):
+        return bind, False
+    if isinstance(bind, AsyncEngine) or (
+        callable(getattr(bind, "connect", None))
+        and not callable(getattr(bind, "execute", None))
+    ):
+        return await bind.connect(), True
+    return bind, False
+
+
+async def _sync_builtin_templates_mysql(bind: Any) -> None:
+    """Serialize built-in template sync on a pinned MySQL/OceanBase connection."""
+    lock_conn, owns_conn = await _open_mysql_lock_connection(bind)
+    acquired = False
+    scoped_name = ""
+    try:
+        scoped_name = await _mysql_template_sync_lock_name(lock_conn, bind)
+        try:
+            result = await lock_conn.execute(
+                text("SELECT GET_LOCK(:name, :timeout)"),
+                {
+                    "name": scoped_name,
+                    "timeout": BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS,
+                },
+            )
+        except Exception as exc:
+            if not _is_missing_function_error(exc):
+                raise
+            if lock_conn.in_transaction():
+                await lock_conn.rollback()
+            logger.warning(
+                "Could not acquire MySQL advisory lock '%s' for built-in GPU "
+                "instance template sync (%s: %s); continuing without lock.",
+                scoped_name,
+                type(exc).__name__,
+                exc,
+            )
+            await _run_sync_on_connection(lock_conn)
+            return
+
+        lock_status = result.scalar()
+        if lock_status == 0:
+            raise TimeoutError(
+                f"Timed out after {BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS}s "
+                f"waiting for MySQL advisory lock '{scoped_name}'"
+            )
+        if lock_status != 1:
+            raise RuntimeError(
+                f"Failed to acquire MySQL advisory lock '{scoped_name}' "
+                f"(GET_LOCK returned {lock_status!r})"
+            )
+
+        acquired = True
+        # End the GET_LOCK transaction immediately so the subsequent sync
+        # starts a fresh REPEATABLE READ snapshot and observes prior writes.
+        await lock_conn.commit()
+        await _run_sync_on_connection(lock_conn)
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            acquired = False
+            await _invalidate_connection(lock_conn)
+        raise
+    finally:
+        try:
+            if acquired:
+                await _release_mysql_template_sync_lock(lock_conn, scoped_name)
+        finally:
+            if owns_conn:
+                await lock_conn.close()
+
+
 async def sync_builtin_templates_to_db(session: AsyncSession) -> None:
     """Sync built-in GPU instance templates to the database.
 
     Creates missing built-in templates, refreshes unmodified superseded global
     rows in place, removes unmodified retired built-ins, and deduplicates
     redundant unmodified global rows while preserving admin edits and
-    tenant-owned rows. Commits once only when database writes occurred.
+    tenant-owned rows. Serializes concurrent HA startups with a dialect-aware
+    advisory lock on PostgreSQL, openGauss, MySQL, and OceanBase, and commits
+    once only when database writes occurred.
     """
+    # Flush any open read transaction left by earlier startup steps so MySQL /
+    # OceanBase do not retain a stale REPEATABLE READ snapshot or pin a pool
+    # connection while acquiring the lock connection.
+    if session.in_transaction():
+        await session.commit()
+
+    bind, dialect = _resolve_session_bind(session)
+    if dialect == "postgresql":
+        await _sync_builtin_templates_postgresql(session)
+        return
+    if dialect == "mysql" and bind is not None:
+        await _sync_builtin_templates_mysql(bind)
+        return
+
     dirty = await _sync_builtin_templates_unlocked(session)
     if dirty:
         await session.commit()
