@@ -755,13 +755,16 @@ async def sync_user_group_memberships(
         session.add(row)
 
 
+_NEGATIVE_AUTH_CACHE_TTL_SECONDS = 60
+
+
 class APIKeyService:
     def __init__(self, session: Optional[AsyncSession] = None):
         """Initialize with a session; ``session=None`` is only supported for
         lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
-    @locked_cached(ttl=_auth_cache_ttl)
+    @locked_cached(ttl=_auth_cache_ttl, negative_ttl=_NEGATIVE_AUTH_CACHE_TTL_SECONDS)
     async def get_by_access_key(self, access_key: str) -> Optional[ApiKey]:
         """Look up a live key by its access key, for authentication.
 
@@ -1241,7 +1244,7 @@ def _invalidate_user_cache_on_commit(event: Event) -> None:
 def _invalidate_api_key_cache_on_commit(event: Event) -> None:
     data = getattr(event, "data", None)
     access_key = getattr(data, "access_key", None)
-    if access_key:
+    if access_key is not None:
         invalidate_cache_by_key_sync(
             APIKeyService.get_by_access_key, access_key, sync_coordinator=False
         )
@@ -1249,6 +1252,7 @@ def _invalidate_api_key_cache_on_commit(event: Event) -> None:
 
 register_post_commit_hook("principal", _invalidate_user_cache_on_commit)
 register_post_commit_hook("apikey", _invalidate_api_key_cache_on_commit)
+event_bus.add_remote_event_listener("apikey", _invalidate_api_key_cache_on_commit)
 
 
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
@@ -1358,7 +1362,7 @@ class ModelRouteService:
         )
         return list(dict.fromkeys(target.model_id for target in route_targets))
 
-    @locked_cached()
+    @locked_cached(negative_ttl=_NEGATIVE_AUTH_CACHE_TTL_SECONDS)
     async def get_model_auth_info_by_name(
         self, name: str
     ) -> Optional[Tuple[AccessPolicyEnum, str]]:
@@ -1392,7 +1396,7 @@ class ModelRouteService:
 
         return route.access_policy, registration_token
 
-    @locked_cached()
+    @locked_cached(negative_ttl=_NEGATIVE_AUTH_CACHE_TTL_SECONDS)
     async def get_model_auth_info_by_id(
         self, route_id: int
     ) -> Optional[Tuple[AccessPolicyEnum, str]]:
@@ -1583,6 +1587,24 @@ class ModelRouteService:
         result = await model_route.delete(self.session, auto_commit=auto_commit)
         await self._evict_route_lookups(model_route.id, names, defer=not auto_commit)
         return result
+
+
+def _clear_route_auth_negative_caches(event: Event) -> None:
+    for method in (
+        ModelRouteService.get_model_auth_info_by_name,
+        ModelRouteService.get_model_auth_info_by_id,
+    ):
+        neg = getattr(method, "negative_cache", None)
+        if neg is not None:
+            neg.clear()
+
+
+register_post_commit_hook("modelroute", _clear_route_auth_negative_caches)
+register_post_commit_hook("modelroutetarget", _clear_route_auth_negative_caches)
+event_bus.add_remote_event_listener("modelroute", _clear_route_auth_negative_caches)
+event_bus.add_remote_event_listener(
+    "modelroutetarget", _clear_route_auth_negative_caches
+)
 
 
 class ModelService:
