@@ -264,9 +264,10 @@ def client_ip_getter(request: Request) -> str:
             pass
     host = request.client.host if request.client else ""
     if host:
-        parsed_host = _parse_forwarded_entry(host)
-        if parsed_host is not None:
-            return str(parsed_host)
+        try:
+            return str(_normalize_ip_address(ipaddress.ip_address(host)))
+        except ValueError:
+            pass
     return host
 
 
