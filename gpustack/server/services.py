@@ -25,6 +25,11 @@ from gpustack.api.exceptions import (
     ForbiddenException,
     HTTPException,
     InternalServerErrorException,
+    NotFoundException,
+)
+from gpustack.gpu_instances.principal_cleanup import (
+    delete_principal_namespaces,
+    user_gpu_service_blockers,
 )
 
 from gpustack.schemas.api_keys import ApiKey
@@ -189,6 +194,25 @@ def _auth_cache_ttl() -> int:
     return envs.AUTH_CACHE_TTL_SECONDS
 
 
+def _is_active_user_principal(user: Optional[User]) -> bool:
+    """Return True when ``user`` is a non-deleted USER-kind principal with an id."""
+    return (
+        user is not None
+        and user.id is not None
+        and user.deleted_at is None
+        and user.kind == PrincipalType.USER
+    )
+
+
+def _raise_user_gpu_service_conflict(blockers: List[str]) -> None:
+    raise ConflictException(
+        message=(
+            "User still owns GPU Service resources: "
+            f"{', '.join(blockers)}. Remove them before deleting."
+        )
+    )
+
+
 class UserService:
 
     def __init__(self, session: Optional[AsyncSession] = None):
@@ -298,7 +322,62 @@ class UserService:
         if old_name and old_name != user.name:
             await delete_cache_by_key(self.get_by_username, old_name)
 
-    async def delete(self, user: User):
+    async def is_only_active_admin(self, user: User) -> bool:
+        """Return True when ``user`` is the sole active admin user."""
+        if not (user.is_admin and user.is_active):
+            return False
+        admin_count = (
+            await self.session.exec(
+                select(func.count(Principal.id)).where(
+                    Principal.kind == PrincipalType.USER,
+                    Principal.deleted_at.is_(None),
+                    Principal.is_admin.is_(True),
+                    Principal.is_active.is_(True),
+                )
+            )
+        ).one_or_none() or 0
+        return admin_count <= 1
+
+    async def _assert_not_only_active_admin(self, user: User) -> None:
+        """Ensure deleting ``user`` does not remove the last active admin account."""
+        if await self.is_only_active_admin(user):
+            raise ConflictException(message="Cannot delete the only admin user")
+
+    async def delete(self, user: User, *, check_only_admin: bool = False):
+        # Capture identity fields before any commit during namespace cleanup
+        # can expire the ORM instance.
+        if not _is_active_user_principal(user):
+            raise NotFoundException(message="User not found")
+        user_id = user.id
+        user_name = user.name
+
+        if check_only_admin:
+            await self._assert_not_only_active_admin(user)
+
+        blockers = await user_gpu_service_blockers(self.session, user_id)
+        if blockers:
+            _raise_user_gpu_service_conflict(blockers)
+
+        # Tear down Kubernetes namespaces before recording API key tombstones
+        # or deleting the user row so a cleanup failure leaves DB state intact.
+        await delete_principal_namespaces(self.session, user)
+
+        # Re-fetch and lock the principal row inside the final delete
+        # transaction to guard against resources or admin changes racing in
+        # during Kubernetes network I/O.
+        locked = await User.one_by_id(
+            self.session, user_id, for_update=True, refresh=True
+        )
+        if not _is_active_user_principal(locked):
+            raise NotFoundException(message="User not found")
+
+        blockers = await user_gpu_service_blockers(self.session, locked.id)
+        if blockers:
+            _raise_user_gpu_service_conflict(blockers)
+
+        if check_only_admin:
+            await self._assert_not_only_active_admin(locked)
+
         # The keys have to be read before the delete and invalidated by hand:
         # ``Principal.api_keys`` is ``lazy="noload"``, so ``_handle_cascade_delete``
         # sees an empty list and ``ApiKey.delete`` — which would otherwise drop
@@ -316,12 +395,15 @@ class UserService:
         # no foreign keys, so the cascade cannot reach them. The read covers
         # both foreign keys the cascade follows -- the key's user, and the
         # principal it acts as (an Org is a principal too).
-        apikeys = await APIKeyService(self.session).get_by_principal_id(user.id)
+        locked_name = locked.name
+        apikeys = await APIKeyService(self.session).get_by_principal_id(locked.id)
         await DeletedApiKeyService(self.session).record(apikeys)
-        result = await user.delete(self.session)
-        await delete_cache_by_key(self.get_by_id, user.id)
-        await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
-        await delete_cache_by_key(self.get_by_username, user.name)
+        result = await locked.delete(self.session)
+        await delete_cache_by_key(self.get_by_id, user_id)
+        await delete_cache_by_key(self._get_user_accessible_model_scopes, user_id)
+        await delete_cache_by_key(self.get_by_username, locked_name)
+        if user_name and user_name != locked_name:
+            await delete_cache_by_key(self.get_by_username, user_name)
         for apikey in apikeys:
             await delete_cache_by_key(
                 APIKeyService.get_by_access_key, apikey.access_key

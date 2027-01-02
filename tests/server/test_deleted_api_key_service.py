@@ -23,8 +23,17 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
+from gpustack.schemas.clusters import CloudCredential, Cluster, WorkerPool
 from gpustack.schemas.deleted_api_keys import DELETED_API_KEY_RETENTION, DeletedApiKey
+from gpustack.schemas.gpu_instance_persistent_volume_types import (
+    GPUInstancePersistentVolumeType,
+)
+from gpustack.schemas.gpu_instance_persistent_volumes import (
+    GPUInstancePersistentVolume,
+)
+from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.workers import Worker
 from gpustack.server.services import DeletedApiKeyService, UserService
 
 USER_ID = 1
@@ -36,9 +45,19 @@ ORG_ID = 10
 async def session():
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as conn:
-        await conn.run_sync(Principal.__table__.create)
-        await conn.run_sync(ApiKey.__table__.create)
-        await conn.run_sync(DeletedApiKey.__table__.create)
+        for table in (
+            Principal.__table__,
+            ApiKey.__table__,
+            DeletedApiKey.__table__,
+            CloudCredential.__table__,
+            Cluster.__table__,
+            WorkerPool.__table__,
+            Worker.__table__,
+            GPUInstancePersistentVolumeType.__table__,
+            GPUInstancePersistentVolume.__table__,
+            GPUInstance.__table__,
+        ):
+            await conn.run_sync(table.create)
     async with AsyncSession(engine, expire_on_commit=False) as s:
         s.add(
             Principal(id=USER_ID, name="alice", kind=PrincipalType.USER, is_admin=False)
