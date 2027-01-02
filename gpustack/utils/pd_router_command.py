@@ -69,7 +69,12 @@ def igw_stage_policy_values(argv: List[str]) -> Dict[str, Optional[str]]:
 def normalize_vllm_igw_policy(
     command: List[str], overrides: Optional[List[str]] = None
 ) -> Tuple[List[str], List[str]]:
-    """Keep the effective global policy once and discard inactive stage flags."""
+    """Keep the effective global policy once and discard inactive stage flags.
+
+    Returns:
+        The command, whose last two tokens are always ``--policy <value>`` so that
+        callers can move or drop the pair, and the overrides without policy flags.
+    """
     overrides = overrides or []
     policy = (
         find_last_parameter(command + overrides, ["policy"], tokenized=True)

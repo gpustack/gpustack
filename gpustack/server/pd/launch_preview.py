@@ -618,9 +618,6 @@ def _build_router_preview(
         )
         if any(
             name == "--policy"
-            for name, _ in argument_groups(cleaned_backend_args, tokenized=True)
-        ) or any(
-            name == "--policy"
             for name, _ in argument_groups(backend_tokens, tokenized=True)
         ):
             cleaned_backend_args += body_args[-2:]

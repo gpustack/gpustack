@@ -777,6 +777,67 @@ def test_custom_jinja_run_command_launch_preview_strips_templates():
     assert router == ["my-router", "--timeout", "30"]
 
 
+@pytest.mark.parametrize(
+    "backend_parameters", [[], ["--prefill-policy=round_robin"]], ids=["none", "stage"]
+)
+def test_suppressed_router_policy_stays_out_of_the_preview(backend_parameters):
+    """The router discards stage policies, so one of them does not bring back a
+    global policy the user suppressed: the preview shows what the worker runs."""
+    from gpustack.server.pd.launch_preview import build_role_launch_preview
+    from gpustack.worker.pd_router import PeerAddress, render_router
+
+    suppressed = ["--policy"]
+    deployment = ModelCreate.model_validate(
+        {
+            "name": "nixl-pd",
+            "source": "local_path",
+            "local_path": "/models/nixl",
+            "backend": "vLLM",
+            "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+                {
+                    "name": "router",
+                    "default_suppressions": {"backend_parameters": suppressed},
+                },
+            ],
+        }
+    )
+    plan = resolve_pd_deployment(
+        deployment,
+        {"nvidia"},
+        {},
+        {"vLLM": [_cuda_vllm_runner("0.33.0", router_version="0.1.18")]},
+    ).plan
+    role = plan.roles["router"].model_copy(
+        update={"backend_parameters": backend_parameters}
+    )
+    preview = build_role_launch_preview("router", role, plan, deployment)
+    rendered = render_router(
+        plan.mode_spec,
+        {
+            "worker_ip": "10.0.0.3",
+            "port": 40030,
+            "ports.prometheus": 40040,
+            "runner_image": "runner:test",
+            "model_name": "nixl-pd",
+            "group_id": "1",
+        },
+        {
+            "prefill": [PeerAddress("10.0.0.1", 41000)],
+            "decode": [PeerAddress("10.0.0.2", 42000)],
+        },
+        parameters=backend_parameters,
+        suppressed=set(suppressed),
+    ).command
+
+    for argv in (preview, rendered):
+        flags = {token.partition("=")[0] for token in argv}
+        assert "--enable-igw" in flags
+        assert not flags & {"--policy", "--prefill-policy", "--decode-policy"}
+
+
 @pytest.mark.asyncio
 async def test_user_connector_override_and_suppression_in_launch_preview(monkeypatch):
     from gpustack.scheduler import scheduler
