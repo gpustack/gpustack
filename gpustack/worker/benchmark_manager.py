@@ -324,12 +324,11 @@ class BenchmarkManager:
                 # so re-running it only produces failing I/O — see `_torn_down_ids`.
                 return
             try:
-                self._stop_benchmark(benchmark)
-                logger.trace(
-                    f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
-                )
-            finally:
-                self._release_teardown_claim(benchmark.id)
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._teardown_deleted_benchmark(benchmark)
+                return
+            asyncio.create_task(self._handle_delete_benchmark_event(benchmark))
             return
 
         if is_queued_or_pending:
@@ -347,11 +346,29 @@ class BenchmarkManager:
                 # Same as the DELETED branch above: the watch replays STOPPED
                 # rows on every reconnect, and the teardown is not repeatable.
                 return
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                if self._claim_teardown(benchmark.id):
+                    self._teardown_stopped_benchmark(benchmark)
+                return
             asyncio.create_task(self._handle_stop_benchmark_event(benchmark))
 
-    async def _handle_stop_benchmark_event(self, benchmark: Benchmark):
-        if not self._claim_teardown(benchmark.id):
-            return
+    def _teardown_deleted_benchmark(self, benchmark: Benchmark) -> None:
+        try:
+            self._stop_benchmark(benchmark)
+            logger.trace(
+                f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
+            )
+        except Exception as e:
+            logger.error(f"Failed to tear down deleted benchmark {benchmark.name}: {e}")
+        finally:
+            self._release_teardown_claim(benchmark.id)
+
+    async def _handle_delete_benchmark_event(self, benchmark: Benchmark) -> None:
+        await asyncio.to_thread(self._teardown_deleted_benchmark, benchmark)
+
+    def _teardown_stopped_benchmark(self, benchmark: Benchmark) -> None:
         try:
             # Before the teardown below, which drops the partial-sync bookkeeping:
             # a stopped run keeps the points it did measure, so their analysis must
@@ -377,6 +394,11 @@ class BenchmarkManager:
                 self._clear_active_benchmark(benchmark.id)
             finally:
                 self._release_teardown_claim(benchmark.id)
+
+    async def _handle_stop_benchmark_event(self, benchmark: Benchmark):
+        if not self._claim_teardown(benchmark.id):
+            return
+        await asyncio.to_thread(self._teardown_stopped_benchmark, benchmark)
 
     @staticmethod
     def _cancel_key(benchmark: Benchmark) -> Union[int, Tuple[int, str]]:
@@ -669,6 +691,20 @@ class BenchmarkManager:
             else:
                 await asyncio.sleep(1)
 
+    def _remove_previous_outputs(self, benchmark: Benchmark, log_file_path: str):
+        """Drop the log and result files an earlier run of this row left."""
+        try:
+            if os.path.exists(log_file_path):
+                os.remove(log_file_path)
+        except Exception as error:
+            logger.warning(f"Failed to remove old log file {log_file_path}: {error}")
+
+        for name in artifacts.list_benchmark_files(self._benchmark_dir, benchmark.id):
+            try:
+                os.remove(os.path.join(self._benchmark_dir, name))
+            except FileNotFoundError:
+                continue
+
     async def _start_benchmark(self, benchmark: Benchmark):
         """
         Start benchmark through a subprocess.
@@ -686,21 +722,7 @@ class BenchmarkManager:
             if getattr(benchmark, "state", None) == BenchmarkStateEnum.QUEUED:
                 if await self._adopt_queued_workload(benchmark):
                     return
-            try:
-                if os.path.exists(log_file_path):
-                    os.remove(log_file_path)
-            except Exception as error:
-                logger.warning(
-                    f"Failed to remove old log file {log_file_path}: {error}"
-                )
-
-            for name in artifacts.list_benchmark_files(
-                self._benchmark_dir, benchmark.id
-            ):
-                try:
-                    os.remove(os.path.join(self._benchmark_dir, name))
-                except FileNotFoundError:
-                    continue
+            self._remove_previous_outputs(benchmark, log_file_path)
 
             fallback_registry = registration.determine_default_registry(
                 self._config.system_default_container_registry
@@ -716,6 +738,16 @@ class BenchmarkManager:
                 ),
             )
             process.daemon = False
+            # A stop can arrive while the workload lookup above is awaited, and
+            # its teardown runs on another thread that finds no process to
+            # terminate. Nothing is awaited between this check and the
+            # registration below, so a later stop always finds the process.
+            if self._is_canceled(benchmark):
+                logger.info(
+                    f"Skipping start of benchmark {benchmark.name}"
+                    f"(id={benchmark.id}); it was canceled while starting."
+                )
+                return
             process.start()
 
             self._provisioning_processes[benchmark.id] = process
@@ -941,15 +973,16 @@ class BenchmarkManager:
         # simply discarded when it's popped.
 
         # Cleanup internal states.
-        self._provisioning_processes.pop(benchmark.id, None)
-        self._benchmark_by_id.pop(benchmark.id, None)
-        self._container_log_offset.pop(benchmark.id, None)
-        self._last_log_snapshot_at.pop(benchmark.id, None)
-        self._partial_synced_count.pop(benchmark.id, None)
-        self._last_partial_sync_at.pop(benchmark.id, None)
-        self._last_target_check_at.pop(benchmark.id, None)
-        self._target_missing_since.pop(benchmark.id, None)
-        self._clear_active_benchmark(benchmark.id)
+        with self._get_teardown_lock():
+            self._provisioning_processes.pop(benchmark.id, None)
+            self._benchmark_by_id.pop(benchmark.id, None)
+            self._container_log_offset.pop(benchmark.id, None)
+            self._last_log_snapshot_at.pop(benchmark.id, None)
+            self._partial_synced_count.pop(benchmark.id, None)
+            self._last_partial_sync_at.pop(benchmark.id, None)
+            self._last_target_check_at.pop(benchmark.id, None)
+            self._target_missing_since.pop(benchmark.id, None)
+            self._clear_active_benchmark(benchmark.id)
 
         self._record_teardown(benchmark.id)
 

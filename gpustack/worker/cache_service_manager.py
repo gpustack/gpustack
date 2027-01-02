@@ -181,6 +181,7 @@ class CacheServiceManager:
         self._assigned_ports = self._port_reservations.cache_ports
         self._cache_service_instance_by_instance_id = {}
         self._starting = set()
+        self._stopping: Set[int] = set()
         self._last_start_attempt = {}
         self._start_tokens: Dict[int, threading.Event] = {}
         self._last_health_check: Dict[int, datetime] = {}
@@ -270,13 +271,43 @@ class CacheServiceManager:
         )
 
         if event.type == EventType.DELETED:
-            self._stop_cache_service_instance(instance)
+            self._schedule_stop(instance)
             return
 
         with self._start_lock:
             self._cache_service_instance_by_instance_id[instance.id] = instance
         if instance.state == CacheServiceStateEnum.PENDING:
             self._schedule_start(instance)
+
+    def _schedule_stop(self, instance: CacheServiceInstance):
+        """
+        Cancel any in-flight start immediately and run blocking workload
+        teardown off the watch event loop when a loop is running.
+        """
+        with self._start_lock:
+            self._metrics_targets.pop(instance.id, None)
+            token = self._start_tokens.get(instance.id)
+            if token is not None:
+                token.set()
+            self._cache_service_instance_by_instance_id[instance.id] = instance
+            if instance.id in self._stopping:
+                return
+            self._stopping.add(instance.id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._run_scheduled_stop(instance)
+            return
+        loop.run_in_executor(None, self._run_scheduled_stop, instance)
+
+    def _run_scheduled_stop(self, instance: CacheServiceInstance):
+        try:
+            self._stop_cache_service_instance(instance)
+        except Exception as e:
+            logger.error(f"Failed to stop cache service instance {instance.id}: {e}")
+        finally:
+            with self._start_lock:
+                self._stopping.discard(instance.id)
 
     def _schedule_start(self, instance: CacheServiceInstance):
         """

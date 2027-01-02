@@ -2958,7 +2958,8 @@ class TestTeardownIsIdempotent:
         assert calls == ["delete"]
         assert mgr._is_torn_down(27)
 
-    def test_replayed_stop_schedules_one_teardown(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_replayed_stop_schedules_one_teardown(self, monkeypatch):
         calls = []
         mgr = self._mgr(calls)
         self._patch_common(monkeypatch, mgr, calls)
