@@ -53,7 +53,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-Перед началом установите `GPUSTACK_GRAFANA_URL` для доступного через браузер URL-адреса Grafana (а не имени хоста только для контейнера, такого как `grafana`). Файл Compose по умолчанию задаёт `GPUSTACK_PROMETHEUS_URL=http://prometheus:9090` в сети Compose, чтобы встроенные графики GPUStack могли запрашивать метрики из Prometheus.
+Перед началом установите `GPUSTACK_GRAFANA_URL` для доступного через браузер URL-адреса Grafana (а не имени хоста только для контейнера, такого как `grafana`). Файл Compose по умолчанию задаёт для `GPUSTACK_PROMETHEUS_URL` значение `http://prometheus:9090` в сети Compose, чтобы встроенные графики GPUStack могли запрашивать метрики из Prometheus.
 
 Запустите внешний Prometheus/Grafana (это отключает встроенный стек):
 
