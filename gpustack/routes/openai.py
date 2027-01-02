@@ -318,15 +318,35 @@ async def _capture_image_request_params(
     )
 
 
-async def _refuse_stopped_route(session, model_name: str, has_backup: bool) -> None:
-    """Raise when the route's deployments were stopped on purpose."""
+async def _refuse_stopped_route(
+    session, model_name: str, has_active_primary: bool
+) -> None:
+    """Raise when the route's deployments were stopped on purpose.
+
+    An ACTIVE 5xx fallback counts as a backup although it takes no normal
+    traffic, so it keeps serving a route whose primaries were stopped.
+    """
     if not cold_start.gate_installed():
         return
     route = await ModelRouteService(session).get_by_name(model_name)
     if route is None:
         return
     targets = await ModelRouteTarget.all_by_field(session, "route_id", route.id)
+    has_backup = has_active_primary or any(
+        _is_active_5xx_fallback(target) for target in targets
+    )
     await cold_start.refuse_stopped_route(session, targets, has_backup=has_backup)
+
+
+def _is_active_5xx_fallback(target: ModelRouteTarget) -> bool:
+    """Whether a target can stand in for primaries that cannot serve."""
+    return (
+        target.model_id is not None
+        and getattr(target, "deleted_at", None) is None
+        and getattr(target, "state", None) == TargetStateEnum.ACTIVE
+        and FallbackStatusEnum.ERROR_500
+        in (getattr(target, "fallback_status_codes", None) or [])
+    )
 
 
 async def _attribute_unavailable_route(
@@ -958,8 +978,7 @@ async def _targets_of_unready_route(
                 weight=target.weight,
             )
             for target in fallback_5xx_targets
-            if target.model_id is not None
-            and getattr(target, "state", None) == TargetStateEnum.ACTIVE
+            if _is_active_5xx_fallback(target)
         ]
         route_targets = active_fallbacks or await _targets_serving_ahead_of_state(
             session, fallback_5xx_targets
