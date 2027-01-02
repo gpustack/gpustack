@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -507,3 +508,134 @@ def test_create_event_adds_new_org_scope():
 
     view = manager.get_backend_by_name("vLLM", 42)
     assert set(view.version_configs.root.keys()) == {"0.11.0", "a-custom"}
+
+
+def test_init_rejects_error_envelope_dict_and_retries_until_list_returned(monkeypatch):
+    """An HTTP-200 JSON error object (e.g. {'code': 500, 'message': '...'})
+    must not iterate over dict keys as InferenceBackend models, and transient
+    init failures must retry rather than crashing the worker."""
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_RETRY_WAIT_SECONDS", 0.0
+    )
+    platform_row = create_backend(id=1, version_configs={"0.11.0": built_in_version()})
+
+    error_resp = MagicMock()
+    error_resp.json.return_value = {
+        "code": 503,
+        "reason": "ServiceUnavailable",
+        "message": "upstream busy",
+    }
+    ok_resp = MagicMock()
+    ok_resp.json.return_value = [platform_row.model_dump(mode="json")]
+
+    clientset = MagicMock()
+    clientset.http_client.get_httpx_client.return_value.get.side_effect = [
+        error_resp,
+        ok_resp,
+    ]
+
+    manager = InferenceBackendManager(clientset)
+
+    assert clientset.http_client.get_httpx_client.return_value.get.call_count == 2
+    view = manager.get_backend_by_name("vLLM")
+    assert view is not None
+    assert set(view.version_configs.root.keys()) == {"0.11.0"}
+
+
+def test_init_exhaustion_degrades_to_empty_cache_and_self_heals_on_lookup(monkeypatch):
+    """When all startup attempts fail under a fleet registration burst, the
+    manager keeps the worker alive with an empty cache and populates on demand
+    once the server becomes reachable."""
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_MAX_ATTEMPTS", 3
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager._INIT_RETRY_WAIT_SECONDS", 0.0
+    )
+    platform_row = create_backend(id=1, version_configs={"0.11.0": built_in_version()})
+
+    bad_resp = MagicMock()
+    bad_resp.raise_for_status.side_effect = RuntimeError("503 Service Unavailable")
+
+    clientset = MagicMock()
+    http = clientset.http_client.get_httpx_client.return_value
+    http.get.return_value = bad_resp
+
+    manager = InferenceBackendManager(clientset)
+    assert http.get.call_count == 3
+    assert manager.backends_cache == {}
+    assert manager._last_refresh == 0.0
+
+    # Server recovers: even a Platform-scoped lookup (owner_principal_id=None)
+    # triggers an immediate refresh and populates the cache.
+    serve_rows(manager, [platform_row])
+    view = manager.get_backend_by_name("vLLM")
+    assert view is not None
+    assert set(view.version_configs.root.keys()) == {"0.11.0"}
+    assert http.get.call_count == 4
+
+
+@pytest.mark.parametrize("owner", [None, 42])
+def test_confirmed_unknown_backend_is_negative_cached_until_its_row_appears(owner):
+    """A name the server does not know is asked for once, not on every health
+    check, and resolves as soon as the watch delivers its row."""
+    manager = create_manager([])
+    http = manager._clientset.http_client.get_httpx_client.return_value
+    fetched = http.get.call_count
+
+    for _ in range(3):
+        manager._last_refresh = float("-inf")
+        assert manager.get_backend_by_name("later", owner) is None
+    assert http.get.call_count == fetched + 1
+
+    row = create_backend(
+        id=9,
+        backend_name="later",
+        owner_principal_id=owner,
+        version_configs={"1.0": built_in_version()},
+    )
+    manager._handle_event(
+        Event(type=EventType.CREATED, data=row.model_dump(mode="json"))
+    )
+    assert manager.get_backend_by_name("later", owner) is not None
+    assert ("later", owner) not in manager._missing_scopes
+
+
+def test_init_retries_are_spread(monkeypatch):
+    """Workers that start together must not retry in lockstep."""
+    module = "gpustack.worker.inference_backend_manager"
+    sleeps = []
+    monkeypatch.setattr(f"{module}.time.sleep", sleeps.append)
+    monkeypatch.setattr(f"{module}._INIT_MAX_ATTEMPTS", 4)
+    clientset = MagicMock()
+    clientset.http_client.get_httpx_client.return_value.get.side_effect = RuntimeError(
+        "503"
+    )
+
+    InferenceBackendManager(clientset)
+
+    assert len(sleeps) == 3
+    assert len(set(sleeps)) > 1
+    assert all(1.0 <= seconds <= 3.0 for seconds in sleeps)
+
+
+def test_instance_start_lookup_fails_at_once_when_the_server_is_down(monkeypatch):
+    """Starting an instance loads the backends for one lookup. It must report the
+    failure immediately, neither sleeping between retries nor resolving an image
+    as though the server had no such backend."""
+    from gpustack.worker.backends.base import InferenceServer
+
+    sleeps = []
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager.time.sleep", sleeps.append
+    )
+    server = SimpleNamespace(inference_backend=None, _clientset=MagicMock())
+    http = server._clientset.http_client.get_httpx_client.return_value
+    http.get.side_effect = RuntimeError("503")
+    spec = SimpleNamespace(backend="vLLM", owner_principal_id=None)
+
+    with pytest.raises(RuntimeError, match="503"):
+        InferenceServer._engine_inference_backend(server, spec)
+
+    assert http.get.call_count == 1
+    assert sleeps == []

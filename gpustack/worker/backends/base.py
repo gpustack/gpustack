@@ -1240,7 +1240,9 @@ class InferenceServer(ABC):
         # would put it in every backend's constructor.
         from gpustack.worker.inference_backend_manager import InferenceBackendManager
 
-        return InferenceBackendManager(self._clientset).get_backend_by_name(
+        # An instance start must not wait out the retries of worker startup.
+        manager = InferenceBackendManager(self._clientset, retry_init=False)
+        return manager.get_backend_by_name(
             name, getattr(spec, "owner_principal_id", None)
         )
 

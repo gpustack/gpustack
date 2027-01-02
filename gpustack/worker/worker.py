@@ -396,7 +396,9 @@ class Worker:
         try:
             await asyncio.to_thread(self._start_trace_proxy_if_needed)
             self.log_worker_config()
-            inference_backend_manager = InferenceBackendManager(self._clientset)
+            inference_backend_manager = await asyncio.to_thread(
+                InferenceBackendManager, self._clientset
+            )
             if self._exporter_enabled:
                 # Start the runtime metrics cacher.
                 _runtime_metrics_aggregator = RuntimeMetricsAggregator(

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import random
 import time
 from typing import Dict, Optional, Set, Tuple
 
@@ -19,6 +20,11 @@ _cache_lock = threading.RLock()
 # scope the server genuinely doesn't expose can't hammer the API.
 _REFRESH_MIN_INTERVAL_SECONDS = 30
 
+# Initial cache load retry budget so transient server/gateway errors during
+# large-fleet worker startup bursts do not abort worker initialization.
+_INIT_MAX_ATTEMPTS = 5
+_INIT_RETRY_WAIT_SECONDS = 2.0
+
 
 class InferenceBackendManager:
     """
@@ -28,7 +34,14 @@ class InferenceBackendManager:
     across the worker layer, combining database operations and real-time listening.
     """
 
-    def __init__(self, clientset: ClientSet):
+    def __init__(self, clientset: ClientSet, *, retry_init: bool = True):
+        """
+        Args:
+            clientset: Client for the server that owns the backends.
+            retry_init: Retry a failed initial load and continue with an empty
+                cache. A caller that needs a single lookup passes False to get
+                the error at once: it has no watch to recover through.
+        """
         # backend_name -> owner_principal_id (None = Platform row) -> row.
         # Rows are cached per Hybrid scope so one Org's update can never
         # clobber another Org's (or the Platform's) custom versions;
@@ -41,7 +54,7 @@ class InferenceBackendManager:
         # every Default-Org model) doesn't re-poll /inference-backends/all
         # forever; invalidated by the first event on each watch connection
         # and by subsequent events for the matching scope.
-        self._missing_scopes: Set[Tuple[str, int]] = set()
+        self._missing_scopes: Set[Tuple[str, Optional[int]]] = set()
 
         # Listener related attributes
         self._clientset: Optional[ClientSet] = clientset
@@ -49,7 +62,7 @@ class InferenceBackendManager:
         self._watch_task: Optional[asyncio.Task] = None
         self._last_refresh: float = 0.0
 
-        self._initialize_cache()
+        self._initialize_cache(retry=retry_init)
 
     async def start_listener(self) -> None:
         """Start the listener service."""
@@ -79,6 +92,21 @@ class InferenceBackendManager:
         other principals are ignored.
         """
         backend = self._resolve_backend(backend_name, owner_principal_id)
+        if backend is None:
+            scope_key = (backend_name, owner_principal_id)
+            with _cache_lock:
+                known_missing = scope_key in self._missing_scopes
+            # Only a successful fetch confirms a miss, so an empty cache left by
+            # a failed startup keeps refreshing until the server answers.
+            if not known_missing and self._refresh_cache():
+                backend = self._resolve_backend(backend_name, owner_principal_id)
+                if backend is None or (
+                    owner_principal_id is not None
+                    and not self._has_scope(backend_name, owner_principal_id)
+                ):
+                    with _cache_lock:
+                        self._missing_scopes.add(scope_key)
+            return backend
         if owner_principal_id is not None and not self._has_scope(
             backend_name, owner_principal_id
         ):
@@ -136,30 +164,67 @@ class InferenceBackendManager:
             "/inference-backends/all"
         )
         resp.raise_for_status()
+        payload = resp.json()
+        if payload is None:
+            payload = []
+        if not isinstance(payload, list):
+            raise ValueError(
+                f"Expected a list from /inference-backends/all, got {type(payload).__name__}"
+            )
         cache: Dict[str, Dict[Optional[int], InferenceBackend]] = {}
-        for backend in resp.json() or []:
-            backend = InferenceBackend.model_validate(backend)
+        for item in payload:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "Expected backend object in /inference-backends/all, "
+                    f"got {type(item).__name__}"
+                )
+            backend = InferenceBackend.model_validate(item)
             if backend:
                 cache.setdefault(backend.backend_name, {})[
                     backend.owner_principal_id
                 ] = backend
         return cache
 
-    def _initialize_cache(self) -> None:
-        """Initialize the cache with existing InferenceBackend data."""
-        try:
-            logger.info("Initializing InferenceBackend cache")
-            cache = self._fetch_backends()
-            with _cache_lock:
-                self.backends_cache = cache
-            self._last_refresh = time.monotonic()
-            if cache:
-                logger.info(f"Initialized cache with {cache.keys()} InferenceBackends")
-            else:
-                logger.info("No existing InferenceBackends found")
-        except Exception as e:
-            logger.error(f"Failed to initialize InferenceBackend cache: {e}")
-            raise
+    def _initialize_cache(self, *, retry: bool = True) -> None:
+        """Initialize the cache with existing InferenceBackend data.
+
+        Retries transient fetch or payload failures and falls back to an empty
+        cache if the server remains unavailable so the worker keeps running and
+        recovers via the watch stream or on-demand refreshes. Without ``retry``
+        the first failure is raised.
+        """
+        logger.info("Initializing InferenceBackend cache")
+        last_error: Optional[Exception] = None
+        for attempt in range(1, _INIT_MAX_ATTEMPTS + 1):
+            try:
+                cache = self._fetch_backends()
+                with _cache_lock:
+                    self.backends_cache = cache
+                self._last_refresh = time.monotonic()
+                if cache:
+                    logger.info(
+                        f"Initialized cache with {cache.keys()} InferenceBackends"
+                    )
+                else:
+                    logger.info("No existing InferenceBackends found")
+                return
+            except Exception as e:
+                if not retry:
+                    raise
+                last_error = e
+                if attempt < _INIT_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"Failed to initialize InferenceBackend cache "
+                        f"(attempt {attempt}/{_INIT_MAX_ATTEMPTS}): {e}; retrying"
+                    )
+                    if _INIT_RETRY_WAIT_SECONDS > 0:
+                        # Spread the retries of workers that started together.
+                        time.sleep(_INIT_RETRY_WAIT_SECONDS * random.uniform(0.5, 1.5))
+        logger.error(
+            f"Failed to initialize InferenceBackend cache after "
+            f"{_INIT_MAX_ATTEMPTS} attempts: {last_error}; continuing with "
+            "empty cache until watch or on-demand refresh succeeds"
+        )
 
     def _refresh_cache(self) -> bool:
         """Re-fetch the cache on a scope miss; throttled, best-effort.
@@ -268,8 +333,7 @@ class InferenceBackendManager:
                     old = scopes.get(scope)
                     self._merge_version_configs(old, backend)
                     scopes[scope] = backend
-                    if scope is not None:
-                        self._missing_scopes.discard((backend.backend_name, scope))
+                    self._missing_scopes.discard((backend.backend_name, scope))
                 logger.debug(
                     f"Updated InferenceBackend in cache: {backend.id} ({event.type})"
                 )
