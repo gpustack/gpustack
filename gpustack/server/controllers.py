@@ -9259,6 +9259,14 @@ class CloudInstanceDeletionRetryError(Exception):
     """Raised when cloud VM or SSH key deletion fails transiently and must retry."""
 
 
+class CloudProvisioningPendingError(Exception):
+    """Raised when a cloud wait ends with nothing to persist and must retry.
+
+    Each persisted provisioning step publishes the event that drives the next
+    one. A wait that changed nothing publishes none, so it has to be re-queued.
+    """
+
+
 class WorkerProvisioningController:
     _PROVISIONING_CONCURRENCY = 8
 
@@ -9268,6 +9276,8 @@ class WorkerProvisioningController:
         self._passes = asyncio.Semaphore(self._PROVISIONING_CONCURRENCY)
         self._dispatch_task: Optional[asyncio.Task] = None
         self._inflight: Dict[Any, asyncio.Task] = {}
+        # Keys whose deletion is queued, running or backing off.
+        self._deleting: Set[Any] = set()
 
     def start(self) -> None:
         if self._dispatch_task is None or self._dispatch_task.done():
@@ -9285,6 +9295,9 @@ class WorkerProvisioningController:
         self._inflight.clear()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # A cancelled pass is not re-queued, so the replay after a restart has
+        # to be let through.
+        self._deleting.clear()
 
     def enqueue(self, event: Event) -> None:
         worker: Optional[Worker] = (
@@ -9298,9 +9311,17 @@ class WorkerProvisioningController:
             WorkerStateEnum.DELETING,
         ):
             return
+        keys = (worker.id,)
+        if worker.state == WorkerStateEnum.DELETING:
+            # A deletion re-reads the row on every attempt, so further events
+            # carry nothing new. Queueing them would skip the retry backoff,
+            # including for the event published by recording the failure itself.
+            if keys in self._deleting:
+                return
+            self._deleting.add(keys)
         self._queue.add(
             WorkEvent(
-                keys=(worker.id,),
+                keys=keys,
                 type=_WORK_EVENT_TYPE_BY_BUS.get(event.type, WorkEventType.MODIFIED),
                 object=event,
             )
@@ -9322,8 +9343,15 @@ class WorkerProvisioningController:
             async with self._passes:
                 await self._reconcile(event.object)
             self._queue.forget(keys)
+            if event.object.data.state == WorkerStateEnum.DELETING:
+                self._deleting.discard(keys)
         except asyncio.CancelledError:
             raise
+        except CloudProvisioningPendingError as e:
+            logger.warning(
+                "Cloud instance for worker %s is not ready, retrying: %s", keys, e
+            )
+            self._queue.add_rate_limited(event)
         except CloudInstanceDeletionRetryError as e:
             logger.warning(
                 "Failed to delete cloud instance for worker %s, retrying: %s",
@@ -9595,6 +9623,37 @@ class WorkerProvisioningController:
                 worker=worker, source=None, auto_commit=False
             )
 
+    @staticmethod
+    async def _poll_public_ip(
+        client: ProviderClientBase,
+        worker: Worker,
+        provider_config: Dict[str, Any],
+        updates: Dict[str, Any],
+    ) -> None:
+        """Wait for the instance's address and add it to ``updates``.
+
+        Raises:
+            CloudProvisioningPendingError: The wait failed and ``updates`` holds
+                nothing whose write would trigger another pass.
+        """
+        try:
+            instance = await client.wait_for_public_ip(worker.external_id)
+        except InstanceProvisioningFailed:
+            raise
+        except Exception as e:
+            message = (
+                f"Failed to wait for instance {worker.external_id} "
+                f"to get public ip: {e}"
+            )
+            if not updates:
+                raise CloudProvisioningPendingError(message) from e
+            logger.warning(message)
+            return
+        updates["advertise_address"] = instance.ip_address or ""
+        updates["state_message"] = "Waiting for volumes to attach"
+        if _record_ssh_endpoint(provider_config, instance):
+            updates["provider_config"] = provider_config
+
     @classmethod
     async def _poll_cloud_provisioning(
         cls,
@@ -9607,10 +9666,17 @@ class WorkerProvisioningController:
             Tuple of ``(field_updates, cluster_provisioned)`` containing only
             the provisioning attributes modified during the cloud poll so
             concurrent worker updates are not overwritten when persisted.
+
+        Raises:
+            CloudProvisioningPendingError: The wait failed without any update
+                to persist.
         """
         updates: Dict[str, Any] = {}
         instance = await client.get_instance(worker.external_id)
-        if instance is not None and instance.status == InstanceState.RUNNING:
+        if instance is None:
+            # TODO should handle instance not exist problem
+            return updates, False
+        if instance.status == InstanceState.RUNNING:
             provider_config = dict(worker.provider_config or {})
             volumes = list(
                 (getattr(worker.worker_pool.cloud_options, "volumes", None) or [])
@@ -9620,22 +9686,8 @@ class WorkerProvisioningController:
             if backfilled:
                 updates["provider_config"] = provider_config
             if worker.advertise_address is None or worker.advertise_address == "":
-                try:
-                    instance = await client.wait_for_public_ip(worker.external_id)
-                    updates["advertise_address"] = (
-                        instance.ip_address if instance.ip_address else ""
-                    )
-                    updates["state_message"] = "Waiting for volumes to attach"
-                    if _record_ssh_endpoint(provider_config, instance):
-                        updates["provider_config"] = provider_config
-                    return updates, False
-                except InstanceProvisioningFailed:
-                    raise
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to wait for instance {worker.external_id} to get public ip: {e}"
-                    )
-                    return updates, False
+                await cls._poll_public_ip(client, worker, provider_config, updates)
+                return updates, False
             if len(volumes) != len(volume_ids) and len(volumes) > 0:
                 volume_ids = await client.create_volumes_and_attach(
                     worker.id, worker.external_id, worker.cluster.region, *volumes
@@ -9669,10 +9721,9 @@ class WorkerProvisioningController:
         except InstanceProvisioningFailed:
             raise
         except Exception as e:
-            logger.warning(
+            raise CloudProvisioningPendingError(
                 f"Failed to wait for instance {worker.external_id} to start: {e}"
-            )
-            return {}, False
+            ) from e
 
     async def check_server_external_url(self, cluster_server_url: Optional[str] = None):
         server_url = cluster_server_url or self._cfg.server_external_url
@@ -9914,6 +9965,8 @@ class WorkerProvisioningController:
         except CloudInstanceDeletionRetryError as e:
             await self._record_retryable_delete_error(worker.id, e)
             raise
+        except CloudProvisioningPendingError:
+            raise
         except Exception as e:
             async with async_session() as session:
                 current = await Worker.one_by_id(session, worker.id)
@@ -9934,8 +9987,11 @@ class WorkerProvisioningController:
         logger.exception(message)
         target = worker
         if rollback:
+            # Rollback expires the instance, and reading an expired attribute
+            # needs IO that an AsyncSession cannot do implicitly.
+            worker_id = worker.id
             await session.rollback()
-            target = await Worker.one_by_id(session, worker.id)
+            target = await Worker.one_by_id(session, worker_id)
             if target is None:
                 return
         target.state = WorkerStateEnum.ERROR
