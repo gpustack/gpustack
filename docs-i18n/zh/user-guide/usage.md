@@ -122,6 +122,10 @@ Summary 选项卡依次展示 **Tokens**、**Compute** 和 **Storage** 三个部
 
 筛选条件包括**日期范围**、**资源类型**（GPU Instance / Storage）、**事件类型**，以及模糊**资源名称**搜索。
 
+`GET /v2/usage/resource-events` 从 `page=1` 开始，默认每页返回 50 条记录（`perPage=50`）。
+如果 `page` 小于 1，或 `perPage` 超出 1 至 10,000 的范围，接口会返回 HTTP 422。
+如果客户端以前一次请求超过 10,000 条事件，请改用 `perPage=10000`，逐页递增 `page`，直到 `pagination.totalPage`。
+
 ## 时区 { #timezone }
 
 Usage 页面中的所有日期和时间，包括趋势时间桶、**Last Active** 和资源事件时间，都采用统一且可配置的**汇总时区**显示，确保每个选项卡使用相同的日历边界。它由 GPUStack Server 环境变量 `GPUSTACK_TIMEZONE` 控制（旧版 `GPUSTACK_USAGE_ROLLUP_TIMEZONE` 仍作为已弃用的别名生效），默认使用 GPUStack Server 操作系统的本地时区。详情及夏令时说明参见[环境变量](../environment-variables.md#usage-tracking-configuration)。

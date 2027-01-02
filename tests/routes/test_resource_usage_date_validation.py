@@ -39,6 +39,66 @@ def usage_app_and_session():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "parameter,value",
+    [("page", 0), ("page", -1), ("perPage", 0), ("perPage", -1), ("perPage", 10001)],
+)
+async def test_resource_events_reject_invalid_pagination_before_query(
+    parameter, value, usage_app_and_session
+):
+    app, session = usage_app_and_session
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v2/usage/resource-events", params={"scope": "self", parameter: value}
+        )
+
+    assert response.status_code == 422
+    error = response.json()
+    assert error["code"] == 422
+    assert error["reason"] == "Invalid"
+    session.exec.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params,total,page,per_page,total_pages",
+    [
+        ({}, 0, 1, 50, 0),
+        ({"page": 2, "perPage": 2}, 3, 2, 2, 2),
+        ({"page": 3, "perPage": 2}, 4, 3, 2, 2),
+        ({"page": 10**20}, 3, 10**20, 50, 1),
+        ({"perPage": 10000}, 10001, 1, 10000, 2),
+    ],
+)
+async def test_resource_events_accept_valid_pagination(
+    params, total, page, per_page, total_pages, usage_app_and_session
+):
+    app, session = usage_app_and_session
+    session.exec.return_value.first.return_value = total
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v2/usage/resource-events", params={"scope": "self", **params}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["pagination"] == {
+        "page": page,
+        "perPage": per_page,
+        "total": total,
+        "totalPage": total_pages,
+    }
+    if page > total_pages:
+        assert response.json()["items"] == []
+        session.exec.assert_awaited_once()
+    else:
+        assert session.exec.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "path",
     [
         "/resource/breakdown",
