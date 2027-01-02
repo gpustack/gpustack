@@ -430,18 +430,7 @@ async def delete_user(session: SessionDep, id: int):
 
 
 async def is_only_admin_user(session: SessionDep, user: User) -> bool:
-    if not user.is_admin or not user.is_active:
-        return False
-    admin_count = await User.count_by_fields(
-        session,
-        {
-            "kind": PrincipalType.USER,
-            "deleted_at": None,
-            "is_admin": True,
-            "is_active": True,
-        },
-    )
-    return admin_count <= 1
+    return await UserService(session).is_only_active_admin(user)
 
 
 me_router = APIRouter()

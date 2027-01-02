@@ -322,10 +322,10 @@ class UserService:
         if old_name and old_name != user.name:
             await delete_cache_by_key(self.get_by_username, old_name)
 
-    async def _assert_not_only_active_admin(self, user: User) -> None:
-        """Ensure deleting ``user`` does not remove the last active admin account."""
+    async def is_only_active_admin(self, user: User) -> bool:
+        """Return True when ``user`` is the sole active admin user."""
         if not (user.is_admin and user.is_active):
-            return
+            return False
         admin_count = (
             await self.session.exec(
                 select(func.count(Principal.id)).where(
@@ -336,7 +336,11 @@ class UserService:
                 )
             )
         ).one_or_none() or 0
-        if admin_count <= 1:
+        return admin_count <= 1
+
+    async def _assert_not_only_active_admin(self, user: User) -> None:
+        """Ensure deleting ``user`` does not remove the last active admin account."""
+        if await self.is_only_active_admin(user):
             raise ConflictException(message="Cannot delete the only admin user")
 
     async def delete(self, user: User, *, check_only_admin: bool = False):
