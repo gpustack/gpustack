@@ -6,14 +6,16 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import ConflictException, register_handlers
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_instances as routes
 from gpustack.routes.routes import model_routers
 from gpustack.schemas.models import (
+    DistributedServers,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstancePublic,
+    ModelInstanceUpdate,
 )
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
@@ -93,12 +95,48 @@ def api(monkeypatch):
     )
 
 
+def test_vllm_executor_binding_is_server_owned(api):
+    api.instance.distributed_servers = DistributedServers(vllm_executor_backend="ray")
+
+    partial = ModelInstanceUpdate(**api.payload, distributed_servers={})
+    routes._preserve_managed_fields(api.instance, partial)
+    assert partial.distributed_servers.vllm_executor_backend == "ray"
+
+    conflicting = ModelInstanceUpdate(
+        **api.payload, distributed_servers={"vllm_executor_backend": "mp"}
+    )
+    with pytest.raises(ConflictException) as exc_info:
+        routes._preserve_managed_fields(api.instance, conflicting)
+    assert exc_info.value.message == "vLLM executor is server-owned"
+
+
 async def _request(api, method, **fields):
     path = "/v2/model-instances" + ("/1" if method == "PUT" else "")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(api.app), base_url="http://server"
     ) as client:
         return await client.request(method, path, json={**api.payload, **fields})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor", ["ray", "mp"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_org_owner_cannot_set_scheduled_vllm_executor(api, method, executor):
+    if method == "PUT":
+        api.instance.distributed_servers = DistributedServers(
+            vllm_executor_backend="mp" if executor == "ray" else "ray"
+        )
+    response = await _request(
+        api, method, distributed_servers={"vllm_executor_backend": executor}
+    )
+    assert response.status_code == (400 if method == "POST" else 409)
+    assert response.json()["message"] == (
+        "Managed workloads are initialized by the Server"
+        if method == "POST"
+        else "vLLM executor is server-owned"
+    )
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio

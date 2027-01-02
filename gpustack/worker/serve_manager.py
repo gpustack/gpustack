@@ -215,7 +215,10 @@ from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
 from gpustack.worker.workload_cleaner import WorkloadCleaner, pool_replica_labels
-from gpustack.utils.inference_backend import backend_family_for_launch
+from gpustack.utils.inference_backend import (
+    backend_family_for_launch,
+    vllm_launch_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -5884,6 +5887,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             self._assigned_ports[mi.id] = taken
 
     def _select_external_ports(self, mi, model, unavailable, port_range) -> None:
+        model = self._with_vllm_pd_launch(mi, model)
         counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
         requests = model_port_requests(
             model, mi.role, counts, managed=True, backend_family=BackendEnum.VLLM
@@ -6285,6 +6289,8 @@ class ServeManager(SleepManager, ContainerLogPersister):
         else:
             if backend == BackendEnum.SGLANG:
                 model = self._with_sglang_pd_launch(mi, model)
+            elif backend == BackendEnum.VLLM:
+                model = self._with_vllm_pd_launch(mi, model)
             requests = model_port_requests(
                 model, mi.role, counts, managed=False, backend_family=backend
             )
@@ -6979,7 +6985,46 @@ class ServeManager(SleepManager, ContainerLogPersister):
 
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
-        return self._with_sglang_pd_launch(mi, model, definition), definition
+        if (
+            definition is None
+            and mi.role in ('encoder', 'prefill', 'decode')
+            and model.disaggregation is not None
+            and not is_frozen_pd_role(model, mi.role)
+            and not is_built_in_backend(get_backend(model))
+        ):
+            # Dispatch needs the independent definition to know whether this
+            # role uses vLLM's connector and distributed port layout.
+            raise RuntimeError(
+                f"Backend '{get_backend(model)}' is unavailable for role "
+                f"'{mi.role}'. Retry after the Worker backend catalog is available."
+            )
+        family = backend_family_for_launch(model, definition, role=mi.role)
+        if family == BackendEnum.VLLM:
+            model = self._with_vllm_pd_launch(mi, model, definition)
+        elif family == BackendEnum.SGLANG:
+            model = self._with_sglang_pd_launch(mi, model, definition)
+        return model, definition
+
+    def _with_vllm_pd_launch(
+        self, mi: ModelInstance, model: Model, definition=_BACKEND_NOT_LOADED
+    ) -> Model:
+        """Bind the command used by both port planning and the vLLM child."""
+        if (
+            mi.role not in ('encoder', 'prefill', 'decode')
+            or model.disaggregation is None
+            or getattr(model, '_vllm_entrypoint_args', None) is not None
+        ):
+            return model
+        if is_frozen_pd_role(model, mi.role):
+            return vllm_launch_model(model, mi.role, None)
+        if definition is _BACKEND_NOT_LOADED:
+            definition = self._get_engine_backend(mi, model, include_built_in=True)
+        if definition is None:
+            raise RuntimeError(
+                f"vLLM backend '{get_backend(model)}' is unavailable for role "
+                f"'{mi.role}'. Retry after the Worker backend catalog is available."
+            )
+        return vllm_launch_model(model, mi.role, definition)
 
     def _with_sglang_pd_launch(
         self, mi: ModelInstance, model: Model, definition=_BACKEND_NOT_LOADED
@@ -7078,22 +7123,15 @@ class ServeManager(SleepManager, ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
-        if (
-            not independent
-            and is_frozen_pd_role(model, mi.role)
-            and backend == BackendEnum.SGLANG
+        family = frozen_backend_family(model)
+        if backend in (BackendEnum.SGLANG, BackendEnum.VLLM) and is_frozen_pd_role(
+            model, mi.role
         ):
-            return InferenceBackend(
-                backend_name=backend, backend_family=frozen_backend_family(model)
-            )
+            return InferenceBackend(backend_name=backend, backend_family=family)
         definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )
-        if (
-            definition is None
-            and (family := frozen_backend_family(model))
-            and model.image_name
-        ):
+        if definition is None and family and model.image_name:
             return InferenceBackend(backend_name=backend, backend_family=family)
         return definition
 

@@ -232,6 +232,9 @@ async def _run(placement, commit_map=None, topology=None, group_instances=None):
         async def commit(self, role, worker_ids, already):
             return (commit_map or {}).get(role, [])
 
+        def stand_in(self, role, candidate):
+            return candidate
+
         def notes_for(self, role):
             # The selectors' own account of why nothing fit, keyed by the role
             # the solver stopped on. Spelled out here rather than stubbed away

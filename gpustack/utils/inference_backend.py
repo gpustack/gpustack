@@ -1,6 +1,7 @@
 """Resolve backend definitions within the deployment owner's scope."""
 
-from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
+import logging
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -18,8 +19,11 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     frozen_backend_family,
     get_backend,
+    is_frozen_pd_role,
     role_backend_field,
 )
+
+logger = logging.getLogger(__name__)
 
 ScopedBackendFamilies = Mapping[Optional[int], Mapping[str, str]]
 
@@ -121,6 +125,148 @@ def versioned_run_command(
     if not command and family_backend:
         command = definition.default_run_command
     return command, version
+
+
+def extract_definition_launch_config(
+    definition: Any,
+    backend_name: str,
+    version: Optional[str],
+    family_backend: bool,
+    image_name: Optional[str] = None,
+    *,
+    use_worker_entrypoint: bool = False,
+) -> Tuple[List[str], Optional[str], Dict[str, Any], Optional[str]]:
+    """Extract ``(entrypoint_args, run_command, backend_env, resolved_custom_version)``."""
+    version_config = None
+    resolved_version = version
+    try:
+        version_config, resolved_version = definition.get_version_config(version)
+    except Exception as exc:
+        logger.debug(
+            "Falling back to raw version_configs for backend %s version %s: %s",
+            backend_name,
+            version,
+            exc,
+        )
+        if getattr(definition, "version_configs", None) and version:
+            version_config = definition.version_configs.root.get(version)
+
+    entrypoint_args: List[str] = []
+    get_entrypoint = getattr(definition, "get_container_entrypoint", None)
+    if callable(get_entrypoint):
+        entrypoint_args = list(get_entrypoint(resolved_version) or [])
+    # The Worker uses its own entrypoint if the version lookup returns
+    # none. A raw catalog default may describe a different GPU layout.
+    sglang = (
+        backend_name == BackendEnum.SGLANG
+        or getattr(definition, "backend_family", None) == BackendEnum.SGLANG
+    )
+    if not entrypoint_args and not (
+        (sglang or use_worker_entrypoint) and callable(get_entrypoint)
+    ):
+        from gpustack.utils.context_length import split_command_arguments
+
+        raw_entrypoint = (
+            getattr(version_config, "entrypoint", None) if version_config else None
+        ) or getattr(definition, "default_entrypoint", None)
+        entrypoint_args = split_command_arguments(raw_entrypoint)
+
+    backend_env: Dict[str, Any] = {}
+    get_env = getattr(definition, "get_backend_env", None)
+    if callable(get_env):
+        # A removed pin can still select the latest image and entrypoint.
+        # The Worker renders the command with backend defaults in that case.
+        env_version = resolved_version if version_config is not None else None
+        try:
+            backend_env = dict(get_env(env_version) or {})
+        except Exception as exc:
+            logger.warning(
+                "Failed to load backend env for %s (%s): %s",
+                backend_name,
+                f"version {env_version}" if env_version else "backend defaults",
+                exc,
+            )
+            backend_env = {}
+
+    run_command: Optional[str] = None
+    is_custom_version = bool(
+        version_config
+        and (
+            version_config.built_in_frameworks is None
+            or family_backend
+            or getattr(definition, "backend_source", None)
+            == BackendSourceEnum.COMMUNITY
+        )
+    )
+    if (
+        version or family_backend or (resolved_version and not image_name)
+    ) and is_custom_version:
+        run_command = version_config.run_command
+    if not run_command and family_backend:
+        run_command = getattr(definition, "default_run_command", None)
+
+    resolved_custom_version = (
+        resolved_version
+        if (not version and not image_name and resolved_version and is_custom_version)
+        else None
+    )
+    return entrypoint_args, run_command, backend_env, resolved_custom_version
+
+
+def vllm_auto_image_version(
+    model: ModelSpecBase, definition: InferenceBackend
+) -> Optional[str]:
+    """Read the version image selection will assign to an unpinned vLLM role."""
+    if model.backend_version or model.image_name:
+        return None
+    get_image_name = getattr(definition, "get_image_name", None)
+    if not callable(get_image_name):
+        return None
+    selection = get_image_name(None)
+    if not isinstance(selection, tuple) or len(selection) != 2:
+        return None
+    image, version = selection
+    return version if image and version else None
+
+
+def vllm_launch_model(
+    model: ModelSpecBase,
+    role: Optional[str],
+    definition: Optional[InferenceBackend],
+) -> ModelSpecBase:
+    """Attach the effective vLLM argv inputs to a role projection."""
+    env = dict(model.env or {})
+    command = model.run_command
+    entrypoint = []
+    auto_image_version = None
+    if is_frozen_pd_role(model, role):
+        frozen_entrypoints = getattr(model, "_frozen_pd_entrypoints", None) or {}
+        entrypoint = frozen_entrypoints.get(role) or []
+    elif definition is not None:
+        auto_image_version = vllm_auto_image_version(model, definition)
+        backend = get_backend(model)
+        family_backend = not is_built_in_backend(backend)
+        version = model.backend_version
+        if version == "" and not model.image_name:
+            version = None
+        entrypoint, default_command, backend_env, _ = extract_definition_launch_config(
+            definition,
+            backend,
+            version,
+            family_backend,
+            model.image_name,
+            use_worker_entrypoint=True,
+        )
+        command = command or default_command
+        if family_backend:
+            env = {**backend_env, **env}
+    updates = {"run_command": command}
+    if auto_image_version:
+        updates["backend_version"] = auto_image_version
+    projected = model.model_copy(update=updates)
+    projected._vllm_entrypoint_args = entrypoint
+    projected._vllm_command_env = env
+    return projected
 
 
 async def cached_backend_definition(

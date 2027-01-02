@@ -235,6 +235,11 @@ from gpustack.server.lora_model_routes import (
     serves_other_targets,
 )
 from gpustack.validation.pd import validate_pd_config
+from gpustack.validation.pd.common import (
+    OWNER_SCOPE_UNSET,
+    pd_catalog_owner,
+    saved_pd_role,
+)
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
 from gpustack.utils.command import (
@@ -248,6 +253,7 @@ from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
 from gpustack.schemas.models import RequestPriorityModeEnum
 from gpustack.utils.inference_backend import (
+    load_model_backend_definitions,
     load_model_backend_families,
     load_model_backend_seeds,
 )
@@ -1165,7 +1171,7 @@ def _sglang_validation_view(
 
     entrypoint = []
     command, env = model.run_command, model.env
-    if role and pd_plan is not None and (resolved := pd_plan.roles.get(role.name)):
+    if role and (resolved := saved_pd_role(pd_plan, role.name)):
         # A bound role owns its command and must not inherit a newer catalog.
         entrypoint = resolved.entrypoint
         command, env = resolved.run_command, resolved.env
@@ -1306,7 +1312,7 @@ async def validate_model_in(
     *,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
-    owner_principal_id: Optional[int] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
@@ -1322,7 +1328,7 @@ async def validate_model_in(
     effective = effective_model_spec(model_in, stored)
     # Resolved whatever the caller preloaded: the seeded commands are read
     # in the same scope below.
-    owner = stored.owner_principal_id if stored is not None else owner_principal_id
+    owner = pd_catalog_owner(effective, owner_principal_id, stored=stored)
     if backend_families is None:
         backend_families = await load_model_backend_families(
             session, effective, owner, cached=False
@@ -1400,9 +1406,10 @@ async def validate_model_in(
         model_in,
         cluster_id=cluster_id,
         stored=stored,
-        owner_principal_id=owner_principal_id,
+        owner_principal_id=owner,
         backend_families=backend_families,
         plan_verified=plan_verified,
+        pd_plan=pd_plan,
         for_evaluation=for_evaluation,
         skip_runtime_availability=stopping_existing,
         stopping_only=stopping_only,
@@ -2469,11 +2476,25 @@ async def preview_spanning_roles(
     assert_cluster_visible(
         ctx, cluster or await Cluster.one_by_id(session, model_in.cluster_id)
     )
-    backend_families = await load_model_backend_families(
+    definitions = await load_model_backend_definitions(
         session, model_in, target_org_id, cached=False
     )
+    backend_definitions = {
+        definition.backend_name: definition
+        for definition in definitions
+        if definition is not None
+    }
+    backend_families = {
+        name: definition.backend_family
+        for name, definition in backend_definitions.items()
+        if definition.backend_family is not None
+    }
     spanning, widest = await roles_that_must_span(
-        session, model_in, backend_families=backend_families
+        session,
+        model_in,
+        backend_families=backend_families,
+        backend_definitions=backend_definitions,
+        owner_principal_id=target_org_id,
     )
     return SpanningPreview(
         roles=[SpanningRole(name=name, gpus=width) for name, width in spanning],

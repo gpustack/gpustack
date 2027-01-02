@@ -63,7 +63,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, KernelInfo
-from gpustack.scheduler import calculator, group_schedule
+from gpustack.scheduler import calculator, evaluator, group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
@@ -113,6 +113,13 @@ def llama_weight_bytes(monkeypatch):
     monkeypatch.setattr(
         "gpustack.policies.utils.get_model_weight_size",
         lambda model, token=None: 16_060_522_496,
+    )
+
+
+@pytest.fixture(autouse=True)
+def launch_catalog(monkeypatch):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
     )
 
 

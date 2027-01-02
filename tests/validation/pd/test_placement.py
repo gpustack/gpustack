@@ -212,6 +212,41 @@ async def test_independent_role_width_uses_its_own_family():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, 17])
+async def test_vllm_role_width_uses_explicit_catalog_scope(monkeypatch, owner):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    model = Model(
+        name="scoped",
+        source="huggingface",
+        huggingface_repo_id="org/model",
+        cluster_id=1,
+        owner_principal_id=42,
+        backend="vLLM",
+        backend_version="test",
+        roles=[RoleSpec(name="prefill")],
+    )
+    definition = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={"test": {"entrypoint": "vllm serve --tp=8"}}
+        ),
+    )
+    load = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", load)
+    with patch(
+        "gpustack.schemas.workers.Worker.all_by_field",
+        AsyncMock(return_value=[_worker(4)]),
+    ):
+        spanning, widest = await roles_that_must_span(
+            SimpleNamespace(), model, owner_principal_id=owner
+        )
+    assert (spanning, widest) == ([("prefill", 8)], 4)
+    assert load.await_args.args[2] == owner
+
+
+@pytest.mark.asyncio
 async def test_pipeline_parallelism_counts_toward_the_width():
     """World size, not tensor-parallel size. A role at tp=8 pp=2 needs 16 GPUs
     and spans exactly as surely as one at tp=16."""
@@ -270,7 +305,7 @@ async def test_a_backend_whose_width_is_not_known_how_to_ask_answers_nothing():
     "target,message",
     [
         (
-            "gpustack.validation.pd.placement.role_effective_model",
+            "gpustack.validation.pd.placement.validation_role_model",
             "Could not project model configuration",
         ),
         (

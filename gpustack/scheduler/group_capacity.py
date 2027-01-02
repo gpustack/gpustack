@@ -87,6 +87,7 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
+_MODEL_CATALOG_OWNER = object()
 
 # Reuse static hardware-profile offers across identical idle workers only once
 # a fleet is large enough that repeated per-worker selector passes dominate.
@@ -245,6 +246,7 @@ class GroupCapacity:
         cache_instances: Sequence[object] = (),
         *,
         session: Optional[AsyncSession] = None,
+        owner_principal_id: Any = _MODEL_CATALOG_OWNER,
         backend_families: Optional[Mapping[str, str]] = None,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
@@ -253,6 +255,11 @@ class GroupCapacity:
         self._config = config
         self._model = model
         self._session = session
+        self._catalog_owner_principal_id = (
+            getattr(model, "owner_principal_id", None)
+            if owner_principal_id is _MODEL_CATALOG_OWNER
+            else owner_principal_id
+        )
         self._pretrained_configs: Dict[Any, Any] = {}
         self._model_weight_sizes: Dict[Any, int] = {}
         self._lookup_tensors: Dict[Any, Dict[str, Dict[str, Any]]] = {}
@@ -1375,16 +1382,17 @@ class GroupCapacity:
             # The candidate carries its own primary worker and, when it spans
             # machines, its subordinates -- which `compute_worker_allocated`
             # bills to the right one. Nothing here has to know which.
-            out.append(
-                _stand_in_for(
-                    offers[index],
-                    self._projected[role].model,
-                    backend_family=getattr(
-                        self._projected[role], "backend_family", None
-                    ),
-                )
-            )
+            out.append(self.stand_in(role, offers[index]))
         return out
+
+    def stand_in(self, role: str, candidate: ModelInstanceScheduleCandidate) -> object:
+        """Carry the same launch model through both offer and commit accounting."""
+        projected = self._projected[role]
+        return _stand_in_for(
+            candidate,
+            projected.model,
+            backend_family=getattr(projected, "backend_family", None),
+        )
 
     @contextmanager
     def _placement_metadata_scope(self):
@@ -1403,6 +1411,7 @@ class GroupCapacity:
             return cached
         projected = self._projected[role]
         model = projected.model
+        private = getattr(model, "__pydantic_private__", None) or {}
         selector = getattr(model, "gpu_selector", None)
         has_gpu_selector = bool(selector and getattr(selector, "gpu_ids", None))
         replicas = int(getattr(model, "replicas", None) or 1)
@@ -1418,6 +1427,8 @@ class GroupCapacity:
             projected.whole_card_width,
             projected.sglang_local_tp_stages,
             _canonical_value(bound_sglang_pd_launch(model)),
+            _canonical_value(private.get("_vllm_entrypoint_args")),
+            _canonical_value(private.get("_vllm_command_env")),
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
@@ -1622,10 +1633,39 @@ class GroupCapacity:
                 return max(int(spec.replicas or 0), 0)
         return max(int(self._model.replicas or 1), 0)
 
+    async def _accelerator_placement_model(self, model, family: str, role: str):
+        from gpustack.scheduler.evaluator import vllm_version_placement_model
+        from gpustack.scheduler.scheduler import _sglang_placement_model
+
+        if family == BackendEnum.VLLM:
+            # A catalog outage propagates to the caller so Preview can retry
+            # and the scheduler can keep the whole group pending.
+            return (
+                await vllm_version_placement_model(
+                    self._session,
+                    model,
+                    family,
+                    role,
+                    owner_principal_id=self._catalog_owner_principal_id,
+                ),
+                None,
+            )
+        if family == BackendEnum.SGLANG:
+            model, stages = await _sglang_placement_model(
+                self._session, model, family, role, for_selection=True
+            )
+            if bound_sglang_pd_launch(model) is not None:
+                validate_sglang_dpa_version(
+                    model,
+                    backend_family=family,
+                    validation=EngineValidation.for_model(model, config=self._config),
+                )
+            return model, stages
+        return model, None
+
     async def _eligible_for(self, role: str) -> Dict[int, Worker]:
         from gpustack.scheduler.scheduler import (
             SGLangLaunchUnavailable,
-            _sglang_placement_model,
             omni_whole_card_width,
             placement_worker_filters,
         )
@@ -1643,23 +1683,12 @@ class GroupCapacity:
         family = get_backend_family(
             self._model, self._families, find_role(self._model, role)
         )
-        # Count offers with the same role-specific memory budget as placement.
         stages = None
-        if family == BackendEnum.SGLANG and not cpu_only:
+        if not cpu_only:
             try:
-                model, stages = await _sglang_placement_model(
-                    self._session, model, family, role, for_selection=True
+                model, stages = await self._accelerator_placement_model(
+                    model, family, role
                 )
-                # A known command incompatibility is a measured refusal. The
-                # offer loop treats exceptions as unavailable Worker capacity.
-                if bound_sglang_pd_launch(model) is not None:
-                    validate_sglang_dpa_version(
-                        model,
-                        backend_family=family,
-                        validation=EngineValidation.for_model(
-                            model, config=self._config
-                        ),
-                    )
             except (SGLangLaunchUnavailable, ValueError) as exc:
                 self._remember_notes(role, [str(exc)])
                 self._projected[role] = _RoleProjection(
@@ -1683,7 +1712,11 @@ class GroupCapacity:
 
         chain = WorkerFilterChain(
             placement_worker_filters(
-                model, role, backend_family=family, cpu_only=cpu_only
+                model,
+                role,
+                backend_family=family,
+                cpu_only=cpu_only,
+                platform_catalog_only=self._catalog_owner_principal_id is None,
             )
         )
         platform_workers, platform_messages = filter_pd_artifact_workers(
@@ -1837,6 +1870,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
     for entry in translated:
         servers = getattr(entry, "distributed_servers", None)
         has_workloads = getattr(servers, "workloads", None) is not None
+        vllm_executor = getattr(servers, "vllm_executor_backend", None)
         backend_family = getattr(entry, "backend_family", None)
         entry_gpu_type = getattr(entry, "gpu_type", None)
         entry_model = getattr(entry, "model", None)
@@ -1851,6 +1885,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
                     _canonical_value(getattr(entry, "computed_resource_claim", None)),
                     backend_family,
                     has_workloads,
+                    vllm_executor,
                     _canonical_value(model_backend),
                 )
             )
@@ -1865,6 +1900,7 @@ def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
                         _canonical_value(getattr(sub, "computed_resource_claim", None)),
                         backend_family,
                         has_workloads,
+                        vllm_executor,
                         _canonical_value(model_backend),
                     )
                 )

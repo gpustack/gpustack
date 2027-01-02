@@ -6,13 +6,14 @@ the corresponding modules without importing the admission dependencies.
 """
 
 import logging
-from typing import List, Optional, Union, Mapping
+from typing import Any, List, Optional, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpdate
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.pd.common import OWNER_SCOPE_UNSET, pd_catalog_owner
 from gpustack.validation.scheduler import skip_legacy_pairing
 
 logger = logging.getLogger(__name__)
@@ -25,8 +26,9 @@ async def validate_pd_config(
     backend_families: Optional[Mapping[str, str]] = None,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
-    owner_principal_id: Optional[int] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
     plan_verified: bool = False,
+    pd_plan=None,
     for_evaluation: bool = False,
     skip_runtime_availability: bool = False,
     stopping_only: bool = False,
@@ -43,6 +45,7 @@ async def validate_pd_config(
         plan_verified: Set only after the server has verified the execution plan
             for the effective deployment. This skips the legacy PD option and
             runtime compatibility checks.
+        pd_plan: The confirmed or saved launch plan used for per-role widths.
         for_evaluation: The read-only resource check can run before a plan is confirmed.
         validation_warnings: Receives waived compatibility checks for the preview.
         skip_runtime_availability: Skip live cluster accelerator availability checks
@@ -64,17 +67,13 @@ async def validate_pd_config(
     from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 
     effective = effective_model_spec(model_in, stored)
-    scope = (
-        getattr(stored, 'owner_principal_id', None) if stored else owner_principal_id
-    )
+    scope = pd_catalog_owner(effective, owner_principal_id, stored=stored)
     if not plan_verified and not for_evaluation:
         _validate_legacy_pd_options(effective, stored=stored)
         if not skip_runtime_availability:
             await _refuse_a_legacy_router_that_cannot_start(
                 session, effective, cluster_id=cluster_id, owner=scope, stored=stored
             )
-    # Evaluation specs already carry a stamped owner; keep it when the caller
-    # supplies neither a stored model nor an explicit admission scope.
     if scope is not None:
         effective = effective.model_copy(update={'owner_principal_id': scope})
     validate_roles(
@@ -133,6 +132,8 @@ async def validate_pd_config(
         cluster_id=cluster_id,
         stored=stored,
         backend_families=backend_families,
+        owner_principal_id=scope,
+        pd_plan=pd_plan,
     )
 
 

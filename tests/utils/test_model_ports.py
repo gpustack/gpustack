@@ -2,7 +2,12 @@ from unittest.mock import patch
 
 import pytest
 
-from gpustack.schemas.models import BackendEnum, DisaggregationSpec
+from gpustack.schemas.models import (
+    BackendEnum,
+    DisaggregationSpec,
+    RoleSpec,
+    role_effective_model,
+)
 from gpustack.utils.model_ports import model_port_requests
 from gpustack.utils.sglang_port_layout import sglang_port_layout
 from tests.utils.model import new_model
@@ -67,6 +72,60 @@ def test_catalog_band_sorting_is_owned_by_common_composition():
             ('small', 1, None),
             ('_api', 1, None),
         ]
+
+
+@pytest.mark.parametrize('executor,connecting,cross', [('mp', 10, 3), ('ray', 1, 1)])
+def test_vllm_pd_multinode_ports_use_command_executor_and_parallelism(
+    executor, connecting, cross
+):
+    model = new_model(
+        1,
+        'pd',
+        huggingface_repo_id='org/model',
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode='vllm-nixl'),
+        roles=[
+            RoleSpec(
+                name='prefill',
+                run_command=(
+                    f'{{{{model_path}}}} --distributed_executor_backend={executor}'
+                    ' --pipeline_parallel_size 2 --dp=2'
+                ),
+            )
+        ],
+    )
+    projected = role_effective_model(model, 'prefill')
+
+    requests = model_port_requests(projected, 'prefill', [2, 2], managed=False)
+    widths = {name: width for name, width, _ in requests}
+    assert widths['kv_side_channel'] == 2
+    assert widths['_connecting'] == connecting
+    assert [name for name in widths if name.startswith('_cross_')] == [
+        f'_cross_{index}' for index in range(cross)
+    ]
+
+
+def test_vllm_mooncake_external_bootstrap_obeys_backend_parameter_override():
+    model = new_model(
+        1,
+        'pd',
+        huggingface_repo_id='org/model',
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode='vllm-mooncake'),
+        roles=[
+            RoleSpec(
+                name='prefill',
+                run_command='{{model_path}} --data_parallel_size=4',
+                backend_parameters=['--data-parallel-external-lb', '--dp=2', '--tp=1'],
+            )
+        ],
+    )
+    projected = role_effective_model(model, 'prefill')
+    projected._vllm_entrypoint_args = ['vllm', 'serve', '--dp=8']
+
+    requests = model_port_requests(projected, 'prefill', [2])
+    assert ('bootstrap', 2, None) in requests
+    assert ('_vllm_external_api', 2, None) in requests
 
 
 @pytest.mark.parametrize('managed', [False, True])

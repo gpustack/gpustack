@@ -1442,18 +1442,28 @@ def test_static_hybrid_router_keeps_original_role_scope_after_router_projection(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.models import PDModeEnum, RoleSpec, role_effective_model
     from gpustack.worker.backends.base import InferenceServer
 
     model = _pd_model(RoleSpec(name="router", backend_parameters=["--port", "41000"]))
     model.disaggregation.mode = PDModeEnum.VLLM_MOONCAKE
-    model.backend_parameters = ["--dp", "2", "--tp", "1"]
+    model.backend_version = "v0.test"
+    model.backend_parameters = ["--tp", "1"]
     model.roles[0].backend_parameters = ["--dph", "--dp=4", "--dpl=2", "--tp=1"]
     prefill = _static_hybrid_member("prefill", 1)
     decode = _static_hybrid_member("decode", 2, (2,))
     decode.distributed_servers.workloads = None
     decode.distributed_servers.orchestration_mode = "legacy"
     router = _static_hybrid_member("router", 3, ())
+    definition = InferenceBackend.model_validate(
+        {
+            "backend_name": "vLLM",
+            "version_configs": {
+                "v0.test": {"entrypoint": "vllm serve --data_parallel_size 2"}
+            },
+        }
+    )
     server = SimpleNamespace(
         _model_spec=model,
         _model_instance=router,
@@ -1463,8 +1473,11 @@ def test_static_hybrid_router_keeps_original_role_scope_after_router_projection(
         ),
         _template_variables=lambda **_: dict(VARIABLES),
         _pd_template_variables=lambda: {},
+        _engine_inference_backend=Mock(return_value=definition),
         _update_model_instance=Mock(),
     )
+    server._vllm_pd_launch_model = InferenceServer._vllm_pd_launch_model.__get__(server)
+    server._pd_role_backend = InferenceServer._pd_role_backend.__get__(server)
     rendered = InferenceServer._apply_managed_router(
         server, role_effective_model(model, "router")
     )
@@ -1472,6 +1485,9 @@ def test_static_hybrid_router_keeps_original_role_scope_after_router_projection(
     argv = shlex.split(rendered.run_command) + rendered._rendered_router_parameters
     assert argv.count("--port") == 1
     assert argv[argv.index("--port") + 1] == "41000"
+    assert (
+        server._engine_inference_backend.call_args.args[0].backend_version == "v0.test"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1697,16 +1713,19 @@ def test_static_hybrid_router_counts_external_rank_api_as_one_engine():
     ) == {"intra_node_data_parallel_size": 1}
 
 
-def test_static_hybrid_router_uses_last_tp_for_internal_member():
+@pytest.mark.parametrize('persisted_executor', [None, 'mp'])
+def test_static_hybrid_router_uses_last_tp_for_internal_member(persisted_executor):
     from gpustack.schemas.models import PDModeEnum
     from gpustack.worker.pd_router import static_hybrid_router_variables
 
     model = _pd_model()
     model.disaggregation.mode = PDModeEnum.VLLM_MOONCAKE
+    model.roles[1].run_command = '{{model_path}} --distributed_executor_backend=mp'
     model.roles[1].backend_parameters = ["--tp", "2", "--tensor-parallel-size=4"]
     decode = _static_hybrid_member("decode", 2)
     decode.distributed_servers.workloads = None
     decode.distributed_servers.orchestration_mode = "legacy"
+    decode.distributed_servers.vllm_executor_backend = persisted_executor
     decode.gpu_indexes = [0, 1, 2, 3]
     decode.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1, 2, 3]
     assert static_hybrid_router_variables(
@@ -1714,8 +1733,7 @@ def test_static_hybrid_router_uses_last_tp_for_internal_member():
     ) == {"intra_node_data_parallel_size": 2}
 
 
-@pytest.mark.parametrize('no_servers', [False, True])
-def test_static_hybrid_router_infers_internal_scope_from_existing_topology(no_servers):
+def test_static_hybrid_router_infers_internal_scope_from_existing_mp_topology():
     from gpustack.schemas.models import PDModeEnum
     from gpustack.worker.pd_router import static_hybrid_router_variables
 
@@ -1725,13 +1743,31 @@ def test_static_hybrid_router_infers_internal_scope_from_existing_topology(no_se
     decode = _static_hybrid_member("decode", 2)
     decode.distributed_servers.workloads = None
     decode.distributed_servers.orchestration_mode = "legacy"
-    if no_servers:
-        decode.distributed_servers = None
-        decode.gpu_indexes = [0, 1, 2, 3]
+    decode.distributed_servers.vllm_executor_backend = 'mp'
     with pytest.raises(ValueError, match="same local DP"):
         static_hybrid_router_variables(
             model, [_static_hybrid_member("prefill", 1), decode], "g"
         )
+
+
+@pytest.mark.parametrize('spanning', [False, True])
+def test_static_hybrid_router_defaults_internal_dp_to_one_outside_mp(spanning):
+    from gpustack.schemas.models import PDModeEnum
+    from gpustack.worker.pd_router import static_hybrid_router_variables
+
+    model = _pd_model()
+    model.disaggregation.mode = PDModeEnum.VLLM_MOONCAKE
+    model.roles[1].run_command = '{{model_path}} --pipeline_parallel_size=2'
+    decode = _static_hybrid_member('decode', 2)
+    if spanning:
+        decode.distributed_servers.workloads = None
+        decode.distributed_servers.orchestration_mode = 'legacy'
+        decode.distributed_servers.vllm_executor_backend = 'ray'
+    else:
+        decode.distributed_servers = None
+    assert static_hybrid_router_variables(
+        model, [_static_hybrid_member('prefill', 1, (1,)), decode], 'g'
+    ) == {'intra_node_data_parallel_size': 1}
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,7 @@ from gpustack.schemas.motor import MotorConductorEndpoint, MotorMembershipState
 from gpustack.api.exceptions import ConflictException
 from gpustack.schemas.models import Model, ModelInstance, role_effective_model
 from gpustack.server.pd.motor_config import launch_fence, management_key
-from gpustack.utils.command import find_last_int_parameter
+from gpustack.utils.context_length import vllm_placement_arguments
 from gpustack.utils.motor_kv_conductor import motor_kv_event_port
 from gpustack.utils.motor_parameters import validate_motor_engine_parameters
 from gpustack.utils.pd_router_membership import active_router_peers
@@ -25,6 +25,7 @@ from gpustack.utils.url_security import (
     allow_proxy_target,
     create_worker_tcp_connector,
 )
+from gpustack.utils.vllm_topology import parse_user_parallelism
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +75,22 @@ def desired_sources(
         servers = engine.distributed_servers
         if servers is not None and servers.subordinate_workers:
             raise ValueError("Motor requires a single Worker per engine")
-        validate_motor_engine_parameters(effective.backend_parameters)
+        arguments = vllm_placement_arguments(effective, role=engine.role)
+        validate_motor_engine_parameters(arguments, tokenized=True)
         # A device plugin may leave `gpu_indexes` empty while the claim
         # still names the devices the engine was given.
         claim = getattr(engine, "computed_resource_claim", None)
         cards = len(engine.gpu_indexes or []) or len(getattr(claim, "vram", None) or {})
-        tp = find_last_int_parameter(
-            effective.backend_parameters, ["tensor-parallel-size", "tp", "tp-size"]
-        )
-        tp = tp if tp is not None else cards
+        parallelism = parse_user_parallelism(arguments, last_wins=True, tokenized=True)
+        tp = parallelism.tp
+        if tp is None:
+            tp = (
+                1
+                if parallelism.dp is not None
+                or parallelism.pp is not None
+                or (parallelism.pcp or 1) > 1
+                else cards
+            )
         if not 1 <= tp <= cards:
             raise ValueError("Motor engine allocation has no device")
         endpoint = {"id": 0, "ip": host, "business_port": str(port), "status": "normal"}

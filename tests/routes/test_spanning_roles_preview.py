@@ -119,3 +119,58 @@ async def test_a_cluster_the_caller_cannot_see_is_not_answered_about(env):
     ):
         with pytest.raises(NotFoundException):
             await preview_spanning_roles(None, _ctx(is_admin=False), model_in)
+
+
+@pytest.mark.asyncio
+async def test_spanning_preview_reads_org_version_command_and_role_override(
+    monkeypatch,
+):
+    from gpustack.routes.models import preview_spanning_roles
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+    from tests.scheduler.test_pd_group_placement import _read_only_session
+
+    model_in = _create(
+        cluster_id=1,
+        backend="vLLM",
+        backend_version="0.32.0",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1, backend_parameters=["--tp=2"]),
+        ],
+    )
+    definition = InferenceBackend(
+        backend_name="vLLM",
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                "0.32.0": {
+                    "entrypoint": "vllm serve --tp=16",
+                    "run_command": "--tensor-parallel-size=8 --pp=2",
+                }
+            }
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    with (
+        patch(
+            "gpustack.schemas.clusters.Cluster.one_by_id",
+            new=AsyncMock(return_value=SimpleNamespace(id=1, owner_principal_id=7)),
+        ),
+        patch(
+            "gpustack.schemas.workers.Worker.all_by_field",
+            new=AsyncMock(return_value=[_worker(4)]),
+        ),
+    ):
+        answer = await preview_spanning_roles(
+            _read_only_session(),
+            _ctx(is_admin=False, accessible_cluster_ids=[1]),
+            model_in,
+        )
+
+    assert [(role.name, role.gpus) for role in answer.roles] == [("prefill", 16)]
+    assert answer.widest_worker_gpus == 4
+    assert [call.args[2] for call in lookup.await_args_list] == [7, 7]

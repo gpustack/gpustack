@@ -2979,6 +2979,12 @@ class DistributedServers(BaseModel):
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    # Placement pins the launcher because Ray and MP reserve different ports.
+    vllm_executor_backend: Optional[Literal["mp", "ray"]] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
+    )
     # Only the resolved dimensions cross the Worker boundary. Version commands
     # can contain private environment values and can change after placement.
     sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(
@@ -3762,7 +3768,7 @@ def is_frozen_pd_role(model: ModelSpecBase, role: Optional[str]) -> bool:
     """A saved role owns its launch inputs even when its entrypoint is empty."""
     return role is not None and (
         getattr(model, "_frozen_pd_mode", None) is not None
-        or role in getattr(model, "_frozen_pd_entrypoints", {})
+        or role in (getattr(model, "_frozen_pd_entrypoints", None) or {})
     )
 
 

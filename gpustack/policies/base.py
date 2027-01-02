@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     ModelInstance,
@@ -50,6 +50,9 @@ class ModelInstanceScheduleCandidate:
     )
     planned_ports: Optional[List[int]] = field(default=None, compare=False, repr=False)
     parallelism: Optional[Dict[str, int]] = field(
+        default=None, compare=False, repr=False
+    )
+    vllm_executor_backend: Optional[Literal["mp", "ray"]] = field(
         default=None, compare=False, repr=False
     )
 

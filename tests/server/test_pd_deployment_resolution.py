@@ -76,6 +76,119 @@ def test_explicit_unknown_version_never_selects_auto():
         backend.get_version_config('missing')
 
 
+def test_vllm_plan_keeps_entrypoint_with_role_command():
+    from gpustack.server.pd.role_resolution import resolve_engine_role
+    from gpustack.utils.context_length import vllm_launch_arguments
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+
+    draft = deployment()
+    draft.image_name = None
+    draft.backend_version = '0.31.0'
+    role = draft.roles[0]
+    role.run_command = '--tp=2 --data_parallel_size={{DP}}'
+    role.backend_parameters = ['--tp=1']
+    role.env = {'DP': '3'}
+    backend = InferenceBackend(
+        backend_name='vLLM',
+        version_configs=VersionConfigDict(
+            root={
+                '0.31.0': {
+                    'image_name': 'example/engine:0.31.0',
+                    'entrypoint': 'vllm serve --pipeline_parallel_size=4 --tp=6',
+                    'run_command': '--dp=8',
+                }
+            }
+        ),
+    )
+    raw = yaml.safe_load(files('gpustack.assets').joinpath('pd-modes.yaml').read_text())
+    recipe = parse_pd_mode_catalog(raw).recipes['vllm-nixl'][0]
+    resolved, _ = resolve_engine_role(draft, role, recipe, backend, {})
+
+    assert resolved.run_command == role.run_command
+    assert resolved.entrypoint == [
+        'vllm',
+        'serve',
+        '--pipeline_parallel_size=4',
+        '--tp=6',
+    ]
+    argv = vllm_launch_arguments(
+        resolved.backend_parameters,
+        resolved.entrypoint,
+        resolved.run_command,
+        resolved.env,
+        tokenized=True,
+    )
+    parallelism = parse_user_parallelism(argv, last_wins=True, tokenized=True)
+    assert (parallelism.tp, parallelism.pp, parallelism.dp) == (1, 4, 3)
+
+
+@pytest.mark.parametrize(
+    "options,parameters,error",
+    [
+        ("--dpe", [], "load balancing mode in backend_parameters"),
+        ("--dph", [], "load balancing mode in backend_parameters"),
+        ("--dpm", [], "load balancing mode in backend_parameters"),
+        (
+            "--tp=2",
+            ["--dpe", "--dp=2"],
+            "cannot use --tensor-parallel-size from the entrypoint or run command",
+        ),
+        ("--tp=2", ["--dpe", "--tp=1", "--dp=2"], None),
+    ],
+)
+@pytest.mark.parametrize("source", ["entrypoint", "run_command"])
+def test_vllm_pd_resolution_validates_managed_launch(
+    options, parameters, error, source
+):
+    from gpustack.server.pd.mode_resolver import (
+        resolution_can_commit,
+        resolve_pd_deployment,
+    )
+
+    draft = deployment()
+    draft.image_name = None
+    draft.backend_version = "0.31.0"
+    draft.roles[0].backend_parameters = parameters
+    definition = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={
+                "0.31.0": {
+                    "image_name": "example/engine:0.31.0",
+                    source: (
+                        f"vllm serve {options}" if source == "entrypoint" else options
+                    ),
+                }
+            }
+        ),
+    )
+    resolution = resolve_pd_deployment(draft, {"nvidia"}, {"vLLM": definition}, {})
+    if error is None:
+        assert resolution.plan is not None, resolution.reasons
+        return
+    assert not resolution_can_commit(resolution)
+    assert any(
+        reason.role == "prefill" and error in reason.message
+        for candidate in resolution.candidates
+        for reason in candidate.reasons
+    ), resolution
+
+
+def test_epd_encoder_default_preserves_tensor_parallelism_from_entrypoint():
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.server.pd.mode_resolver import _default_encoder_parallelism
+
+    resolved = PDResolvedRole(
+        command_source='image_entrypoint',
+        entrypoint=['vllm', 'serve', '--tensor_parallel_size=2'],
+    )
+
+    _default_encoder_parallelism(deployment(), RoleSpec(name='encoder'), resolved)
+
+    assert resolved.backend_parameters == []
+
+
 def test_catalog_has_published_pd_recipes_and_preserves_flat_modes():
     raw = yaml.safe_load(files('gpustack.assets').joinpath('pd-modes.yaml').read_text())
     catalog = parse_pd_mode_catalog(raw)

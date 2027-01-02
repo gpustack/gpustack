@@ -1859,3 +1859,95 @@ async def test_sglang_pd_create_uses_own_command_when_catalog_is_unavailable(
     with pytest.raises(BadRequestException) as error:
         await models.validate_model_in(MagicMock(), model, backend_families={})
     assert "--enable-dp-attention" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_pd_model_validation_rejects_top_level_gpu_selector_and_preserves_legacy(
+    monkeypatch,
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.models import DisaggregationSpec, GPUSelector, RoleSpec
+
+    monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors", AsyncMock(return_value=set())
+    )
+    monkeypatch.setattr(models, "validate_gpu_ids", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        models,
+        "_validate_sglang_smg_policy",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        models,
+        "_sglang_validation_template",
+        AsyncMock(return_value=None),
+    )
+
+    new_pd = ModelCreate(
+        **_payload(["llm"]),
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=["worker-1:cuda:0"], gpus_per_replica=1),
+        disaggregation={"mode": "vllm-nixl"},
+        roles=[{"name": "prefill"}, {"name": "decode"}, {"name": "router"}],
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), new_pd, backend_families={})
+    assert "PD deployments do not support top-level gpu_selector" in error.value.message
+
+    compatible, messages = await evaluator.evaluate_model_input(
+        MagicMock(), new_pd, backend_families={}
+    )
+    assert compatible is False
+    assert any(
+        "PD deployments do not support top-level gpu_selector" in msg
+        for msg in messages
+    )
+
+    stored = Model(
+        id=1,
+        name="legacy-pd",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=1,
+        gpu_selector=GPUSelector(gpu_ids=["worker-1:cuda:0"], gpus_per_replica=1),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode"),
+            RoleSpec(name="router"),
+        ],
+    )
+
+    # Sparse stop / env update and explicit clear on a legacy PD row succeed.
+    for patch in (
+        {"replicas": 0},
+        {"env": {"FOO": "bar"}},
+        {"gpu_selector": None},
+    ):
+        incoming = ModelUpdate.model_validate(
+            {
+                "name": stored.name,
+                "source": stored.source,
+                "local_path": stored.local_path,
+                **patch,
+            }
+        )
+        await models.validate_model_in(
+            MagicMock(), incoming, stored=stored, backend_families={}
+        )
+
+    # Mutating the legacy top-level gpu_selector on PUT is rejected.
+    changed = ModelUpdate.model_validate(
+        {
+            "name": stored.name,
+            "source": stored.source,
+            "local_path": stored.local_path,
+            "gpu_selector": {"gpu_ids": ["worker-1:cuda:1"], "gpus_per_replica": 1},
+        }
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(
+            MagicMock(), changed, stored=stored, backend_families={}
+        )
+    assert "PD deployments do not support top-level gpu_selector" in error.value.message

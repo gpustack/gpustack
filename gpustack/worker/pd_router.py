@@ -22,6 +22,7 @@ import logging
 import shlex
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Dict,
     List,
     Mapping,
@@ -46,6 +47,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     is_parameter_key,
 )
+from gpustack.utils.context_length import vllm_placement_arguments
 
 from gpustack.schemas.pd_modes import (
     PDMode,
@@ -202,6 +204,8 @@ def static_hybrid_router_variables(
     model: "ModelBase",
     instances: Sequence["ModelInstance"],
     group_id: Optional[str],
+    *,
+    resolve_vllm_launch: Optional[Callable[["ModelBase", str], "ModelBase"]] = None,
 ) -> Dict[str, int]:
     """Derive the common Engine scope required by a static Mooncake router.
 
@@ -209,6 +213,7 @@ def static_hybrid_router_variables(
         model: The original deployment specification, before role projection.
         instances: Current deployment instances, including their allocated tasks.
         group_id: The Router's communication group.
+        resolve_vllm_launch: Resolves version launch inputs for an engine role.
 
     Returns:
         Transient rendering variables for a managed Hybrid Mooncake Router.
@@ -259,6 +264,8 @@ def static_hybrid_router_variables(
             sizes.add(1)
         else:
             effective = role_effective_model(model, instance.role)
+            if resolve_vllm_launch is not None:
+                effective = resolve_vllm_launch(effective, instance.role)
             sizes.add(_internal_api_dp_size(effective, instance))
     if len(sizes) != 1:
         raise ValueError(
@@ -270,23 +277,32 @@ def static_hybrid_router_variables(
 
 def _internal_api_dp_size(model, instance) -> int:
     """An Internal API addresses the full DP group, including remote Engines."""
-    parameters = model.backend_parameters
+    parameters = vllm_placement_arguments(model, role=instance.role)
     names = ["data-parallel-size", "dp"]
-    raw = find_last_parameter(parameters, names)
+    raw = find_last_parameter(parameters, names, tokenized=True)
     if raw is not None:
-        value = find_last_int_parameter(parameters, names)
+        value = find_last_int_parameter(parameters, names, tokenized=True)
         if value is not None and value > 0:
             return value
         raise ValueError("Cannot determine the Internal API data parallel size.")
     from gpustack.utils.vllm_topology import (
+        model_executor_backend,
         parse_user_parallelism,
         validate_multinode_topology,
     )
 
     servers = instance.distributed_servers
-    members = [instance] + list(servers.subordinate_workers or [] if servers else [])
+    subordinates = list(servers.subordinate_workers or []) if servers else []
+    if not subordinates:
+        return 1
+    executor = servers.vllm_executor_backend or model_executor_backend(
+        model, role=instance.role
+    )
+    if executor != "mp":
+        return 1
+    members = [instance, *subordinates]
     counts = [len(member.gpu_indexes or []) for member in members]
-    parallelism = parse_user_parallelism(parameters, last_wins=True)
+    parallelism = parse_user_parallelism(parameters, last_wins=True, tokenized=True)
     return validate_multinode_topology(counts, parallelism).dp
 
 

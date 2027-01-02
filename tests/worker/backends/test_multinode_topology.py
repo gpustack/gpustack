@@ -599,6 +599,44 @@ def test_omni_template_and_local_replica_option_preserve_auto_tp():
     assert _argument_value(argv, "--tensor-parallel-size") == "2"
 
 
+@pytest.mark.parametrize("topology", ["pd", "epd"])
+@pytest.mark.parametrize("source", ["entrypoint", "command"])
+@pytest.mark.parametrize(
+    "flag,dimension",
+    [
+        ("--tp", "tp"),
+        ("--pp", "pp"),
+        ("--data_parallel_size", "dp"),
+        ("--pcp", "pcp"),
+    ],
+)
+def test_pd_command_uses_the_allocated_parallelism(topology, source, flag, dimension):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+
+    server = _vllm_server(None, 1)
+    server._model.disaggregation = DisaggregationSpec(
+        mode="vllm-nixl", topology=topology
+    )
+    server._model_instance.role = "prefill"
+    server._model_instance.distributed_servers = None
+    server._model_instance.gpu_indexes = [0, 1]
+    server._pd_injection = lambda: None
+    entrypoint = ["vllm", "serve"]
+    if source == "entrypoint":
+        entrypoint.append(f"{flag}=2")
+    else:
+        server._model.run_command = f"{{{{model_path}}}} {flag}=2"
+
+    args, injected = server._build_command_args(40000, False, entrypoint=entrypoint)
+
+    parallelism = parse_user_parallelism(
+        [*entrypoint, *args], last_wins=True, tokenized=True
+    )
+    assert parallelism == MultinodeUserParallelism(**{dimension: 2})
+    assert "--tensor-parallel-size" not in injected
+
+
 @pytest.mark.parametrize("reserved", [None, (40004, 1), (40005, 10), (40004, 10)])
 def test_command_cannot_enable_dp_without_its_reserved_ports(reserved):
     from gpustack.schemas.models import PortBand

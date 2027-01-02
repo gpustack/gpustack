@@ -1,6 +1,6 @@
 """Resolve submitted PD fields without changing sparse-update semantics."""
 
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from gpustack.schemas.models import (
     Model,
@@ -8,7 +8,32 @@ from gpustack.schemas.models import (
     role_effective_model,
 )
 from gpustack.schemas.principals import _platform_principal_id
+from gpustack.schemas.pd_mode_resolution import PDResolvedRole
 from gpustack.validation.scheduler import preserve_validation_preferences
+
+OWNER_SCOPE_UNSET = object()
+
+
+def pd_catalog_owner(
+    model: ModelSpecBase, owner: Any, *, stored: Optional[Model] = None
+) -> Optional[int]:
+    """Resolve catalog scope while preserving an explicit Platform-only owner."""
+    if stored is not None:
+        return stored.owner_principal_id
+    if owner is OWNER_SCOPE_UNSET:
+        return getattr(model, "owner_principal_id", None)
+    return owner
+
+
+def saved_pd_role(pd_plan, name: str) -> Optional[PDResolvedRole]:
+    """Read one resolved role from a confirmed plan or a stored revision."""
+    roles = (
+        pd_plan.get("roles")
+        if isinstance(pd_plan, Mapping)
+        else getattr(pd_plan, "roles", None)
+    )
+    resolved = (roles or {}).get(name)
+    return PDResolvedRole.model_validate(resolved) if resolved is not None else None
 
 
 def model_field(model: ModelSpecBase, stored: Optional[Model], name: str) -> Any:

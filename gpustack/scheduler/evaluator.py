@@ -30,13 +30,12 @@ from aiolimiter import AsyncLimiter
 from gpustack.utils.inference_backend import (
     ScopedBackendFamilies,
     backend_family_from_definition,
+    extract_definition_launch_config as _extract_definition_launch_config,
     load_backend_definition,
     load_model_backend_families,
+    vllm_auto_image_version,
 )
-from gpustack.schemas.inference_backend import (
-    BackendSourceEnum,
-    is_built_in_backend,
-)
+from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.exceptions import HTTPException
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.config.config import Config
@@ -130,7 +129,6 @@ from gpustack.scheduler.group_capacity import (
 from gpustack.scheduler.group_schedule import (
     cache_instances_in,
     gather_request,
-    stand_in,
 )
 from gpustack.scheduler.group_solver import (
     GroupPlacement,
@@ -229,6 +227,7 @@ def _mark_external_metadata_failed(model: Optional[ModelSpecBase] = None) -> Non
 
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 evaluate_cache = TTLCache(
     maxsize=envs.MODEL_EVALUATION_CACHE_MAX_SIZE, ttl=envs.MODEL_EVALUATION_CACHE_TTL
@@ -1321,9 +1320,13 @@ async def _resolve_placed_launch_extra_args(
     effective: ModelSpecBase,
     role_name: Optional[str],
     candidate: ModelInstanceScheduleCandidate,
+    *,
+    owner_principal_id: Any = _UNSET,
 ) -> Optional[List[str]]:
     """Render entrypoint and run_command args ahead of user backend_parameters."""
-    template = await _load_launch_template(session, effective, role_name=role_name)
+    template = await vllm_launch_template(
+        session, effective, role_name=role_name, owner_principal_id=owner_principal_id
+    )
     extra_args, resolvable = _render_launch_command(template, effective, candidate)
     return extra_args if resolvable and extra_args else None
 
@@ -1421,7 +1424,11 @@ async def _check_placed_vllm_local_kv_cache(
     ] = []
     for effective, role_name, placed_candidate, placed_workers in checks:
         extra_arguments = await _resolve_placed_launch_extra_args(
-            session, effective, role_name, placed_candidate
+            session,
+            effective,
+            role_name,
+            placed_candidate,
+            owner_principal_id=model.owner_principal_id,
         )
         for placed_worker in placed_workers:
             validation = EngineValidation.for_model(effective)
@@ -1767,6 +1774,7 @@ async def evaluate_group(
         model_instances,
         cache_instances,
         session=session,
+        owner_principal_id=model.owner_principal_id,
         port_snapshots=(
             await port_budget.worker_port_snapshots(
                 workers, retiring_by_worker=retiring_by_worker
@@ -1844,16 +1852,7 @@ async def evaluate_group(
                 role, [summarize_candidate_resource_claim(c) for c in candidates]
             )
         )
-        already.extend(
-            stand_in(
-                c,
-                role_effective_model(group_model, role),
-                backend_family=get_backend_family(
-                    group_model, backend_families, find_role(group_model, role)
-                ),
-            )
-            for c in candidates
-        )
+        already.extend(capacity.stand_in(role, candidate) for candidate in candidates)
 
     if check_ports:
         error = capacity.check_port_layout(
@@ -3298,9 +3297,6 @@ def _runtime_placeholder_passthrough(
     return passthrough
 
 
-_UNSET = object()
-
-
 @dataclass(frozen=True)
 class _ResolvedLaunchTemplate:
     entrypoint_args: List[str]
@@ -3312,6 +3308,7 @@ class _ResolvedLaunchTemplate:
     resolvable: bool = True
     resolved_version: Optional[str] = None
     version_image: Optional[str] = None
+    auto_image_version: Optional[str] = None
 
     def sglang_view(self, model: ModelSpecBase) -> Tuple[ModelSpecBase, List[str]]:
         """Bind the selected image and routing dimensions only on a launch copy."""
@@ -3371,90 +3368,6 @@ async def ordinary_replica_launch(
     return OrdinaryReplicaLaunch(family, plan if plan.ranks > 1 else None)
 
 
-def _extract_definition_launch_config(
-    definition: Any,
-    backend_name: str,
-    version: Optional[str],
-    family_backend: bool,
-    image_name: Optional[str] = None,
-    *,
-    use_worker_entrypoint: bool = False,
-) -> Tuple[List[str], Optional[str], Dict[str, Any], Optional[str]]:
-    """Extract ``(entrypoint_args, run_command, backend_env, resolved_custom_version)``."""
-    version_config = None
-    resolved_version = version
-    try:
-        version_config, resolved_version = definition.get_version_config(version)
-    except Exception as exc:
-        logger.debug(
-            "Falling back to raw version_configs for backend %s version %s: %s",
-            backend_name,
-            version,
-            exc,
-        )
-        if getattr(definition, "version_configs", None) and version:
-            version_config = definition.version_configs.root.get(version)
-
-    entrypoint_args: List[str] = []
-    get_entrypoint = getattr(definition, "get_container_entrypoint", None)
-    if callable(get_entrypoint):
-        entrypoint_args = list(get_entrypoint(resolved_version) or [])
-    # The Worker uses its own entrypoint if the version lookup returns
-    # none. A raw catalog default may describe a different GPU layout.
-    sglang = (
-        backend_name == BackendEnum.SGLANG
-        or getattr(definition, "backend_family", None) == BackendEnum.SGLANG
-    )
-    if not entrypoint_args and not (
-        (sglang or use_worker_entrypoint) and callable(get_entrypoint)
-    ):
-        raw_entrypoint = (
-            getattr(version_config, "entrypoint", None) if version_config else None
-        ) or getattr(definition, "default_entrypoint", None)
-        entrypoint_args = split_command_arguments(raw_entrypoint)
-
-    backend_env: Dict[str, Any] = {}
-    get_env = getattr(definition, "get_backend_env", None)
-    if callable(get_env):
-        # A removed pin can still select the latest image and entrypoint.
-        # The Worker renders the command with backend defaults in that case.
-        env_version = resolved_version if version_config is not None else None
-        try:
-            backend_env = dict(get_env(env_version) or {})
-        except Exception as exc:
-            logger.warning(
-                "Failed to load backend env for %s (%s): %s",
-                backend_name,
-                f"version {env_version}" if env_version else "backend defaults",
-                exc,
-            )
-            backend_env = {}
-
-    run_command: Optional[str] = None
-    is_custom_version = bool(
-        version_config
-        and (
-            version_config.built_in_frameworks is None
-            or family_backend
-            or getattr(definition, "backend_source", None)
-            == BackendSourceEnum.COMMUNITY
-        )
-    )
-    if (
-        version or family_backend or (resolved_version and not image_name)
-    ) and is_custom_version:
-        run_command = version_config.run_command
-    if not run_command and family_backend:
-        run_command = getattr(definition, "default_run_command", None)
-
-    resolved_custom_version = (
-        resolved_version
-        if (not version and not image_name and resolved_version and is_custom_version)
-        else None
-    )
-    return entrypoint_args, run_command, backend_env, resolved_custom_version
-
-
 async def vllm_version_placement_model(
     session: Optional[AsyncSession],
     model: ModelSpecBase,
@@ -3462,53 +3375,84 @@ async def vllm_version_placement_model(
     role: Optional[str] = None,
     *,
     cached_catalog: bool = False,
+    owner_principal_id: Any = _UNSET,
+    definition: Any = _UNSET,
 ) -> ModelSpecBase:
-    """Project ordinary vLLM commands and check managed rank sizes before placement."""
+    """Project the launch inputs used to size a vLLM instance or PD member."""
     from gpustack.utils.vllm_topology import (
         manual_dp_enabled,
         validate_managed_lb_command,
+        validate_pd_lb_command,
         vllm_lb_mode,
     )
 
-    if (
-        family != BackendEnum.VLLM
-        or role is not None
-        or model.roles
-        or model.disaggregation
-        or getattr(model, "_frozen_pd_mode", None)
-        or is_omni_model(model, backend_family=BackendEnum.VLLM)
+    if family != BackendEnum.VLLM or is_omni_model(model, backend_family=family):
+        return model
+    if role is None and (
+        model.roles or model.disaggregation or getattr(model, "_frozen_pd_mode", None)
     ):
         return model
+    if role_takes_no_accelerator(model, role):
+        return model
 
-    spec = model
-    # Only image resolution replaces an empty version with the catalog default.
-    if model.backend_version == "" and not model.image_name:
-        spec = model.model_copy(update={"backend_version": None})
-    # Model commands and explicit images can still use a catalog entrypoint.
-    template = await _load_launch_template(
-        session, spec, cached_catalog=cached_catalog, use_worker_entrypoint=True
+    template = await vllm_launch_template(
+        session,
+        model,
+        role_name=role,
+        cached_catalog=cached_catalog,
+        owner_principal_id=owner_principal_id,
+        definition=definition,
     )
     if not template.resolvable:
         raise VLLMBackendUnavailable(
             "Could not resolve the vLLM backend version command. Please retry."
         )
-    if not template.run_command and not any(
-        arg.startswith("-") for arg in template.entrypoint_args
+    if (
+        role is None
+        and not template.run_command
+        and not any(arg.startswith("-") for arg in template.entrypoint_args)
     ):
         return model
 
-    placement = model.model_copy(update={"run_command": template.run_command})
+    updates = {"run_command": template.run_command}
+    if template.auto_image_version:
+        updates["backend_version"] = template.auto_image_version
+    placement = model.model_copy(update=updates)
     placement._vllm_entrypoint_args = template.entrypoint_args
     placement._vllm_command_env = template.render_env
-    if (
-        not manual_dp_enabled(model.env)
-        and vllm_lb_mode(model.backend_parameters) != "internal"
-    ):
+    if manual_dp_enabled(model.env):
+        return placement
+    if role is not None and model.disaggregation:
+        validate_pd_lb_command(
+            vllm_placement_arguments(placement), template.backend_parameters
+        )
+    elif vllm_lb_mode(model.backend_parameters) != "internal":
         validate_managed_lb_command(
             vllm_placement_arguments(placement), template.backend_parameters
         )
         return model
     return placement
+
+
+async def vllm_launch_template(
+    session: Optional[AsyncSession],
+    spec: ModelSpecBase,
+    role_name: Optional[str] = None,
+    *,
+    owner_principal_id: Any = _UNSET,
+    cached_catalog: bool = False,
+    definition: Any = _UNSET,
+) -> _ResolvedLaunchTemplate:
+    """Resolve launch inputs with the Worker's vLLM entrypoint rules."""
+    return await _engine_launch_template(
+        session,
+        spec,
+        role_name,
+        owner_principal_id=owner_principal_id,
+        cached_catalog=cached_catalog,
+        use_worker_entrypoint=True,
+        definition=definition,
+    )
 
 
 async def sglang_launch_template(
@@ -3519,10 +3463,27 @@ async def sglang_launch_template(
     owner_principal_id: Any = _UNSET,
 ) -> _ResolvedLaunchTemplate:
     """Use the saved role inputs or resolve the same version as the Worker."""
+    return await _engine_launch_template(
+        session, spec, role_name, owner_principal_id=owner_principal_id
+    )
+
+
+async def _engine_launch_template(
+    session: Optional[AsyncSession],
+    spec: ModelSpecBase,
+    role_name: Optional[str],
+    *,
+    owner_principal_id: Any,
+    cached_catalog: bool = False,
+    use_worker_entrypoint: bool = False,
+    definition: Any = _UNSET,
+) -> _ResolvedLaunchTemplate:
     if is_frozen_pd_role(spec, role_name):
         env = dict(spec.env or {})
         return _ResolvedLaunchTemplate(
-            entrypoint_args=getattr(spec, "_frozen_pd_entrypoints", {}).get(role_name)
+            entrypoint_args=(getattr(spec, "_frozen_pd_entrypoints", None) or {}).get(
+                role_name
+            )
             or [],
             run_command=spec.run_command,
             render_env=env,
@@ -3534,7 +3495,13 @@ async def sglang_launch_template(
     if spec.backend_version == "" and not spec.image_name:
         spec = spec.model_copy(update={"backend_version": None})
     return await _load_launch_template(
-        session, spec, role_name=role_name, owner_principal_id=owner_principal_id
+        session,
+        spec,
+        role_name=role_name,
+        owner_principal_id=owner_principal_id,
+        cached_catalog=cached_catalog,
+        use_worker_entrypoint=use_worker_entrypoint,
+        definition=definition,
     )
 
 
@@ -3555,6 +3522,7 @@ async def _load_launch_template(
     if backend_name == BackendEnum.SGLANG and version == "" and not spec.image_name:
         version = None
     version_image = None
+    auto_image_version = None
     run_command = getattr(spec, "run_command", None)
     entrypoint_args: List[str] = []
     backend_env: Dict[str, Any] = {}
@@ -3597,6 +3565,8 @@ async def _load_launch_template(
             )
 
     if definition is not _UNSET and definition is not None:
+        if use_worker_entrypoint and role_name is not None:
+            auto_image_version = vllm_auto_image_version(spec, definition)
         if (
             not getattr(spec, "image_name", None)
             and hasattr(definition, "get_image_name")
@@ -3629,6 +3599,7 @@ async def _load_launch_template(
         resolvable=True,
         resolved_version=resolved_version,
         version_image=version_image,
+        auto_image_version=auto_image_version,
     )
 
 
@@ -3736,11 +3707,10 @@ async def _collect_role_context_length_entries(
             continue
         effective = role_effective_model(group_model, role.name)
         role_family = get_backend_family(group_model, backend_families, role)
-        load_template = (
-            sglang_launch_template
-            if role_family == BackendEnum.SGLANG
-            else _load_launch_template
-        )
+        load_template = {
+            BackendEnum.SGLANG: sglang_launch_template,
+            BackendEnum.VLLM: vllm_launch_template,
+        }.get(role_family, _load_launch_template)
         template = await load_template(
             session,
             effective,

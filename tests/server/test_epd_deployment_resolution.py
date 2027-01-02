@@ -651,7 +651,7 @@ def test_epd_does_not_inject_encoder_tp_when_the_operator_chooses_resources(
 
     draft = _draft()
     if from_selector:
-        draft.gpu_selector = GPUSelector(
+        draft.roles[0].gpu_selector = GPUSelector(
             gpu_ids=["worker-1:cuda:0", "worker-1:cuda:1"],
             gpus_per_replica=2,
         )
@@ -662,6 +662,35 @@ def test_epd_does_not_inject_encoder_tp_when_the_operator_chooses_resources(
     )
     assert result.status == "satisfied", result.reasons
     assert not result.plan.roles["encoder"].backend_parameters
+
+
+def test_epd_rejects_new_top_level_gpu_selector_and_keeps_legacy_stored_compatibility(
+    epd_catalog,
+):
+    from gpustack.schemas.models import GPUSelector
+
+    selector = GPUSelector(
+        gpu_ids=["worker-1:cuda:0", "worker-1:cuda:1"],
+        gpus_per_replica=2,
+    )
+    draft = _draft()
+    draft.gpu_selector = selector
+
+    rejected = pd_mode_resolver.resolve_pd_deployment(
+        draft, {"nvidia"}, {}, {"vLLM": [_runner()]}
+    )
+    assert rejected.status == "mismatch"
+    assert any(
+        reason.code == "invalid_roles" and "top-level gpu_selector" in reason.message
+        for reason in rejected.reasons
+    )
+
+    stored = draft.model_copy(deep=True)
+    legacy = pd_mode_resolver.resolve_pd_deployment(
+        draft, {"nvidia"}, {}, {"vLLM": [_runner()]}, stored=stored
+    )
+    assert legacy.status == "satisfied", legacy.reasons
+    assert not legacy.plan.roles["encoder"].backend_parameters
 
 
 def test_epd_encoder_short_parallelism_flags_preempt_the_single_gpu_default(

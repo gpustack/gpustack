@@ -310,6 +310,103 @@ def test_custom_mode_injects_nothing():
     )
 
 
+@pytest.mark.parametrize('running_role', ['prefill', 'decode'])
+@pytest.mark.parametrize('independent', [False, True])
+@pytest.mark.parametrize('frozen', [False, True])
+def test_mixed_pd_connector_uses_each_roles_engine_family(
+    monkeypatch, running_role, independent, frozen
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.schemas.pd_modes import PDMode, PDModeRole
+
+    version = '0.31.0-mixed'
+    vllm_backend = 'tenant-vllm' if independent else 'vLLM'
+    sglang_backend = 'tenant-sglang' if independent else 'SGLang'
+    command = '{{model_path}} --tensor_parallel_size=3'
+    entrypoint = ['vllm', 'serve', '--dp=2']
+    definitions = {
+        'prefill': InferenceBackend.model_validate(
+            {
+                'backend_name': vllm_backend,
+                'backend_family': 'vLLM' if independent else None,
+                'version_configs': {
+                    version: {
+                        'entrypoint': ' '.join(entrypoint),
+                        'run_command': command,
+                    }
+                },
+            }
+        ),
+        'decode': InferenceBackend(
+            backend_name=sglang_backend,
+            backend_family='SGLang' if independent else None,
+        ),
+    }
+    model = _model(
+        mode=PDModeEnum.CUSTOM,
+        roles=[
+            RoleSpec(name='prefill', backend=vllm_backend, backend_version=version),
+            RoleSpec(
+                name='decode',
+                backend=sglang_backend,
+                backend_parameters=['--tp-size=5', '--dp-size=3'],
+            ),
+        ],
+    )
+    mode = PDMode(
+        name='custom',
+        roles={
+            role: PDModeRole(
+                env={
+                    'PREFILL_LAYOUT': (
+                        '{{roles.prefill.tensor_parallel_size}}:'
+                        '{{roles.prefill.data_parallel_size}}'
+                    ),
+                    'DECODE_LAYOUT': (
+                        '{{roles.decode.tensor_parallel_size}}:'
+                        '{{roles.decode.data_parallel_size}}'
+                    ),
+                }
+            )
+            for role in ('prefill', 'decode')
+        },
+    )
+    monkeypatch.setattr('gpustack.worker.pd_injection.get_pd_mode', lambda _: mode)
+
+    if frozen:
+        model.roles[0].run_command = command
+        model._frozen_pd_entrypoints = {'prefill': entrypoint, 'decode': []}
+        if independent:
+            model._frozen_pd_engine_roles = {
+                role: PDResolvedRole(
+                    backend=definition.backend_name,
+                    backend_family=definition.backend_family,
+                    command_source='backend_version',
+                )
+                for role, definition in definitions.items()
+            }
+        definitions['prefill'].version_configs.root.clear()
+
+    server = _backend(model, _instance(running_role, gpu_indexes=[0, 1]))
+    server._pd_template_variables = lambda: {}
+    server.inference_backend = definitions[running_role]
+    peer = definitions['decode' if running_role == 'prefill' else 'prefill']
+    server._engine_inference_backend = Mock(return_value=peer)
+
+    assert server._pd_injection().env == {
+        'PREFILL_LAYOUT': '3:2',
+        'DECODE_LAYOUT': '5:3',
+    }
+    if frozen:
+        server._engine_inference_backend.assert_not_called()
+    elif independent or running_role == 'decode':
+        assert (
+            server._engine_inference_backend.call_args.args[0].backend
+            == peer.backend_name
+        )
+
+
 def test_an_unallocated_port_band_stops_the_launch(caplog):
     """The renderer still leaves the placeholder rather than blanking it — a
     blank port is a plausible-looking wrong value — but the launch no longer
@@ -483,6 +580,125 @@ def test_ascend_mooncake_carries_both_sides_parallelism_and_a_lease_env():
     # minutes with no Prometheus counter to notice an expiry.
     assert injection.env["VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT"] == "60"
     assert injection.env["HCCL_SOCKET_IFNAME"] == "eth0"
+
+
+@pytest.mark.parametrize('frozen', [False, True])
+@pytest.mark.parametrize(
+    'prefill_flags,dp',
+    [('--pipeline_parallel_size=2', 1), ('--data_parallel_size=2', 2), ('--pcp=2', 1)],
+)
+def test_ascend_connector_uses_each_roles_effective_launch(frozen, prefill_flags, dp):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    prefill_command = f'{{{{model_path}}}} {prefill_flags}'
+    decode_entrypoint = ['vllm', 'serve', '--data_parallel_size=4', '--tp=8']
+    decode_command = '{{model_path}} -dp 2 --tensor_parallel_size=4'
+    definition = InferenceBackend.model_validate(
+        {
+            'backend_name': 'vLLM',
+            'version_configs': {
+                '0.31.0-prefill': {'run_command': prefill_command},
+                '0.31.0-decode': {
+                    'entrypoint': ' '.join(decode_entrypoint),
+                    'run_command': decode_command,
+                },
+            },
+        }
+    )
+    model = _model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend='vLLM',
+        roles=[
+            RoleSpec(name='prefill', backend_version='0.31.0-prefill'),
+            RoleSpec(
+                name='decode',
+                backend_version='0.31.0-decode',
+                backend_parameters=['--tp=3'],
+            ),
+        ],
+    )
+    if frozen:
+        model._frozen_pd_mode = get_pd_mode('vllm-ascend-mooncake')
+        model._frozen_pd_entrypoints = {'decode': decode_entrypoint}
+        model.roles[0].run_command = prefill_command
+        model.roles[1].run_command = decode_command
+        definition.version_configs.root.clear()
+
+    instance = _instance(
+        named_ports={'kv_port': PortBand(base=41100, count=2)}, gpu_indexes=[0, 1]
+    )
+    server = _backend(model, instance, server_class=VLLMServer)
+    server.inference_backend = definition
+    server._engine_inference_backend = Mock(return_value=definition)
+    server._pd_template_variables = lambda: {'net_device': 'eth0'}
+
+    extras = _connector(server._pd_injection())['kv_connector_extra_config']
+    assert extras['prefill'] == {'tp_size': 1, 'dp_size': dp}
+    assert extras['decode'] == {'tp_size': 3, 'dp_size': 2}
+    assert server._engine_inference_backend.call_count == (0 if frozen else 1)
+
+
+@pytest.mark.parametrize('source', ['entrypoint', 'command'])
+@pytest.mark.parametrize(
+    'flag,dp',
+    [('--data_parallel_size', 2), ('--tp', 1), ('--pp', 1), ('--pcp', 1)],
+)
+def test_nixl_dp_ports_cover_every_publisher_and_side_channel(source, flag, dp):
+    from gpustack.scheduler.port_budget import member_port_demand
+    from gpustack.schemas.pd_modes import PDPortSpec
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.utils.model_ports import model_port_requests
+
+    model = _model()
+    mode = get_pd_mode('vllm-nixl').model_copy(deep=True)
+    prefill = mode.role('prefill')
+    prefill.ports.extend(
+        PDPortSpec(name=name, count='{{data_parallel_size}}', inject_to='args')
+        for name in ('kv_events', 'kv_events_replay')
+    )
+    prefill.args.extend(
+        [
+            '--kv-events-config',
+            '{"endpoint":"tcp://*:{{ports.kv_events}}",'
+            '"replay_endpoint":"tcp://*:{{ports.kv_events_replay}}",'
+            '"topic":"{{kv_event_topic}}"}',
+        ]
+    )
+    model._frozen_pd_mode = mode
+    if source == 'entrypoint':
+        model._frozen_pd_entrypoints = {'prefill': ['vllm', 'serve', f'{flag}=2']}
+    else:
+        model.roles[0].run_command = f'{{{{model_path}}}} {flag} 2'
+    projected = role_effective_model(model, 'prefill')
+
+    requests = model_port_requests(projected, 'prefill', [2])
+    assert requests == [
+        ('kv_side_channel', dp, None),
+        ('kv_events', dp, None),
+        ('kv_events_replay', dp, None),
+        ('_api', 1, None),
+    ]
+    assert member_port_demand(projected, 'prefill', 2) == dp * 3 + 1
+
+    ports = {
+        name: PortBand(base=41000 + 2 * index, count=count)
+        for index, (name, count, _) in enumerate(requests)
+        if name != '_api'
+    }
+    instance = _instance(named_ports=ports, gpu_indexes=[0, 1])
+    injection = render_pd_injection(model, instance, _variables())
+    assert injection.env['VLLM_NIXL_SIDE_CHANNEL_PORT'] == '41000'
+    assert injection.variables['ports.kv_side_channel.count'] == dp
+    event_config = json.loads(
+        injection.args[injection.args.index('--kv-events-config') + 1]
+    )
+    assert event_config == {
+        'endpoint': 'tcp://*:41002',
+        'replay_endpoint': 'tcp://*:41004',
+        'topic': 'gpustack-1-r0-dp0',
+    }
 
 
 def test_nixl_lease_is_not_injected_as_an_env_var():
@@ -1869,6 +2085,7 @@ def test_nixl_band_covers_the_dp_world_in_worker_argv(
     monkeypatch, parameters, executor
 ):
     from gpustack.scheduler.port_budget import member_port_demand
+    from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.models import BackendEnum, DistributedServers
     from gpustack.utils.command import find_last_int_parameter, find_last_parameter
     from gpustack.utils.model_ports import model_port_requests
@@ -1897,6 +2114,9 @@ def test_nixl_band_covers_the_dp_world_in_worker_argv(
     backend._resolve_image = lambda **_: ('vendor/vllm:0.17.0', model.backend_version)
     monkeypatch.setattr('gpustack.utils.network.is_port_available', lambda *_: True)
     manager = ServeManager.__new__(ServeManager)
+    manager._get_engine_backend = Mock(
+        return_value=InferenceBackend(backend_name='vendor-vllm', backend_family='vLLM')
+    )
     taken = set()
     manager._select_ports(
         instance, backend._model, BackendEnum.VLLM, taken, '40000-40031'

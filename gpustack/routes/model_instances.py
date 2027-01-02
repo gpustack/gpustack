@@ -179,6 +179,11 @@ async def _is_vllm_ray_subordinate(session, model_instance: ModelInstance) -> bo
         or get_model_instance_workloads(model_instance) is not None
     ):
         return False
+    executor = getattr(
+        model_instance.distributed_servers, 'vllm_executor_backend', None
+    )
+    if executor is not None:
+        return executor == 'ray'
     model = model_instance.model
     if model is None:
         return backend == BackendEnum.VLLM
@@ -188,7 +193,10 @@ async def _is_vllm_ray_subordinate(session, model_instance: ModelInstance) -> bo
     family = await resolve_backend_family_name(
         session, backend, model.owner_principal_id, cached=False
     )
-    return family == BackendEnum.VLLM and model_executor_backend(effective) == 'ray'
+    return (
+        family == BackendEnum.VLLM
+        and model_executor_backend(effective, role=role) == 'ray'
+    )
 
 
 def _default_display_name(
@@ -1918,6 +1926,8 @@ async def create_model_instance(
                 is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
                 or model_instance_in.distributed_servers.recovery_backend is not None
+                or model_instance_in.distributed_servers.vllm_executor_backend
+                is not None
             )
         )
     ):
@@ -3005,6 +3015,7 @@ def _preserve_managed_fields(
         and (
             instance.distributed_servers.group_recovery is not None
             or instance.distributed_servers.sglang_routing_plan is not None
+            or instance.distributed_servers.vllm_executor_backend is not None
         )
     ):
         update.distributed_servers = instance.distributed_servers.model_copy(deep=True)
@@ -3013,6 +3024,7 @@ def _preserve_managed_fields(
             ("group_recovery", "Recovery policy"),
             ("recovery_backend", "Recovery backend"),
             ("sglang_routing_plan", "SGLang routing plan"),
+            ("vllm_executor_backend", "vLLM executor"),
         ):
             stored_value = getattr(instance.distributed_servers, field, None)
             reported = getattr(update.distributed_servers, field)

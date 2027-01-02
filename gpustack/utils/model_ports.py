@@ -116,6 +116,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.pd_modes import PDPortScopeEnum
 from gpustack.utils.command import find_last_parameter
+from gpustack.utils.context_length import vllm_placement_arguments
 from gpustack.utils.sglang_port_layout import sglang_port_layout
 from gpustack.utils.vllm_topology import (
     VLLM_MP_CONNECTING_PORT_COUNT,
@@ -177,7 +178,9 @@ def connector_port_requests(
                 "a registry shared by the members of one role, which does not exist "
                 "yet; allocating one per instance would give each member a different base."
             )
-        count = member_band_width(spec, model, allocation, backend_family=family)
+        count = member_band_width(
+            spec, model, allocation, backend_family=family, role=role
+        )
         if count is None:
             why = (
                 "has no accelerators assigned to size it from"
@@ -212,11 +215,14 @@ def model_port_requests(
     from this allocation order.
     """
     backend = require_backend_family(get_backend(model), backend_family, role=role)
-    parameters = (
-        normalize_vllm_parameters(model.backend_parameters)
-        if backend == BackendEnum.VLLM
-        else model.backend_parameters
-    )
+    parameters = model.backend_parameters
+    if backend == BackendEnum.VLLM:
+        parameters = (
+            vllm_placement_arguments(model, role=role)
+            if role in ('encoder', 'prefill', 'decode')
+            and getattr(model, 'disaggregation', None) is not None
+            else normalize_vllm_parameters(parameters)
+        )
     if managed is None:
         managed = not (
             backend == BackendEnum.VLLM
@@ -266,7 +272,7 @@ def model_port_requests(
     if len(allocation) > 1:
         connecting = 1
         if backend == BackendEnum.VLLM:
-            if model_executor_backend(model) == "mp":
+            if model_executor_backend(model, role=role) == "mp":
                 topology = validate_multinode_topology(
                     allocation,
                     parse_user_parallelism(parameters, last_wins=True, tokenized=True),

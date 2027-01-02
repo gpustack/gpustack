@@ -17,16 +17,24 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelSpecBase,
     ModelUpdate,
+    get_backend,
     get_backend_family,
-    role_effective_model,
+    role_takes_no_accelerator,
     find_role,
 )
+from gpustack.schemas.pd_mode_resolution import PDResolvedRole
 from gpustack.schemas.workers import Worker
 from gpustack.server.cluster_load import (
     resolve_worker_statuses,
     session_dialect_name,
 )
-from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.pd.common import (
+    OWNER_SCOPE_UNSET,
+    effective_model_spec,
+    pd_catalog_owner,
+    saved_pd_role,
+    validation_role_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +46,8 @@ async def validate_gather_layer(
     backend_families: Optional[Mapping[str, str]] = None,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
+    pd_plan=None,
 ) -> None:
     """Refuse a `gather.layer` this cluster has no rung for.
 
@@ -59,6 +69,7 @@ async def validate_gather_layer(
     refusal, not a wrong one.
     """
     model_in = effective_model_spec(model_in, stored)
+    owner_principal_id = pd_catalog_owner(model_in, owner_principal_id, stored=stored)
     gather = getattr(model_in, "gather", None)
     layer = getattr(gather, "layer", None)
     if not layer:
@@ -73,7 +84,12 @@ async def validate_gather_layer(
 
     if layer == NODE_LAYER:
         await _refuse_a_floor_no_member_can_meet(
-            session, model_in, cluster_id, backend_families=backend_families
+            session,
+            model_in,
+            cluster_id,
+            backend_families=backend_families,
+            owner_principal_id=owner_principal_id,
+            pd_plan=pd_plan,
         )
         return
 
@@ -105,6 +121,8 @@ async def _refuse_a_floor_no_member_can_meet(
     cluster_id: Optional[int],
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
+    pd_plan=None,
 ) -> None:
     """Refuse «all members on one machine» when a member cannot fit on one.
 
@@ -133,7 +151,12 @@ async def _refuse_a_floor_no_member_can_meet(
         return
 
     spanning, widest = await roles_that_must_span(
-        session, model_in, cluster_id, backend_families=backend_families
+        session,
+        model_in,
+        cluster_id,
+        backend_families=backend_families,
+        owner_principal_id=owner_principal_id,
+        pd_plan=pd_plan,
     )
     if spanning:
         requirements = ", ".join(
@@ -156,6 +179,9 @@ async def roles_that_must_span(
     cluster_id: Optional[int] = None,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    backend_definitions: Optional[Mapping[str, Any]] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
+    pd_plan=None,
 ) -> Tuple[List[Tuple[str, int]], int]:
     """Which roles cannot fit one machine, and how wide the widest machine is.
 
@@ -178,14 +204,20 @@ async def roles_that_must_span(
 
     # Widths first: a deployment that never stated one cannot span anything,
     # and asking the cluster about it would be a query for nothing.
-    widths = [
-        (
+    owner_principal_id = pd_catalog_owner(model_in, owner_principal_id)
+    widths = []
+    for spec in getattr(model_in, "roles", None) or []:
+        width = await _role_gpu_width(
+            session,
+            model_in,
             spec.name,
-            _role_gpu_width(model_in, spec.name, backend_families=backend_families),
+            backend_families=backend_families,
+            backend_definitions=backend_definitions,
+            owner_principal_id=owner_principal_id,
+            pd_plan=pd_plan,
         )
-        for spec in getattr(model_in, "roles", None) or []
-    ]
-    widths = [(name, width) for name, width in widths if width]
+        if width:
+            widths.append((spec.name, width))
     if not widths:
         return [], 0
 
@@ -284,20 +316,32 @@ def _worker_gpu_capacity(worker: Worker, wanted: Optional[Set[str]]) -> int:
     )
 
 
-def _role_gpu_width(
-    model_in, role_name: str, *, backend_families: Optional[Mapping[str, str]] = None
+async def _role_gpu_width(
+    session: Optional[AsyncSession],
+    model_in: ModelSpecBase,
+    role_name: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_definitions: Optional[Mapping[str, Any]] = None,
+    owner_principal_id: Optional[int] = None,
+    pd_plan=None,
 ) -> Optional[int]:
-    """How many GPUs one member of this role wants, or None if not stated.
-
-    Asked of the selectors rather than re-derived: they already turn a mixed
-    bag of `--tensor-parallel-size` / `--tp-size` / `--pipeline-parallel-size`
-    / data parallelism into a world size, per engine, and a second reading of
-    those flags here is a second answer to one question.
-    """
+    """Ask the engine selector how many GPUs fit the role's launch inputs."""
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+    from gpustack.scheduler.metadata_errors import VLLMBackendUnavailable
     from gpustack.scheduler.scheduler import model_gpus_per_replica
 
+    if role_takes_no_accelerator(model_in, role_name):
+        return None
     try:
-        projected = role_effective_model(model_in, role_name)
+        projected = validation_role_model(model_in, role_name)
+        resolved = saved_pd_role(pd_plan, role_name)
+        if resolved is not None:
+            backend = resolved.backend_family or resolved.backend
+        else:
+            backend = get_backend_family(
+                model_in, backend_families, find_role(model_in, role_name)
+            )
     except Exception:
         logger.debug(
             "Could not project model configuration for role '%s'",
@@ -305,15 +349,65 @@ def _role_gpu_width(
             exc_info=True,
         )
         return None
-    backend = get_backend_family(
-        model_in, backend_families, find_role(model_in, role_name)
-    )
     if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return None
     try:
+        if resolved is not None:
+            projected = _frozen_role_width_model(projected, backend, resolved)
+        elif backend == BackendEnum.VLLM:
+            role_backend = get_backend(projected)
+            lookup_kwargs: dict[str, Any] = {
+                "owner_principal_id": owner_principal_id,
+            }
+            if backend_definitions and role_backend in backend_definitions:
+                lookup_kwargs["definition"] = backend_definitions[role_backend]
+            try:
+                projected = await vllm_version_placement_model(
+                    session,
+                    projected,
+                    backend,
+                    role_name,
+                    **lookup_kwargs,
+                )
+            except VLLMBackendUnavailable:
+                logger.debug(
+                    "Falling back to submitted launch inputs for role '%s'",
+                    role_name,
+                    exc_info=True,
+                )
         return model_gpus_per_replica(projected, backend_family=backend)
     except Exception:
         logger.debug(
             "Could not resolve GPU width for role '%s'", role_name, exc_info=True
         )
         return None
+
+
+def _frozen_role_width_model(
+    model: ModelSpecBase, family: str, role: PDResolvedRole
+) -> ModelSpecBase:
+    """Overlay the saved launch onto the submitted placement and scaling inputs."""
+    from gpustack.utils.command import sglang_run_command_args
+    from gpustack.validation.pd.effective import role_parameter_rows
+
+    parameters = role.backend_parameters
+    if family == BackendEnum.SGLANG:
+        parameters = [
+            *(role.entrypoint or []),
+            *sglang_run_command_args(role.run_command, role.env),
+            *parameters,
+        ]
+    projected = model.model_copy(
+        update={
+            "backend": role.backend,
+            "backend_version": role.backend_version,
+            "image_name": role.pull_reference,
+            "run_command": role.run_command,
+            "backend_parameters": role_parameter_rows(parameters),
+            "env": role.env,
+        }
+    )
+    if family == BackendEnum.VLLM:
+        projected._vllm_entrypoint_args = role.entrypoint or []
+        projected._vllm_command_env = role.env
+    return projected

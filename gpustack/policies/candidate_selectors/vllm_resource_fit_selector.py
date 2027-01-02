@@ -452,6 +452,15 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self.find_multi_worker_multi_gpu_candidates,
         ]
 
+        managed = (
+            not manual_dp_enabled(self._model.env)
+            and vllm_lb_mode(self._model.backend_parameters) != "internal"
+        )
+        pd_executor = (
+            model_executor_backend(self._model)
+            if self._model.disaggregation and not managed
+            else None
+        )
         for candidate_func in candidate_functions:
             if self.should_skip_candidate_func(candidate_func):
                 continue
@@ -461,17 +470,13 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             )
 
             candidates = candidate_func(workers)
-            if not manual_dp_enabled(self._model.env) and vllm_lb_mode(
-                self._model.backend_parameters
-            ) in (
-                "external",
-                "multi_port_external",
-                "hybrid",
-            ):
+            if managed:
                 candidates = self._validate_managed_candidates(candidates)
             if candidate_func != self.find_multi_worker_multi_gpu_candidates:
                 candidates = [c for c in candidates if self._fits_parallelism(c)]
             for candidate in candidates:
+                if candidate.subordinate_workers:
+                    candidate.vllm_executor_backend = pd_executor
                 self._finalize_candidate_ram(candidate)
                 self._attach_validation(candidate)
                 candidate.estimated_vram_claim = self._vram_claim
@@ -1323,6 +1328,10 @@ def _instance_uses_ray(
     instance: ModelInstance, families_by_owner: ScopedBackendFamilies
 ) -> bool:
     """Resolve the executor of a stored or planned distributed instance."""
+    servers = getattr(instance, "distributed_servers", None)
+    if executor := getattr(servers, "vllm_executor_backend", None):
+        return executor == "ray"
+
     model = getattr(instance, "model", None)
     role = getattr(instance, "role", None)
     families = families_by_owner.get(getattr(model, "owner_principal_id", None))
@@ -1354,7 +1363,8 @@ def _instance_uses_ray(
     )
     return (
         family == BackendEnum.VLLM
-        and model_executor_backend(role_effective_model(model, role)) == "ray"
+        and model_executor_backend(role_effective_model(model, role), role=role)
+        == "ray"
     )
 
 
