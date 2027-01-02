@@ -304,6 +304,42 @@ exit_if_overtaken() {
   fi
 }
 
+# An earlier bootstrap can still be waiting on its migration hook. Let that
+# Helm run finish and remove its temporary RBAC before checking ownership or
+# treating a pending release as interrupted.
+wait_for_previous_bootstrap() {
+  local previous last=""
+  while :; do
+    exit_if_overtaken
+    # The chart requires Kubernetes 1.30+, where Jobs set the prefixed label.
+    # Avoid listing every worker Pod on each poll.
+    if ! previous=$(
+      kubectl get pods --namespace "${NAMESPACE}" \
+        --selector batch.kubernetes.io/job-name \
+        --field-selector=status.phase=Running -o json |
+        jq -r --arg prefix "${BOOTSTRAP_CONFIGMAP}-" --arg current "${BOOTSTRAP_CONFIGMAP}-${RENDERED_AT}" '
+          .items[]
+          | select(any(.status.containerStatuses[]?; .name == "install" and .state.running != null))
+          | .metadata.ownerReferences[]?
+          | select(.kind == "Job" and .controller == true)
+          | .name
+          | select(startswith($prefix) and . != $current)
+          | select(ltrimstr($prefix) | test("^[0-9]{20}$"))'
+    ); then
+      # A failed list cannot tell us whether it is safe to start Helm.
+      log "WARNING: failed to check for running bootstrap pods; retrying"
+    elif [[ -z "${previous}" ]]; then
+      return 0
+    elif [[ "${previous}" != "${last}" ]]; then
+      log "waiting for previous bootstrap Job(s) to exit: ${previous//$'\n'/ }"
+      last="${previous}"
+    fi
+    sleep 5
+  done
+}
+
+wait_for_previous_bootstrap
+
 # The chart records the configuration it was installed from, as part of the
 # release. When it already matches what this Job was created for, and the
 # release is in a state that says the install finished, there is nothing to do.
@@ -351,7 +387,9 @@ if [[ "${release_status}" == "deployed" && "${recorded_revision}" == "${DESIRED_
 fi
 log "installing revision ${DESIRED_REVISION} (release is ${release_status:-absent} at ${recorded_revision:-none})"
 
-# What this install would create, from the same chart and values it will use.
+# Only release objects are subject to --take-ownership. A hook left behind
+# by an interrupted install has no release owner and Helm recreates it
+# according to its hook deletion policy.
 # Everything below reasons about this set rather than a hardcoded inventory, so
 # a chart that starts or stops rendering an object needs no change here.
 # Fetched once, and checked against the digest the manifest was rendered with:
@@ -383,7 +421,9 @@ if [[ "${fetched_digest}" != "${CHART_DIGEST}" ]]; then
 fi
 cp "${VALUES_FILE}" "${values}"
 
-# What this install would create, from the same chart and values it will use.
+# Only release objects are subject to --take-ownership. A hook left behind
+# by an interrupted install has no release owner and Helm recreates it
+# according to its hook deletion policy.
 # Everything below reasons about this set rather than a hardcoded inventory, so
 # a chart that starts or stops rendering an object needs no change here.
 # `--dry-run=server`, so `lookup` resolves against this cluster rather than to
@@ -397,7 +437,7 @@ log "rendering the chart"
 helm template "${RELEASE}" "${chart}" \
   --namespace "${NAMESPACE}" \
   --values "${values}" \
-  --dry-run=server >"${rendered}"
+  --no-hooks --dry-run=server >"${rendered}"
 
 # Pre-flight, before anything is created or deleted: an object we are about to
 # claim that already belongs to a *different* Helm release is a sibling

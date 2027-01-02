@@ -8,6 +8,7 @@ answer reaches both the Job and the release.
 """
 
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -267,6 +268,121 @@ class TestOwnership:
             / "bootstrap.sh"
         ).read_text()
         assert "clusterrolebinding/${BINDING}" not in script
+
+
+class TestBootstrapWait:
+    def test_wait_precedes_release_status_and_ownership_checks(self):
+        wait = SCRIPT.index("\nwait_for_previous_bootstrap\n")
+        assert wait < SCRIPT.index("helm status ")
+        render = SCRIPT.index("helm template ")
+        assert wait < render
+        # Hook RBAC from an interrupted install has no release ownership.
+        # Helm recreates it at hook time, so it must not enter the preflight.
+        assert "--no-hooks" in SCRIPT[render : SCRIPT.index('>"${rendered}"', render)]
+
+    @staticmethod
+    def _run(scenario):
+        bash = shutil.which("bash")
+        if bash is None or shutil.which("jq") is None:
+            pytest.skip("bash and jq are required")
+
+        def pod(job, state):
+            return {
+                "metadata": {
+                    "ownerReferences": [
+                        {"name": job, "kind": "Job", "controller": True}
+                    ]
+                },
+                "status": {"containerStatuses": [{"name": "install", "state": state}]},
+            }
+
+        previous = named(objects(), "Job")
+        current = objects()
+        running = {"running": {}}
+        others = [
+            pod(named(current, "Job"), running),
+            pod(f"{BOOTSTRAP_NAME}-custom", running),
+            pod(bootstrap._job_name(bootstrap._rendering_stamp()), {"terminated": {}}),
+        ]
+        # Exercise both shipped helpers, including the stamp check on each poll.
+        start = SCRIPT.index("exit_if_overtaken() {")
+        end = SCRIPT.index("\nwait_for_previous_bootstrap\n", start)
+        commands = r"""
+set -euo pipefail
+waits=0
+log() { echo "$*"; }
+sleep() {
+  echo "sleep $1"
+  (( waits += 1 ))
+  (( waits <= 3 )) || exit 1
+}
+kubectl() {
+  case "$1 $2" in
+    "get configmap/$BOOTSTRAP_CONFIGMAP")
+      if [[ "$scenario" == overtaken && $waits -gt 0 ]]; then
+        echo "$new_stamp"
+      else
+        echo "$RENDERED_AT"
+      fi ;;
+    "get pods")
+      echo "$*" >&2
+      if [[ "$scenario" == transient && $waits -eq 0 ]]; then
+        return 1
+      elif (( waits < 2 )); then
+        echo "$busy"
+      else
+        echo "$idle"
+      fi ;;
+    *) exit 1 ;;
+  esac
+}
+"""
+        result = subprocess.run(
+            [bash, "-s"],
+            input=commands
+            + SCRIPT[start:end]
+            + "\nwait_for_previous_bootstrap\necho ready\n",
+            env={
+                **os.environ,
+                **job_env(current),
+                "scenario": scenario,
+                "new_stamp": bootstrap._rendering_stamp(),
+                "busy": json.dumps({"items": [pod(previous, running), *others]}),
+                "idle": json.dumps({"items": others}),
+            },
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        assert "--selector batch.kubernetes.io/job-name" in result.stderr
+        assert "--field-selector=status.phase=Running" in result.stderr
+        return result.stdout.splitlines(), previous
+
+    def test_waits_only_for_another_running_installer(self):
+        lines, previous = self._run("running")
+        assert lines == [
+            f"waiting for previous bootstrap Job(s) to exit: {previous}",
+            "sleep 5",
+            "sleep 5",
+            "ready",
+        ]
+
+    def test_failed_pod_listing_retries_before_proceeding(self):
+        lines, previous = self._run("transient")
+        assert "retrying" in lines[0]
+        assert lines[1:] == [
+            "sleep 5",
+            f"waiting for previous bootstrap Job(s) to exit: {previous}",
+            "sleep 5",
+            "ready",
+        ]
+
+    def test_newer_manifest_ends_the_wait_without_installing(self):
+        lines, _ = self._run("overtaken")
+        assert lines.count("sleep 5") == 1
+        assert "a later manifest" in lines[-1]
+        assert "ready" not in lines
 
 
 class TestUnrenderedWorkerCleanup:
