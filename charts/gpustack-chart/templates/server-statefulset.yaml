@@ -149,7 +149,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           envFrom:
-            {{- if .Values.worker.enabled }}
+            {{- if or .Values.worker.enabled .Values.registrationToken .Values.registrationTokenSecretName }}
             - secretRef:
                 name: {{ include "gpustack.registrationTokenSecretName" . }}
                 optional: false

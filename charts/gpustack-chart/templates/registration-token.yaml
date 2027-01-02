@@ -3,7 +3,7 @@ Skipped entirely when `registrationTokenSecretName` names an existing Secret:
 that Secret belongs to whoever created it, and the `required` below must not
 demand a token this release is not going to store.
 */}}
-{{ if and .Values.worker.enabled (not .Values.registrationTokenSecretName) -}}
+{{ if and (or .Values.worker.enabled (and .Values.server.enabled .Values.registrationToken)) (not .Values.registrationTokenSecretName) -}}
 {{- $token := "" -}}
 {{- if not .Values.server.enabled -}}
   {{/*
@@ -15,6 +15,11 @@ demand a token this release is not going to store.
   {{- $token = required "registrationToken is required when server.enabled is false: the token is issued by the server the workers register with." .Values.registrationToken -}}
 {{- else -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace (include "gpustack.registrationTokenSecretName" .) -}}
+  {{- /*
+    The stored token wins over the value: the server adopts a token only when it
+    first creates its default cluster, so replacing the Secret afterwards would
+    hand workers a token the server rejects.
+  */ -}}
   {{- if $secret -}}
     {{- $token = index $secret.data "GPUSTACK_TOKEN" | b64dec -}}
   {{- else if .Values.registrationToken -}}

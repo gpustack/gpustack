@@ -6,6 +6,8 @@
 debug: null
 # registrationToken is used to authenticate workers with the server.
 # If null, a random 32-character token is generated on first install and reused on upgrades.
+# When the server is part of this release, the value takes effect only while the
+# registration token Secret does not exist yet; changing it later has no effect.
 registrationToken: null
 # Name of an existing Secret carrying `GPUSTACK_TOKEN`. When set, the chart
 # references it and creates nothing — `registrationToken` above is then unused
