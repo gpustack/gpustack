@@ -162,7 +162,9 @@ class Config(WorkerConfig, BaseSettings):
                     Format: redis://host[:port][/db]. No credentials
                     (they would be materialized in the gateway CR) and
                     no TLS (rediss://): the LB plugin's redis client
-                    has no TLS knob.
+                    has no TLS knob. A bare Kubernetes Service name
+                    resolves in the gateway namespace; use a fully
+                    qualified DNS name when Redis is elsewhere.
         disable_worker: (Deprecated) Disable embedded worker.
         enable_worker: Enable embedded worker.
         bootstrap_password: Password for the bootstrap admin user.

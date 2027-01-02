@@ -260,22 +260,28 @@ def _redis_registry_from_config(
 ) -> Optional[McpBridgeRegistry]:
     """The redis registry to register for ``--redis-url``, or None.
 
-    Gated on the same validation the plugin config path applies
-    (_redis_config_from_url): a credentialed or TLS url publishes
-    neither the redis block nor the registry, so the two writers never
-    disagree about whether the url is usable. None also covers an unset
-    url, which the caller reads as "prune any registry left behind"."""
+    Built from the same validated parse the plugin config path uses
+    (_parse_redis_url): a credentialed or TLS url publishes neither the
+    redis block nor the registry, so the two writers never disagree about
+    whether the url is usable. None also covers an unset url, which the
+    caller reads as "prune any registry left behind"."""
     from gpustack.routes.plugins.lb.gateway import (
-        _redis_config_from_url,
         redis_registry_from_url,
+        warn_bare_redis_host_namespace,
     )
 
     redis_url = getattr(cfg, "redis_url", None)
     if not redis_url:
         return None
-    if _redis_config_from_url(redis_url, namespace=gateway_namespace) is None:
+    registry = redis_registry_from_url(redis_url, namespace=gateway_namespace)
+    if registry is None:
         return None
-    return redis_registry_from_url(redis_url, namespace=gateway_namespace)
+    warn_bare_redis_host_namespace(
+        redis_url,
+        gateway_namespace=gateway_namespace,
+        server_namespace=getattr(cfg, "namespace", None),
+    )
+    return registry
 
 
 async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
