@@ -53,7 +53,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-启动前，将 `GPUSTACK_GRAFANA_URL` 设置为浏览器可访问的 Grafana URL，而不是 `grafana` 这类仅容器内可访问的主机名。
+启动前，将 `GPUSTACK_GRAFANA_URL` 设置为浏览器可访问的 Grafana URL，而不是 `grafana` 这类仅容器内可访问的主机名。Compose 文件默认将 `GPUSTACK_PROMETHEUS_URL` 指向 Compose 网络内的 `http://prometheus:9090`，以便 GPUStack 原生监控图表直接查询指标。
 
 启动外部 Prometheus/Grafana（这会禁用内置环境）：
 
@@ -93,8 +93,8 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
    ```
 2. **将 GPUStack 仪表盘导入 Grafana**\
    使用 `docker-compose/grafana/grafana_dashboards/` 目录中提供的仪表盘作为起点。
-3. **将 GPUStack 指向你的 Grafana**\
-   将 `GPUSTACK_GRAFANA_URL` 设置为外部可访问的 Grafana URL，使仪表盘重定向正常工作。此 URL 必须可通过浏览器访问。
+3. **将 GPUStack 指向你的 Grafana 和 Prometheus**\
+   将 `GPUSTACK_GRAFANA_URL` 设置为浏览器可访问的 Grafana URL 以支持仪表盘重定向，并将 `GPUSTACK_PROMETHEUS_URL` 设置为 GPUStack Server 可访问的 Prometheus 基础 URL，以便原生监控图表查询指标。
 
 ## 访问指标 { #accessing-metrics }
 
@@ -276,7 +276,7 @@ logging:
 如果此前使用 Docker Compose 在 GPUStack 之外运行 Prometheus/Grafana：
 
 - **保留外部可观测性（建议用于保持连续性）**：\
-  继续运行现有 Prometheus/Grafana 容器。将 Prometheus 抓取目标更新为新的 GPUStack 指标端点，并将 `GPUSTACK_GRAFANA_URL` 设置为现有 Grafana。
+  继续运行现有 Prometheus/Grafana 容器。将 Prometheus 抓取目标更新为新的 GPUStack 指标端点，将 `GPUSTACK_GRAFANA_URL` 设置为浏览器可访问的 Grafana URL，并将 `GPUSTACK_PROMETHEUS_URL` 设置为 GPUStack Server 可访问的 Prometheus 基础 URL。
 
 - **切换到内置可观测性**：\
   停止旧 Prometheus/Grafana 容器，然后使用最新的 `docker-compose.server.yaml`（仅 GPUStack）。内置 Grafana/Prometheus 会接管。旧 Prometheus 的历史指标不会迁移；如需保留访问，可以将旧环境以只读方式保留。

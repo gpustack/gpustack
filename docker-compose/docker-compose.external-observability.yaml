@@ -6,6 +6,7 @@ services:
     environment:
       - GPUSTACK_DISABLE_BUILTIN_OBSERVABILITY=true
       - GPUSTACK_GRAFANA_URL=${GPUSTACK_GRAFANA_URL:?set to browser-reachable Grafana URL}
+      - GPUSTACK_PROMETHEUS_URL=${GPUSTACK_PROMETHEUS_URL:-http://prometheus:9090}
     volumes:
       - gpustack-data:/var/lib/gpustack
     ports:

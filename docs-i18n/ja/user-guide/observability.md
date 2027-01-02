@@ -49,7 +49,7 @@ git clone -b "$LATEST_TAG" https://github.com/gpustack/gpustack.git
 cd gpustack/docker-compose
 ```
 
-起動前に、`GPUSTACK_GRAFANA_URL` をブラウザーからアクセスできる Grafana URL に設定します。`grafana` のようなコンテナ内だけで使えるホスト名ではありません。
+起動前に、`GPUSTACK_GRAFANA_URL` をブラウザーからアクセスできる Grafana URL に設定します。`grafana` のようなコンテナ内だけで使えるホスト名ではありません。Compose ファイルは既定で `GPUSTACK_PROMETHEUS_URL` を Compose ネットワーク上の `http://prometheus:9090` に設定し、GPUStack のネイティブ監視チャートが直接メトリクスを照会できるようにします。
 
 外部 Prometheus/Grafana を起動します（組み込みスタックは無効になります）。
 
@@ -89,8 +89,8 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
    ```
 2. **GPUStack ダッシュボードを Grafana にインポートする**  
    `docker-compose/grafana/grafana_dashboards/` ディレクトリのダッシュボードを出発点として使用します。
-3. **GPUStack の参照先を自分の Grafana に設定する**  
-   ダッシュボードへのリダイレクトが機能するように、`GPUSTACK_GRAFANA_URL` を外部からアクセスできる Grafana URL に設定します。ブラウザーからアクセスできる URL が必要です。
+3. **GPUStack の参照先を自分の Grafana と Prometheus に設定する**  
+   ダッシュボードへのリダイレクトが機能するように `GPUSTACK_GRAFANA_URL` をブラウザーからアクセスできる Grafana URL に設定し、ネイティブ監視チャートがメトリクスを照会できるように `GPUSTACK_PROMETHEUS_URL` を GPUStack Server から到達可能な Prometheus のベース URL に設定します。
 
 ## メトリクスへのアクセス { #accessing-metrics }
 
@@ -272,7 +272,7 @@ CLI フラグは環境変数よりも優先され、環境変数は YAML より�
 以前、Docker Compose で GPUStack とともに Prometheus/Grafana を実行していた場合：
 
 - **外部の可観測性基盤を維持する（継続性を重視する場合に推奨）**：  
-  既存の Prometheus/Grafana コンテナを実行したままにします。Prometheus の収集ターゲットを新しい GPUStack メトリクスエンドポイントに更新し、`GPUSTACK_GRAFANA_URL` を既存の Grafana に設定します。
+  既存の Prometheus/Grafana コンテナを実行したままにします。Prometheus の収集ターゲットを新しい GPUStack メトリクスエンドポイントに更新し、`GPUSTACK_GRAFANA_URL` をブラウザーから到達可能な Grafana URL に、`GPUSTACK_PROMETHEUS_URL` を GPUStack Server から到達可能な Prometheus のベース URL に設定します。
 
 - **組み込みの可観測性基盤に切り替える**：  
   古い Prometheus/Grafana コンテナを停止し、最新の `docker-compose.server.yaml`（GPUStack のみ）を使用します。組み込みの Grafana/Prometheus が引き継ぎます。古いスタックを読み取り専用で保持しない限り、古い Prometheus の過去のメトリクスは移行されません。
