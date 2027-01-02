@@ -1567,6 +1567,64 @@ def distributed_selector(config, monkeypatch):
     return build
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse_workers', [False, True])
+@pytest.mark.parametrize(
+    'gpu_ids, expected_workers',
+    [
+        (
+            [
+                'llm01-A100:cuda:0',
+                'llm01-A100:cuda:1',
+                'llm02-A100:cuda:0',
+                'llm02-A100:cuda:1',
+            ],
+            ['llm01-A100', 'llm02-A100'],
+        ),
+        (
+            [
+                'llm02-A100:cuda:0',
+                'llm02-A100:cuda:1',
+                'llm01-A100:cuda:0',
+                'llm01-A100:cuda:1',
+            ],
+            ['llm02-A100', 'llm01-A100'],
+        ),
+        (
+            ['llm03-A100:cuda:0', 'llm01-A100:cuda:0', 'llm02-A100:cuda:0'],
+            ['llm03-A100', 'llm01-A100', 'llm02-A100'],
+        ),
+        # A worker with more selected GPUs still comes first.
+        (
+            ['llm01-A100:cuda:0', 'llm02-A100:cuda:0', 'llm02-A100:cuda:1'],
+            ['llm02-A100', 'llm01-A100'],
+        ),
+    ],
+)
+async def test_manual_multi_worker_placement_follows_gpu_selection_order(
+    distributed_selector, reverse_workers, gpu_ids, expected_workers
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+    if reverse_workers:
+        workers.reverse()
+    model = make_model(
+        len(gpu_ids),
+        gpu_ids,
+        backend_parameters=[f'--pipeline-parallel-size={len(gpu_ids)}'],
+    )
+
+    [candidate] = await distributed_selector(model, []).select_candidates(workers)
+
+    assert [
+        candidate.worker.name,
+        *(worker.worker_name for worker in candidate.subordinate_workers),
+    ] == expected_workers
+
+
 def _distributed_instance(model, primary, follower, *, managed=False):
     instance = new_model_instance(2, 'existing', model.id, worker_id=primary)
     instance.model = model

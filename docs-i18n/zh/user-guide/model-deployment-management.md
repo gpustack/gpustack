@@ -349,6 +349,8 @@ Binpack：优先考虑集群资源的整体利用率，减少 Worker/GPU 上的�
 
   从列表中选择一个或多个 GPU。资源允许时，模型实例会尝试部署到所选 GPU。
 
+  当非 GGUF 模型的一个副本跨多个 Worker 部署时，GPUStack 会根据各 Worker 的空闲资源和所选 GPU 数量确定主 Worker。如果条件相同，则最先选择的 Worker（即 `gpu_ids` 中最先列出的 Worker）为主 Worker。
+
 - **每副本 GPU 数**
 
 Auto：系统自动计算每个副本的 GPU 数量，默认使用 2 的幂，并以所选 GPU 数量为上限。

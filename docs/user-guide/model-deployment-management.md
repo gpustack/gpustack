@@ -345,6 +345,8 @@ This schedule type allows users to specify which GPU to deploy the model instanc
 
   Select one or more GPUs from the list. The model instance will attempt to deploy to the selected GPU if resources permit.
 
+  When a replica of a non-GGUF model spans multiple workers, GPUStack chooses the primary worker based on free resources and the number of GPUs selected on each worker. If workers are equal, the one selected first (listed first in `gpu_ids`) becomes the primary worker.
+
 - **GPUs per Replica**
 
 Auto: The system automatically calculates the GPU count per replica, using powers of two by default and capped by the selected GPUs.
