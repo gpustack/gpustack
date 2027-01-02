@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException as FastAPIHTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import aliased
@@ -10,6 +10,7 @@ from sqlmodel import select
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     ForbiddenException,
+    HTTPException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -413,31 +414,34 @@ async def update_user_activation(
 
 @router.delete("/{id}")
 async def delete_user(session: SessionDep, id: int):
-    user_service = UserService(session)
-    user = await user_service.get_by_id(id)
-    if not user:
+    user = await User.one_by_id(session, id)
+    if not user or user.deleted_at is not None or user.kind != PrincipalType.USER:
         raise NotFoundException(message="User not found")
 
-    if await is_only_admin_user(session, user):
-        raise ConflictException(message="Cannot delete the only admin user")
-
-    # After identity consolidation the user IS its own principal, so
-    # deleting the user row also tears down every resource owned by
-    # ``owner_principal_id == user.id`` via FK CASCADE. No separate
-    # principal row to clean up.
+    # Deleting the user row cascades through its owned personal resources, so
+    # admin safety, GPU Service blockers, and Kubernetes namespace cleanup run
+    # inside UserService.delete before removing the row.
     try:
-        await user_service.delete(user)
+        await UserService(session).delete(user, check_only_admin=True)
+    except (HTTPException, FastAPIHTTPException):
+        raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete user: {e}")
 
 
 async def is_only_admin_user(session: SessionDep, user: User) -> bool:
-    if not user.is_admin:
+    if not user.is_admin or not user.is_active:
         return False
     admin_count = await User.count_by_fields(
-        session, {"is_admin": True, "is_active": True}
+        session,
+        {
+            "kind": PrincipalType.USER,
+            "deleted_at": None,
+            "is_admin": True,
+            "is_active": True,
+        },
     )
-    return admin_count == 1
+    return admin_count <= 1
 
 
 me_router = APIRouter()
