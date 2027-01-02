@@ -687,4 +687,8 @@ def ext_auth_reconcile_spec_diff(
     # Always empty: the Higress controller overwrites _rules_ wholesale while
     # matchRules is non-empty, and _rules_ is where every route id now lives.
     current_spec.matchRules = None
+    # Also part of the static base, and enforced here because an open strategy
+    # lets unauthenticated requests through whenever the filter fails: a live CR
+    # changed after startup must not stay that way until the next restart.
+    current_spec.failStrategy = "FAIL_CLOSE"
     return current_spec

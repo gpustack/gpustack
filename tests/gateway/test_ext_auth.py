@@ -878,6 +878,7 @@ def test_a_deployment_with_no_skippable_routes_stops_rewriting_the_cr():
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
             "route_match_regexes": [r"^default/ai\-route\-route\-"],
         },
+        failStrategy="FAIL_CLOSE",
     )
 
     updated = ext_auth_reconcile_spec_diff(
@@ -1081,6 +1082,29 @@ def test_ext_auth_spec_fails_closed_and_upgrades_live_fail_strategy():
     assert merged.defaultConfig["local_auth"]["keys"] == {
         "ak": {"digest": _CONFIG_DIGEST, "user_id": 7}
     }
+
+
+def test_reconcile_closes_a_cr_that_was_opened_after_startup():
+    """With an open strategy a failing filter lets unauthenticated requests
+    through, so the running reconciler restores the closed one."""
+    registry = MagicMock()
+    registry.get_service_name.return_value = "gpustack.static"
+    registry.port = 80
+    live = ext_auth_spec(cfg=_cfg(), registry=registry).model_copy(
+        deep=True, update={"failStrategy": "FAIL_OPEN"}
+    )
+
+    updated = ext_auth_reconcile_spec_diff(
+        live,
+        keys={},
+        refs={},
+        public_route_ids=[],
+        authed_route_ids=[],
+        cfg=_cfg(),
+        registry=registry,
+    )
+
+    assert updated.failStrategy == "FAIL_CLOSE"
 
 
 # --- The ModelRoute event filter ------------------------------------------
