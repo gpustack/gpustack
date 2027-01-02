@@ -70,6 +70,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_allocated_cache import (
+    bind_allocation_session,
     get_worker_allocated,
     get_worker_model_allocated,
     get_workers_allocated,
@@ -105,17 +106,30 @@ def _device_vram(
     )
 
 
-async def _lookup_device_vram(device: GPUDevice) -> GPUVram:
+async def _lookup_device_vram(
+    device: GPUDevice,
+    *,
+    session: Optional[AsyncSession] = None,
+    worker: Optional[Worker] = None,
+) -> GPUVram:
     """Cache-backed VRAM accounting of one device (see
     server.worker_allocated_cache)."""
-    worker = await WorkerService().get_by_id(device.worker_id)
+    if worker is None:
+        if session is not None:
+            worker = await Worker.one_by_id(session, device.worker_id)
+            if worker is not None and worker.deleted_at is not None:
+                worker = None
+        else:
+            worker = await WorkerService().get_by_id(device.worker_id)
     # Only unified memory shares its capacity with host RAM claims.
     lookup = (
         get_worker_allocated
         if _has_unified_memory(worker)
         else get_worker_model_allocated
     )
-    return _device_vram(device, worker, await lookup(device.worker_id))
+    with bind_allocation_session(session):
+        allocated = await lookup(device.worker_id)
+    return _device_vram(device, worker, allocated)
 
 
 async def _load_devices_vram(
@@ -128,16 +142,24 @@ async def _load_devices_vram(
     workers = await _load_worker_capacity(session, worker_ids)
     # Only unified memory shares its capacity with host RAM claims.
     unified = {wid for wid, worker in workers.items() if _has_unified_memory(worker)}
-    allocations = await get_workers_model_allocated(worker_ids - unified)
-    if unified:
-        allocations.update(await get_workers_allocated(unified))
+    with bind_allocation_session(session):
+        allocations = await get_workers_model_allocated(worker_ids - unified)
+        if unified:
+            allocations.update(await get_workers_allocated(unified))
     usage = {
         worker_id: gpu_vram_usage(workers.get(worker_id), allocated)
         for worker_id, allocated in allocations.items()
     }
+    unknown = GPUVram(allocated=None, allocatable=None)
     return {
-        device.id: usage[device.worker_id].get((device.type or "", device.index))
-        or _device_vram(device, None, allocations[device.worker_id])
+        device.id: (
+            (
+                usage[device.worker_id].get((device.type or "", device.index))
+                or _device_vram(device, None, allocations[device.worker_id])
+            )
+            if device.worker_id in allocations
+            else unknown
+        )
         for device in devices
     }
 
@@ -1264,7 +1286,7 @@ async def update_gpu(
     invalidate_gpu_devices_list_cache()
     public_device = to_gpu_device_public(
         device,
-        await _lookup_device_vram(device),
+        await _lookup_device_vram(device, session=session, worker=worker),
         stored_configs,
     )
     await _publish_gpu_device_update(device)

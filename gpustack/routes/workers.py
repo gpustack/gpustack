@@ -139,10 +139,27 @@ def _strip_topology_from_worker_public(worker: Any) -> None:
         worker.status = worker.status.model_copy(update={'topology': None})
 
 
+_DEFAULT_ALLOCATED = Allocated(ram=0, vram={})
+
+
+def _mark_allocated_unavailable(worker: WorkerPublic) -> None:
+    """Leave allocated and allocatable fields None when allocations could not be read."""
+    status = worker.status
+    if status is None:
+        return
+    if status.memory is not None:
+        status.memory.allocated = None
+        status.memory.allocatable = None
+    for device in status.gpu_devices or []:
+        if device.memory is not None:
+            device.memory.allocated = None
+            device.memory.allocatable = None
+
+
 def to_worker_public(
     input: Worker,
     me: bool,
-    allocated: Optional[Allocated] = None,
+    allocated: Optional[Allocated] = _DEFAULT_ALLOCATED,
 ) -> WorkerPublic:
     data = input.model_dump()
     if me:
@@ -150,7 +167,10 @@ def to_worker_public(
 
     _strip_topology_from_status_dict(data.get('status'))
     public = WorkerPublic.model_validate(data)
-    _inject_allocated(public, allocated or Allocated(ram=0, vram={}))
+    if allocated is not None:
+        _inject_allocated(public, allocated)
+    else:
+        _mark_allocated_unavailable(public)
     return public
 
 
@@ -371,15 +391,13 @@ async def get_workers(
             per_page=params.perPage,
             order_by=_normalize_worker_order_by(params.order_by),
         )
-        me_id = user.worker.id if user.worker else None
-        allocations = await get_workers_allocated(
-            worker.id for worker in worker_list.items
-        )
-        public_list = [
-            to_worker_public(worker, me_id == worker.id, allocations[worker.id])
-            for worker in worker_list.items
-        ]
-        return WorkersPublic(items=public_list, pagination=worker_list.pagination)
+    me_id = user.worker.id if user.worker else None
+    allocations = await get_workers_allocated(worker.id for worker in worker_list.items)
+    public_list = [
+        to_worker_public(worker, me_id == worker.id, allocations.get(worker.id))
+        for worker in worker_list.items
+    ]
+    return WorkersPublic(items=public_list, pagination=worker_list.pagination)
 
 
 @router.get("/label-options", response_model=List[WorkerLabelOption])
