@@ -14,7 +14,7 @@ EXPECTED_TIMEOUT_UP_MS = {
     "apiserver": 300000,
     "controller": 300000,
     "pilot": 300000,
-    "postgres": 600000,
+    "postgres": 3600000,
 }
 
 _NOTIFY_RE = re.compile(
@@ -105,18 +105,7 @@ def _prepare_postgres_harness(tmp_path: Path, *, fail_reindex: bool):
     _write_exe("chown", "exit 0")
     _write_exe(
         "sed",
-        '# Portable -i shim for both GNU and BSD sed\n'
-        'if [ "$1" = "-i" ]; then\n'
-        '  shift\n'
-        '  expr="$1"; file="$2"\n'
-        '  python3 - "$expr" "$file" <<\'PY\'\n'
-        'import pathlib, sys\n'
-        'p = pathlib.Path(sys.argv[2])\n'
-        'p.write_text(p.read_text())\n'
-        'PY\n'
-        '  exit 0\n'
-        'fi\n'
-        'exec /usr/bin/sed "$@"',
+        'if [ "$1" = "-i" ]; then\n' '  exit 0\n' 'fi\n' 'exec /usr/bin/sed "$@"',
     )
     _write_exe(
         "initdb",
@@ -206,4 +195,4 @@ def test_postgres_run_generates_password_reindexes_and_execs_notifyoncheck(tmp_p
     assert "psql:REINDEX" in events
     assert "psql:REFRESH_COLLATION" in events
     assert "pg_ctl:stop" in events
-    assert any("s6-notifyoncheck:" in ev and "-n 130" in ev for ev in events)
+    assert any("s6-notifyoncheck:" in ev and "-n 720" in ev for ev in events)

@@ -65,7 +65,7 @@ fi
 TEMP_PG_STARTED=0
 cleanup_temp_postgres() {
     if [ "$TEMP_PG_STARTED" -eq 1 ]; then
-        gosu postgres pg_ctl -p "$EMBEDDED_DATABASE_PORT" -s -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
+        gosu postgres pg_ctl -s -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
     fi
 }
 trap cleanup_temp_postgres EXIT
@@ -82,31 +82,33 @@ fi
 PG_COLLATION_QUERY="SELECT datname, datcollversion AS recorded_version, pg_database_collation_actual_version(oid) AS actual_version FROM pg_database WHERE datcollversion IS NOT NULL;"
 gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -c "$PG_COLLATION_QUERY"
 PG_COLLATION_ROWS="$(gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -v ON_ERROR_STOP=1 -tAc "$PG_COLLATION_QUERY")"
-while IFS='|' read -r DBNAME RECORDED_VERSION ACTUAL_VERSION; do
-    if [ -z "$DBNAME" ]; then continue; fi
-    if [ "$RECORDED_VERSION" != "$ACTUAL_VERSION" ]; then
-        echo "[INFO]     Altering Postgres collation version for database '$DBNAME' from '$RECORDED_VERSION' to '$ACTUAL_VERSION'."
-        echo "[INFO]         - Reindexing all indexes for database '$DBNAME' (!!! THIS MAY TAKE A LONG TIME, DO NOT INTERRUPT !!!)."
-        if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "REINDEX DATABASE \"$DBNAME\";" >/dev/null; then
-            echo "[ERROR]     Failed to reindex database '$DBNAME'; keeping recorded collation version '$RECORDED_VERSION'." >&2
-            exit 1
+if [ -n "$PG_COLLATION_ROWS" ]; then
+    while IFS='|' read -r DBNAME RECORDED_VERSION ACTUAL_VERSION; do
+        if [ -z "$DBNAME" ]; then continue; fi
+        if [ "$RECORDED_VERSION" != "$ACTUAL_VERSION" ]; then
+            echo "[INFO]     Altering Postgres collation version for database '$DBNAME' from '$RECORDED_VERSION' to '$ACTUAL_VERSION'."
+            echo "[INFO]         - Reindexing all indexes for database '$DBNAME' (!!! THIS MAY TAKE A LONG TIME, DO NOT INTERRUPT !!!)."
+            if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "REINDEX DATABASE \"$DBNAME\";" >/dev/null; then
+                echo "[ERROR]     Failed to reindex database '$DBNAME'; keeping recorded collation version '$RECORDED_VERSION'." >&2
+                exit 1
+            fi
+            echo "[INFO]         - Updating recorded collation version for database '$DBNAME'."
+            if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "ALTER DATABASE \"$DBNAME\" REFRESH COLLATION VERSION;" >/dev/null; then
+                echo "[ERROR]     Failed to refresh recorded collation version for database '$DBNAME'." >&2
+                exit 1
+            fi
+            echo "[INFO]     Altered Postgres collation version for database '$DBNAME' to '$ACTUAL_VERSION'."
         fi
-        echo "[INFO]         - Updating recorded collation version for database '$DBNAME'."
-        if ! gosu postgres psql -p "$EMBEDDED_DATABASE_PORT" -d "$DBNAME" -v ON_ERROR_STOP=1 -tAc "ALTER DATABASE \"$DBNAME\" REFRESH COLLATION VERSION;" >/dev/null; then
-            echo "[ERROR]     Failed to refresh recorded collation version for database '$DBNAME'." >&2
-            exit 1
-        fi
-        echo "[INFO]     Altered Postgres collation version for database '$DBNAME' to '$ACTUAL_VERSION'."
-    fi
-done <<< "$PG_COLLATION_ROWS"
-gosu postgres pg_ctl -p "$EMBEDDED_DATABASE_PORT" -s -D "$PGDATA" -m fast -w stop > /dev/null
+    done <<< "$PG_COLLATION_ROWS"
+fi
+gosu postgres pg_ctl -s -D "$PGDATA" -m fast -w stop > /dev/null
 TEMP_PG_STARTED=0
 trap - EXIT
 
 # Start Postgres
 echo "[INFO] Starting Postgres."
 exec s6-notifyoncheck \
-     -d -w 5000 -n 130 -s 3000 \
+     -d -w 5000 -n 720 -s 3000 \
      -- \
      gosu postgres /usr/bin/postgres \
          -D "$PGDATA" \
