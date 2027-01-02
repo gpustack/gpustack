@@ -255,3 +255,77 @@ def test_conditional_delete_sends_the_expected_placement(status):
         '/model-instances/7',
         params={'worker_id': 1, 'worker_ip': '192.0.2.4', 'worker_ifname': ''},
     )
+
+
+@pytest.mark.parametrize(
+    'operation,payload,method',
+    [
+        (
+            'update',
+            ModelInstanceUpdate(
+                name='updated',
+                model_name='test',
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id='org/repo',
+            ),
+            'put',
+        ),
+        (
+            'report_workloads',
+            ModelInstanceMemberReport(restart_count=3, workloads=[]),
+            'put',
+        ),
+        (
+            'confirm_stop',
+            ModelInstanceStopReport(token=uuid4(), restart_count=3),
+            'post',
+        ),
+    ],
+)
+def test_write_responses_refresh_watch_cache_with_monotonic_guards(
+    instance, operation, payload, method
+):
+    from datetime import timedelta
+    from gpustack.schemas.models import ModelInstanceStateEnum
+
+    base_time = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    starting = instance.model_copy(
+        update={
+            'state': ModelInstanceStateEnum.STARTING,
+            'updated_at': base_time,
+        }
+    )
+    accepted = instance.model_copy(
+        update={
+            'state': ModelInstanceStateEnum.RUNNING,
+            'updated_at': base_time + timedelta(seconds=1),
+        }
+    )
+    newer_watch = instance.model_copy(
+        update={
+            'state': ModelInstanceStateEnum.ERROR,
+            'updated_at': base_time + timedelta(seconds=5),
+        }
+    )
+
+    transport = MagicMock()
+    send = getattr(transport.get_httpx_client.return_value, method)
+    send.return_value = httpx.Response(200, json=accepted.model_dump(mode='json'))
+
+    client = ModelInstanceClient(transport, enable_cache=True)
+    client._watch_started = True
+    client._cache = {instance.id: starting}
+
+    returned = getattr(client, operation)(instance.id, payload)
+    assert returned.state == ModelInstanceStateEnum.RUNNING
+    assert client.get_cached(instance.id).state == ModelInstanceStateEnum.RUNNING
+
+    # A newer snapshot already delivered by the watch stream is preserved.
+    client._cache = {instance.id: newer_watch}
+    getattr(client, operation)(instance.id, payload)
+    assert client.get_cached(instance.id).state == ModelInstanceStateEnum.ERROR
+
+    # An entry already removed from the watch cache is not resurrected.
+    client._cache = {}
+    getattr(client, operation)(instance.id, payload)
+    assert client.get_cached(instance.id) is None

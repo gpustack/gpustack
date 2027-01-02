@@ -135,7 +135,9 @@ class ModelInstanceClient(GeneratedModelInstanceClient):
             headers={"Content-Type": "application/json"},
         )
         raise_if_response_error(response)
-        return ModelInstancePublic.model_validate(response.json())
+        updated = ModelInstancePublic.model_validate(response.json())
+        self._remember_own_write(updated)
+        return updated
 
     def confirm_stop(
         self, id: int, report: ModelInstanceStopReport
@@ -146,4 +148,6 @@ class ModelInstanceClient(GeneratedModelInstanceClient):
             headers={"Content-Type": "application/json"},
         )
         raise_if_response_error(response)
-        return ModelInstancePublic.model_validate(response.json())
+        updated = ModelInstancePublic.model_validate(response.json())
+        self._remember_own_write(updated)
+        return updated
