@@ -626,8 +626,13 @@ RUN --mount=type=cache,target=/root/.cache \
         && git config --global --add safe.directory /workspace/gpustack \
         && UV_NO_DEV=1 make build
 
-    # Install GPUStack.
+    # Install GPUStack with the dependency versions in uv.lock. The wheel's own
+    # metadata only carries lower bounds, so installing it unconstrained would
+    # ship whatever is newest at build time instead of the versions CI tests.
+    uv export --frozen --no-dev --no-emit-project --no-hashes \
+        --output-file /tmp/constraints.txt >/dev/null
     uv pip install --no-build-isolation --extra-index-url https://download.pytorch.org/whl/cpu/ \
+        --constraint /tmp/constraints.txt \
         /workspace/gpustack/dist/*.whl
 
     # Download tools

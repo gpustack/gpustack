@@ -22,3 +22,24 @@ def test_the_image_excludes_mig_declarations_from_mirroring():
     ignored = match.group(1).split(";")
     assert "NVIDIA_MIG_CONFIG_DEVICES" in ignored
     assert "NVIDIA_MIG_MONITOR_DEVICES" in ignored
+
+
+def test_the_image_installs_the_locked_dependency_versions():
+    # The wheel declares lower bounds only, and "uv pip install" does not read
+    # uv.lock. Without the exported constraints the image gets the newest
+    # releases at build time, which CI has never run against.
+    content = DOCKERFILE.read_text(encoding="utf-8").replace("\\\n", " ")
+    commands = [line.split() for line in content.splitlines()]
+    exports = [c for c in commands if c[:2] == ["uv", "export"]]
+    installs = [
+        c
+        for c in commands
+        if c[:3] == ["uv", "pip", "install"] and "/workspace/gpustack/dist/*.whl" in c
+    ]
+
+    assert len(exports) == 1
+    assert len(installs) == 1
+    assert "--frozen" in exports[0]
+    exported = exports[0][exports[0].index("--output-file") + 1]
+    assert installs[0][installs[0].index("--constraint") + 1] == exported
+    assert commands.index(exports[0]) < commands.index(installs[0])
