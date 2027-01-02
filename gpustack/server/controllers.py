@@ -10878,15 +10878,20 @@ class ModelRouteController:
         async with async_session() as session:
             # sync targets will update model route record so make sure to do it before other operations
             updated = await self._sync_targets(session, event)
-            if not self._disable_gateway and not updated:
-                await sync_gateway(
-                    cfg=self._config,
-                    session=session,
-                    event=event,
-                    networking_api=self._networking_api,
-                    extensions_api=self._higress_extension_api,
-                    model_route=model_route,
-                    istio_networking_api=self._networking_istio_api,
-                    schedule_reconcile=self._schedule_route_reconcile,
-                )
-            await distribute_models_to_user(session, model_route, event)
+            try:
+                if not self._disable_gateway and not updated:
+                    await sync_gateway(
+                        cfg=self._config,
+                        session=session,
+                        event=event,
+                        networking_api=self._networking_api,
+                        extensions_api=self._higress_extension_api,
+                        model_route=model_route,
+                        istio_networking_api=self._networking_istio_api,
+                        schedule_reconcile=self._schedule_route_reconcile,
+                    )
+            finally:
+                # The per-user model lists do not depend on the gateway, so a
+                # Kubernetes API failure must not keep users from seeing the
+                # route change.
+                await distribute_models_to_user(session, model_route, event)
