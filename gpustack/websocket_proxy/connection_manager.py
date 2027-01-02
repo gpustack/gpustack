@@ -71,14 +71,20 @@ class ConnectionManager:
             reader, writer = await asyncio.open_unix_connection(parsed.path)
         else:
             reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
-        connection = AsyncIOConnection(reader=reader, writer=writer)
+        connection = AsyncIOConnection(
+            reader=reader, writer=writer, session_id=session_id
+        )
         self._connections[session_id] = connection
         return connection
 
     async def _websocket_connect(
         self, session_id: uuid.UUID, target_url: str
     ) -> TunnelConnection:
-        connection = TunnelConnection(session_id, self.websocket)
+        connection = TunnelConnection(
+            session_id,
+            self.websocket,
+            max_buffered_bytes=envs.TUNNEL_MAX_SESSION_BUFFER_BYTES,
+        )
         # Taken before the send: the session can be settled while the send is
         # suspended, and the connection drops its future once it is.
         connect_result = connection.connect_result
@@ -335,6 +341,7 @@ class ClientConnectionManager:
             connection = TunnelConnection(
                 session_id=msg.session_id,
                 websocket=self.websocket,
+                max_buffered_bytes=envs.TUNNEL_MAX_SESSION_BUFFER_BYTES,
             )
             connection.set_connected()
             self._connections[msg.session_id] = connection

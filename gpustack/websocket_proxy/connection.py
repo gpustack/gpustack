@@ -6,6 +6,7 @@ TunnelConnection - Represents a tunnel connection to target server
 from abc import ABC, abstractmethod
 import asyncio
 import logging
+import os
 import uuid
 from functools import partial
 from typing import Optional, Union, TYPE_CHECKING, Callable, Coroutine, Any
@@ -19,6 +20,10 @@ if TYPE_CHECKING:
 from .message import DataMessage, DisconnectMessage, pack_message
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_SESSION_BUFFER_BYTES = int(
+    os.getenv("GPUSTACK_TUNNEL_MAX_SESSION_BUFFER_BYTES", 64 * 1024 * 1024)
+)
 
 
 class IOConnection(ABC):
@@ -38,10 +43,17 @@ class IOConnection(ABC):
 class AsyncIOConnection(IOConnection):
     writer: asyncio.StreamWriter
     reader: asyncio.StreamReader
+    session_id: Optional[uuid.UUID]
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        session_id: Optional[uuid.UUID] = None,
+    ):
         self.reader = reader
         self.writer = writer
+        self.session_id = session_id
 
     async def read(self, n: int = -1, timeout: Optional[float] = None) -> bytes:
         if timeout is not None:
@@ -87,6 +99,8 @@ class TunnelConnection(IOConnection):
         websocket: Union[
             "ClientConnection", "ServerConnection", "StarletteWebSocket", None
         ],
+        *,
+        max_buffered_bytes: Optional[int] = None,
     ) -> None:
         self.session_id = session_id
         self.websocket = websocket
@@ -96,6 +110,13 @@ class TunnelConnection(IOConnection):
         )
         # Response tracking queue for WebSocket tunnel mode
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._max_buffered_bytes: int = (
+            DEFAULT_MAX_SESSION_BUFFER_BYTES
+            if max_buffered_bytes is None
+            else max_buffered_bytes
+        )
+        self._queued_bytes: int = 0
+        self._read_error: Optional[Exception] = None
         self._connection_error: Optional[Exception] = None
         self._closed: bool = False
         self._eof_sent: bool = False
@@ -150,18 +171,43 @@ class TunnelConnection(IOConnection):
         logger.trace(
             f"[Tunnel] handle_data: session_id={self.session_id}, {len(data)} bytes"
         )
-        if not self.is_connected:
-            logger.warning(
-                f"[Tunnel] Connection is pending or failed, ignoring data until connected, session_id={self.session_id}"
-            )
+        if not self.is_connected or self._closed:
+            if not self.is_connected:
+                logger.warning(
+                    f"[Tunnel] Connection is pending or failed, ignoring data until connected, session_id={self.session_id}"
+                )
             return
 
         if not data:
             logger.trace("[Tunnel] Empty data received, signaling EOF")
         else:
+            if (
+                self._max_buffered_bytes > 0
+                and (self._queued_bytes + len(data)) > self._max_buffered_bytes
+            ):
+                logger.error(
+                    f"[Tunnel] Session {self.session_id} exceeded max response buffer "
+                    f"({self._max_buffered_bytes} bytes), aborting session"
+                )
+                self._read_error = BufferError(
+                    f"Tunnel session {self.session_id} exceeded response buffer limit "
+                    f"({self._max_buffered_bytes} bytes)"
+                )
+                self._drain_response_queue()
+                await self.close()
+                return
             logger.trace(f"[Tunnel] Queuing {len(data)} bytes for response tracking")
+            self._queued_bytes += len(data)
         await self._response_queue.put(data)
         return
+
+    def _drain_response_queue(self) -> None:
+        while not self._response_queue.empty():
+            try:
+                self._response_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._queued_bytes = 0
 
     def _signal_eof(self) -> None:
         if not self._eof_sent:
@@ -197,7 +243,14 @@ class TunnelConnection(IOConnection):
             self._signal_eof()
 
     async def read(self, _n: int = -1, timeout: float = 3000.0) -> bytes:
-        return await asyncio.wait_for(self._response_queue.get(), timeout=timeout)
+        if self._read_error is not None:
+            raise self._read_error
+        chunk = await asyncio.wait_for(self._response_queue.get(), timeout=timeout)
+        if chunk:
+            self._queued_bytes = max(0, self._queued_bytes - len(chunk))
+        elif self._read_error is not None:
+            raise self._read_error
+        return chunk
 
     async def write(self, data: bytes) -> None:
         """Send data to WebSocket"""
