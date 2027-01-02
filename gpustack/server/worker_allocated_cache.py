@@ -34,6 +34,7 @@ import asyncio
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import logging
 from typing import Dict, Iterable, Iterator, List, Optional, Set
 from uuid import uuid4
 
@@ -46,7 +47,6 @@ from gpustack.policies.resource_view import compute_workers_allocated
 from gpustack.schemas.models import ModelInstance
 from gpustack.server.cache import delete_cache_by_key, locked_cached
 from gpustack.server.db import async_session
-import logging
 
 logger = logging.getLogger(__name__)
 
