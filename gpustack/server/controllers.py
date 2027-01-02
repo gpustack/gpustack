@@ -2602,7 +2602,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
             session, "model_id", model.id, for_update=True
         )
         keep = [instance for instance in instances if instance.draining_since is None]
-        candidates = await find_scale_down_candidates(keep, model)
+        candidates = await find_scale_down_candidates(keep, model, session=session)
 
         scale_down_count = len(keep) - model.replicas
         if scale_down_count > 0:
@@ -3688,7 +3688,9 @@ async def _scale_down_role(
         return True
 
     keep = [i for i in have if i.draining_since is None]
-    candidates = await find_scale_down_candidates(keep, model, peers=generation)
+    candidates = await find_scale_down_candidates(
+        keep, model, peers=generation, session=session
+    )
     if not candidates:
         # `find_scale_down_candidates` returns [] on its internal exception,
         # so an empty result is indistinguishable from a scoring failure.
@@ -4668,11 +4670,66 @@ async def get_model_files_for_instance(
     return model_files
 
 
+async def _score_scale_down_with_session(
+    active_session: AsyncSession,
+    instances: List[ModelInstance],
+    model: Model,
+    *,
+    roles: Set[Optional[str]],
+    peers: Optional[Sequence[ModelInstance]],
+    status_max_score: float,
+    offload_max_score: float,
+    placement_max_score: float,
+    pairing_max_score: float,
+    total_max_score: Optional[float],
+) -> List[ModelInstanceScore]:
+    scorers: List[ModelInstanceScorer] = [
+        StatusScorer(model, max_score=status_max_score, session=active_session),
+        OffloadLayerScorer(model, max_score=offload_max_score),
+    ]
+
+    # One generation, so one group id — more than one means the caller
+    # mixed generations, and a `d_j` counted across two of them would rank
+    # a member by peers it can never pair with. Nothing is deleted on that
+    # reading; the scorer is simply left off.
+    group_ids = {i.group_id for i in instances if i.group_id}
+    if peers is not None and len(group_ids) == 1:
+        scorers.append(
+            PairingRetentionScorer(
+                next(iter(group_ids)),
+                next(iter(roles)),
+                peers,
+                max_score=pairing_max_score,
+            )
+        )
+
+    resource_view = await load_resource_view(
+        active_session, instances, cluster_id=model.cluster_id
+    )
+    scorers.append(
+        PlacementScorer(
+            model,
+            instances,
+            scale_type=ScaleTypeEnum.SCALE_DOWN,
+            max_score=placement_max_score,
+            resource_view=resource_view,
+            session=active_session,
+        )
+    )
+
+    chain = ModelInstanceScoreChain(
+        scorers=scorers,
+        total_max_score=total_max_score,
+    )
+    return await chain.score(instances)
+
+
 async def find_scale_down_candidates(
     instances: List[ModelInstance],
     model: Model,
     *,
     peers: Optional[Sequence[ModelInstance]] = None,
+    session: Optional[AsyncSession] = None,
     status_max_score: Optional[float] = None,
     offload_max_score: Optional[float] = None,
     placement_max_score: Optional[float] = None,
@@ -4700,6 +4757,8 @@ async def find_scale_down_candidates(
             "find_scale_down_candidates requires instances of a single role, "
             f"got {sorted(str(r) for r in roles)}"
         )
+    if not instances:
+        return []
     try:
         if status_max_score is None:
             status_max_score = envs.SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE
@@ -4710,45 +4769,33 @@ async def find_scale_down_candidates(
         if pairing_max_score is None:
             pairing_max_score = envs.SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE
 
-        scorers: List[ModelInstanceScorer] = [
-            StatusScorer(model, max_score=status_max_score),
-            OffloadLayerScorer(model, max_score=offload_max_score),
-        ]
-
-        # One generation, so one group id — more than one means the caller
-        # mixed generations, and a `d_j` counted across two of them would rank
-        # a member by peers it can never pair with. Nothing is deleted on that
-        # reading; the scorer is simply left off.
-        group_ids = {i.group_id for i in instances if i.group_id}
-        if peers is not None and len(group_ids) == 1:
-            scorers.append(
-                PairingRetentionScorer(
-                    next(iter(group_ids)),
-                    next(iter(roles)),
-                    peers,
-                    max_score=pairing_max_score,
+        if session is None:
+            async with async_session() as owned_session:
+                final_candidates = await _score_scale_down_with_session(
+                    owned_session,
+                    instances,
+                    model,
+                    roles=roles,
+                    peers=peers,
+                    status_max_score=status_max_score,
+                    offload_max_score=offload_max_score,
+                    placement_max_score=placement_max_score,
+                    pairing_max_score=pairing_max_score,
+                    total_max_score=total_max_score,
                 )
-            )
-
-        async with async_session() as session:
-            resource_view = await load_resource_view(
-                session, instances, cluster_id=model.cluster_id
-            )
-        scorers.append(
-            PlacementScorer(
-                model,
+        else:
+            final_candidates = await _score_scale_down_with_session(
+                session,
                 instances,
-                scale_type=ScaleTypeEnum.SCALE_DOWN,
-                max_score=placement_max_score,
-                resource_view=resource_view,
+                model,
+                roles=roles,
+                peers=peers,
+                status_max_score=status_max_score,
+                offload_max_score=offload_max_score,
+                placement_max_score=placement_max_score,
+                pairing_max_score=pairing_max_score,
+                total_max_score=total_max_score,
             )
-        )
-
-        chain = ModelInstanceScoreChain(
-            scorers=scorers,
-            total_max_score=total_max_score,
-        )
-        final_candidates = await chain.score(instances)
         final_candidates = sorted(
             final_candidates, key=lambda x: x.score, reverse=False
         )
