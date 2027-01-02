@@ -1252,6 +1252,10 @@ def _invalidate_api_key_cache_on_commit(event: Event) -> None:
         invalidate_cache_by_key_sync(
             APIKeyService.get_by_access_key, access_key, sync_coordinator=False
         )
+    else:
+        # An event from another server carries only the row id, which does not
+        # tell which access key has come into existence.
+        APIKeyService.get_by_access_key.negative_cache.clear()
 
 
 register_post_commit_hook("principal", _invalidate_user_cache_on_commit)

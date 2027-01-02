@@ -22,8 +22,24 @@ logger = logging.getLogger(__name__)
 # Cache keys can contain authentication credentials and must not appear in logs.
 cache = Cache(Cache.MEMORY)
 _cache_clear_hooks: list[Callable[[], None]] = []
-_registered_negative_caches: list[TTLCache] = []
+_registered_negative_caches: list["NegativeCache"] = []
 _orig_cache_clear = cache.clear
+
+
+class NegativeCache(TTLCache):
+    """Keys known to be absent, bounded in size and age.
+
+    ``generation`` advances on every ``clear()`` so that a lookup already in
+    flight when the cache is cleared does not store its outdated miss.
+    """
+
+    def __init__(self, maxsize: int, ttl: float):
+        super().__init__(maxsize=maxsize, ttl=ttl)
+        self.generation = 0
+
+    def clear(self) -> None:
+        self.generation += 1
+        super().clear()
 
 
 def _evict_negative_caches(key: str) -> None:
@@ -513,9 +529,9 @@ class locked_cached:
         self.ttl = ttl
         self.key = key
         self._is_fast_memory_cache = _is_fast_memory_cache(cache)
-        self._neg_cache: Optional[TTLCache] = None
+        self._neg_cache: Optional[NegativeCache] = None
         if negative_ttl is not None and negative_ttl > 0:
-            self._neg_cache = TTLCache(maxsize=negative_maxsize, ttl=negative_ttl)
+            self._neg_cache = NegativeCache(maxsize=negative_maxsize, ttl=negative_ttl)
             _registered_negative_caches.append(self._neg_cache)
 
     def __call__(self, f):
@@ -582,13 +598,19 @@ class locked_cached:
                 "cache miss for %s", getattr(f, "__qualname__", type(f).__name__)
             )
             version_before = _cache_versions.get(key, 0)
+            neg_generation = (
+                self._neg_cache.generation if self._neg_cache is not None else 0
+            )
             result = await f(*args, **kwargs)
             if _cache_versions.get(key, 0) == version_before:
                 if result is not None:
                     if self._neg_cache is not None:
                         self._neg_cache.pop(key, None)
                     await self.set_in_cache(key, result)
-                elif self._neg_cache is not None:
+                elif (
+                    self._neg_cache is not None
+                    and self._neg_cache.generation == neg_generation
+                ):
                     self._neg_cache[key] = True
 
         return result

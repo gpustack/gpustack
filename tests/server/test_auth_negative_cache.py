@@ -1,7 +1,10 @@
 """Verify bounded negative caching for missing API keys and model routes."""
 
+import asyncio
+
 import pytest
 from sqlalchemy import event as sa_event
+from sqlalchemy import insert as sa_insert
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -18,7 +21,8 @@ from gpustack.schemas.model_routes import (
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.security import generate_access_key, generate_secret_key, get_secret_hash
-from gpustack.server.cache import cache
+from gpustack.server.bus import Event, EventType, event_bus
+from gpustack.server.cache import cache, locked_cached
 from gpustack.server.services import APIKeyService, ModelRouteService
 
 
@@ -168,3 +172,60 @@ async def test_missing_model_route_auth_info_is_negative_cached_and_evicted_on_c
         sa_event.remove(engine.sync_engine, "before_cursor_execute", _record_sql)
         await cache.clear()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_key_created_on_another_server_resolves_once_its_event_arrives():
+    """A cross-server event names the row by id only, never by access key."""
+    await cache.clear()
+    engine = await _setup_auth_db()
+    access_key = generate_access_key()
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            service = APIKeyService(session)
+            assert await service.get_by_access_key(access_key) is None
+
+            await session.execute(
+                sa_insert(ApiKey).values(
+                    id=1,
+                    name="k1",
+                    access_key=access_key,
+                    hashed_secret_key="hash",
+                    user_id=1,
+                    scope=[],
+                )
+            )
+            await session.commit()
+            assert await service.get_by_access_key(access_key) is None
+
+            event_bus._notify_remote_listeners(
+                "apikey", Event(type=EventType.CREATED, data={"id": 1}, id=1)
+            )
+            resolved = await service.get_by_access_key(access_key)
+            assert resolved is not None and resolved.id == 1
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_miss_in_flight_while_the_cache_is_cleared_is_not_stored():
+    rows = {}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    @locked_cached(negative_ttl=60)
+    async def lookup(name):
+        found = rows.get(name)
+        started.set()
+        await release.wait()
+        return found
+
+    first = asyncio.create_task(lookup("in-flight-miss"))
+    await started.wait()
+    rows["in-flight-miss"] = "created"
+    lookup.negative_cache.clear()
+    release.set()
+
+    assert await first is None
+    assert await lookup("in-flight-miss") == "created"
+    await cache.clear()
