@@ -34,7 +34,14 @@ class InferenceBackendManager:
     across the worker layer, combining database operations and real-time listening.
     """
 
-    def __init__(self, clientset: ClientSet):
+    def __init__(self, clientset: ClientSet, *, retry_init: bool = True):
+        """
+        Args:
+            clientset: Client for the server that owns the backends.
+            retry_init: Retry a failed initial load and continue with an empty
+                cache. A caller that needs a single lookup passes False to get
+                the error at once: it has no watch to recover through.
+        """
         # backend_name -> owner_principal_id (None = Platform row) -> row.
         # Rows are cached per Hybrid scope so one Org's update can never
         # clobber another Org's (or the Platform's) custom versions;
@@ -55,7 +62,7 @@ class InferenceBackendManager:
         self._watch_task: Optional[asyncio.Task] = None
         self._last_refresh: float = 0.0
 
-        self._initialize_cache()
+        self._initialize_cache(retry=retry_init)
 
     async def start_listener(self) -> None:
         """Start the listener service."""
@@ -178,12 +185,13 @@ class InferenceBackendManager:
                 ] = backend
         return cache
 
-    def _initialize_cache(self) -> None:
+    def _initialize_cache(self, *, retry: bool = True) -> None:
         """Initialize the cache with existing InferenceBackend data.
 
         Retries transient fetch or payload failures and falls back to an empty
         cache if the server remains unavailable so the worker keeps running and
-        recovers via the watch stream or on-demand refreshes.
+        recovers via the watch stream or on-demand refreshes. Without ``retry``
+        the first failure is raised.
         """
         logger.info("Initializing InferenceBackend cache")
         last_error: Optional[Exception] = None
@@ -201,6 +209,8 @@ class InferenceBackendManager:
                     logger.info("No existing InferenceBackends found")
                 return
             except Exception as e:
+                if not retry:
+                    raise
                 last_error = e
                 if attempt < _INIT_MAX_ATTEMPTS:
                     logger.warning(

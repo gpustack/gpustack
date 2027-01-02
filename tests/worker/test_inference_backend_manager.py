@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -616,3 +617,25 @@ def test_init_retries_are_spread(monkeypatch):
     assert len(sleeps) == 3
     assert len(set(sleeps)) > 1
     assert all(1.0 <= seconds <= 3.0 for seconds in sleeps)
+
+
+def test_instance_start_lookup_fails_at_once_when_the_server_is_down(monkeypatch):
+    """Starting an instance loads the backends for one lookup. It must report the
+    failure immediately, neither sleeping between retries nor resolving an image
+    as though the server had no such backend."""
+    from gpustack.worker.backends.base import InferenceServer
+
+    sleeps = []
+    monkeypatch.setattr(
+        "gpustack.worker.inference_backend_manager.time.sleep", sleeps.append
+    )
+    server = SimpleNamespace(inference_backend=None, _clientset=MagicMock())
+    http = server._clientset.http_client.get_httpx_client.return_value
+    http.get.side_effect = RuntimeError("503")
+    spec = SimpleNamespace(backend="vLLM", owner_principal_id=None)
+
+    with pytest.raises(RuntimeError, match="503"):
+        InferenceServer._engine_inference_backend(server, spec)
+
+    assert http.get.call_count == 1
+    assert sleeps == []
