@@ -222,7 +222,7 @@ async def cluster_proxy(path: str, request: Request):
         for k, v in response_headers:
             streaming.headers.append(k, v)
         return _ClusterProxyResponse(streaming, resp)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         resp.close()
         raise
 
@@ -234,16 +234,16 @@ class _ClusterProxyResponse(StreamingResponse):
     def __init__(
         self, inner: StreamingResponse, upstream: aiohttp.ClientResponse
     ) -> None:
-        self._inner = inner
+        super().__init__(
+            inner.body_iterator,
+            status_code=inner.status_code,
+            background=inner.background,
+        )
+        self.raw_headers = list(inner.raw_headers)
         self._upstream = upstream
-        self.status_code = inner.status_code
-        self.raw_headers = inner.raw_headers
-        self.media_type = inner.media_type
-        self.background = inner.background
-        self.body_iterator = inner.body_iterator
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
-            await self._inner(scope, receive, send)
+            await super().__call__(scope, receive, send)
         finally:
             self._upstream.close()
