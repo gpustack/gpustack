@@ -606,7 +606,7 @@ async def _drain_surplus_replicas(
     scores = {
         candidate.model_instance.id: candidate.score
         for candidate in await find_scale_down_candidates(
-            active, model, peers=generation
+            active, model, peers=generation, session=session
         )
     }
     victims = sorted(

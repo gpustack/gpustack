@@ -5,6 +5,7 @@ import logging
 from typing import Dict, List, Optional, Sequence
 
 from sqlalchemy.orm import defer
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.policies.base import (
@@ -79,9 +80,11 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         *,
         resource_view: ResourceView,
         workers: Optional[Sequence[Worker]] = None,
+        session: Optional[AsyncSession] = None,
     ):
         self._model_instances = model_instances
         self._resource_view = resource_view
+        self._session = session
         self._worker_map: Optional[Dict[int, Worker]] = (
             {w.id: w for w in workers if getattr(w, "id", None) is not None}
             if workers is not None
@@ -135,12 +138,19 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         ):
             return {wid: self._worker_map[wid] for wid in unique_ids}
         options = [defer(Worker.status)] if defer_status else None
-        async with async_session() as session:
-            workers = (
-                await Worker.all_by_ids(session, unique_ids, options=options)
+
+        async def _get_workers(sess: AsyncSession) -> List[Worker]:
+            return (
+                await Worker.all_by_ids(sess, unique_ids, options=options)
                 if options
-                else await Worker.all_by_ids(session, unique_ids)
+                else await Worker.all_by_ids(sess, unique_ids)
             )
+
+        if self._session is None:
+            async with async_session() as db_session:
+                workers = await _get_workers(db_session)
+        else:
+            workers = await _get_workers(self._session)
         return {worker.id: worker for worker in workers}
 
     async def score_instances(

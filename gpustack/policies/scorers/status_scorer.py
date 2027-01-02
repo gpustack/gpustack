@@ -2,6 +2,7 @@ import logging
 from typing import List, Optional
 
 from sqlalchemy.orm import defer
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.policies.base import ModelInstanceScore, ModelInstanceScorer
 from gpustack.schemas.models import Model, ModelInstance, ModelInstanceStateEnum
@@ -17,10 +18,13 @@ class StatusScorer(ModelInstanceScorer):
         model: Model,
         model_instance: Optional[ModelInstance] = None,
         max_score: float = 100.0,
+        *,
+        session: Optional[AsyncSession] = None,
     ):
         self._model = model
         self._model_instance = model_instance
         self._max_score = max_score
+        self._session = session
 
     async def score_instances(
         self, instances: List[ModelInstance]
@@ -40,11 +44,18 @@ class StatusScorer(ModelInstanceScorer):
         )
         worker_map = {}
         if worker_ids:
-            async with async_session() as session:
-                workers = await Worker.all_by_ids(
-                    session, worker_ids, options=[defer(Worker.status)]
+
+            async def _get_workers(sess: AsyncSession) -> List[Worker]:
+                return await Worker.all_by_ids(
+                    sess, worker_ids, options=[defer(Worker.status)]
                 )
-                worker_map = {worker.id: worker for worker in workers}
+
+            if self._session is None:
+                async with async_session() as db_session:
+                    workers = await _get_workers(db_session)
+            else:
+                workers = await _get_workers(self._session)
+            worker_map = {worker.id: worker for worker in workers}
 
         scored_instances = []
         for instance in instances:
