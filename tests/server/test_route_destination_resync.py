@@ -583,3 +583,35 @@ async def test_controller_start_cancels_resync_before_delayed_reconciles():
     assert controller._resync_task is None
     assert controller._delayed_reconcile_tasks == {}
     assert controller._active_delayed_reconcile_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_gateway_failure_still_distributes_the_route_change_to_users():
+    """Per-user model lists do not depend on Kubernetes, so an API server that
+    keeps refusing must not leave users with a deleted route."""
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._config = SimpleNamespace()
+    controller._disable_gateway = False
+    controller._networking_api = object()
+    controller._higress_extension_api = object()
+    controller._networking_istio_api = object()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+    controller._sync_targets = AsyncMock(return_value=False)
+    event = Event(type=EventType.DELETED, data=ModelRoute(id=7, name="gone"), id=7)
+
+    with (
+        patch("gpustack.server.controllers.async_session", return_value=_NullSession()),
+        patch(
+            "gpustack.server.controllers.sync_gateway",
+            AsyncMock(side_effect=RuntimeError("ingress delete refused")),
+        ),
+        patch(
+            "gpustack.server.controllers.distribute_models_to_user", AsyncMock()
+        ) as distribute,
+    ):
+        with pytest.raises(RuntimeError, match="ingress delete refused"):
+            await controller._reconcile(event)
+
+    distribute.assert_awaited_once()
+    assert distribute.await_args.args[1:] == (event.data, event)
