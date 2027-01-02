@@ -207,6 +207,30 @@ def is_trusted_gateway_hop(scope: Scope, cfg: Config) -> bool:
     return hmac.compare_digest(values[0].encode("utf-8"), expected.encode("utf-8"))
 
 
+def _normalize_ip_address(
+    addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
+) -> Union[ipaddress.IPv4Address, ipaddress.IPv6Address]:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _normalize_ip_network(
+    cidr: str,
+) -> Union[ipaddress.IPv4Network, ipaddress.IPv6Network]:
+    addr_part, sep, _ = cidr.strip().partition("/")
+    addr = ipaddress.ip_address(addr_part)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        if not sep:
+            return ipaddress.IPv4Network((addr.ipv4_mapped, 32), strict=False)
+        net6 = ipaddress.IPv6Network(cidr, strict=False)
+        if net6.prefixlen >= 96:
+            return ipaddress.IPv4Network(
+                (addr.ipv4_mapped, net6.prefixlen - 96), strict=False
+            )
+    return ipaddress.ip_network(cidr, strict=False)
+
+
 def client_ip_getter(request: Request) -> str:
     if request.app.state.server_config.gateway_mode != GatewayModeEnum.disabled:
         try:
@@ -238,14 +262,19 @@ def client_ip_getter(request: Request) -> str:
                     return ip
         except UnauthorizedException:
             pass
-    return request.client.host if request.client else ""
+    host = request.client.host if request.client else ""
+    if host:
+        parsed_host = _parse_forwarded_entry(host)
+        if parsed_host is not None:
+            return str(parsed_host)
+    return host
 
 
 @lru_cache(maxsize=16)
 def _trusted_proxy_networks(
     cidrs: Optional[Tuple[str, ...]],
 ) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
-    return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in (cidrs or ()))
+    return tuple(_normalize_ip_network(cidr) for cidr in (cidrs or ()))
 
 
 def _parse_forwarded_entry(
@@ -276,7 +305,7 @@ def _parse_forwarded_entry(
         # colon and falls through to the address parse below.
         ip = ip.rsplit(":", 1)[0]
     try:
-        return ipaddress.ip_address(ip)
+        return _normalize_ip_address(ipaddress.ip_address(ip))
     except ValueError:
         return None
 
