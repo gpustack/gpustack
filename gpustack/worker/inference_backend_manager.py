@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import random
 import time
 from typing import Dict, Optional, Set, Tuple
 
@@ -46,7 +47,7 @@ class InferenceBackendManager:
         # every Default-Org model) doesn't re-poll /inference-backends/all
         # forever; invalidated by the first event on each watch connection
         # and by subsequent events for the matching scope.
-        self._missing_scopes: Set[Tuple[str, int]] = set()
+        self._missing_scopes: Set[Tuple[str, Optional[int]]] = set()
 
         # Listener related attributes
         self._clientset: Optional[ClientSet] = clientset
@@ -85,15 +86,19 @@ class InferenceBackendManager:
         """
         backend = self._resolve_backend(backend_name, owner_principal_id)
         if backend is None:
-            if self._refresh_cache():
+            scope_key = (backend_name, owner_principal_id)
+            with _cache_lock:
+                known_missing = scope_key in self._missing_scopes
+            # Only a successful fetch confirms a miss, so an empty cache left by
+            # a failed startup keeps refreshing until the server answers.
+            if not known_missing and self._refresh_cache():
                 backend = self._resolve_backend(backend_name, owner_principal_id)
-            if (
-                backend is not None
-                and owner_principal_id is not None
-                and not self._has_scope(backend_name, owner_principal_id)
-            ):
-                with _cache_lock:
-                    self._missing_scopes.add((backend_name, owner_principal_id))
+                if backend is None or (
+                    owner_principal_id is not None
+                    and not self._has_scope(backend_name, owner_principal_id)
+                ):
+                    with _cache_lock:
+                        self._missing_scopes.add(scope_key)
             return backend
         if owner_principal_id is not None and not self._has_scope(
             backend_name, owner_principal_id
@@ -203,7 +208,8 @@ class InferenceBackendManager:
                         f"(attempt {attempt}/{_INIT_MAX_ATTEMPTS}): {e}; retrying"
                     )
                     if _INIT_RETRY_WAIT_SECONDS > 0:
-                        time.sleep(_INIT_RETRY_WAIT_SECONDS)
+                        # Spread the retries of workers that started together.
+                        time.sleep(_INIT_RETRY_WAIT_SECONDS * random.uniform(0.5, 1.5))
         logger.error(
             f"Failed to initialize InferenceBackend cache after "
             f"{_INIT_MAX_ATTEMPTS} attempts: {last_error}; continuing with "
@@ -317,8 +323,7 @@ class InferenceBackendManager:
                     old = scopes.get(scope)
                     self._merge_version_configs(old, backend)
                     scopes[scope] = backend
-                    if scope is not None:
-                        self._missing_scopes.discard((backend.backend_name, scope))
+                    self._missing_scopes.discard((backend.backend_name, scope))
                 logger.debug(
                     f"Updated InferenceBackend in cache: {backend.id} ({event.type})"
                 )

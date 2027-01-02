@@ -572,3 +572,47 @@ def test_init_exhaustion_degrades_to_empty_cache_and_self_heals_on_lookup(monkey
     assert view is not None
     assert set(view.version_configs.root.keys()) == {"0.11.0"}
     assert http.get.call_count == 4
+
+
+@pytest.mark.parametrize("owner", [None, 42])
+def test_confirmed_unknown_backend_is_negative_cached_until_its_row_appears(owner):
+    """A name the server does not know is asked for once, not on every health
+    check, and resolves as soon as the watch delivers its row."""
+    manager = create_manager([])
+    http = manager._clientset.http_client.get_httpx_client.return_value
+    fetched = http.get.call_count
+
+    for _ in range(3):
+        manager._last_refresh = float("-inf")
+        assert manager.get_backend_by_name("later", owner) is None
+    assert http.get.call_count == fetched + 1
+
+    row = create_backend(
+        id=9,
+        backend_name="later",
+        owner_principal_id=owner,
+        version_configs={"1.0": built_in_version()},
+    )
+    manager._handle_event(
+        Event(type=EventType.CREATED, data=row.model_dump(mode="json"))
+    )
+    assert manager.get_backend_by_name("later", owner) is not None
+    assert ("later", owner) not in manager._missing_scopes
+
+
+def test_init_retries_are_spread(monkeypatch):
+    """Workers that start together must not retry in lockstep."""
+    module = "gpustack.worker.inference_backend_manager"
+    sleeps = []
+    monkeypatch.setattr(f"{module}.time.sleep", sleeps.append)
+    monkeypatch.setattr(f"{module}._INIT_MAX_ATTEMPTS", 4)
+    clientset = MagicMock()
+    clientset.http_client.get_httpx_client.return_value.get.side_effect = RuntimeError(
+        "503"
+    )
+
+    InferenceBackendManager(clientset)
+
+    assert len(sleeps) == 3
+    assert len(set(sleeps)) > 1
+    assert all(1.0 <= seconds <= 3.0 for seconds in sleeps)
