@@ -1490,11 +1490,6 @@ class ModelRouteService:
             )
             allowed_route_ids = {r.id for r in owner_routes if r.id in route_ids}
             targets = [t for t in targets if t.route_id in allowed_route_ids]
-        eligible = [t for t in targets if t.model_id is not None]
-        main_targets = [
-            t for t in eligible if not getattr(t, "fallback_status_codes", None)
-        ]
-        selected = main_targets or eligible
         return [
             RouteTargetResolution(
                 model_id=target.model_id,
@@ -1503,7 +1498,9 @@ class ModelRouteService:
                 target_id=getattr(target, "id", None),
                 max_running_requests=getattr(target, "max_running_requests", None),
             )
-            for target in selected
+            for target in targets
+            if target.model_id is not None
+            and not getattr(target, "fallback_status_codes", None)
         ]
 
     @locked_cached()

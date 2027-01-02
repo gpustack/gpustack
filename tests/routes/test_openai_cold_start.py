@@ -15,9 +15,13 @@ from gpustack.api.exceptions import OpenAIAPIException, register_handlers
 from gpustack.gateway.utils import router_header_key
 from gpustack.routes import openai as openai_route
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.schemas.model_routes import TargetStateEnum
 from gpustack.server.replicas import cold_start
 from gpustack.server.services import RouteTargetResolution
 from tests.utils.mock import mock_async_session
+
+# The ``world`` fixture replaces it; tests of a deliberate stop put it back.
+REFUSE_STOPPED_ROUTE = cold_start.refuse_stopped_route
 
 
 class Gate:
@@ -328,3 +332,55 @@ def test_the_gate_learns_who_asks(world):
     assert ask(world).status_code == 202
     ((_, request, _),) = world.gate.asked
     assert request.scope[cold_start.CALLER_KEY] == cold_start.Caller(1, 5, None)
+
+
+@pytest.mark.parametrize(
+    "codes, state, serves",
+    [
+        (["5xx"], TargetStateEnum.ACTIVE, True),
+        (["4xx", "5xx"], TargetStateEnum.ACTIVE, True),
+        (["4xx"], TargetStateEnum.ACTIVE, False),
+        (["5xx"], TargetStateEnum.UNAVAILABLE, False),
+    ],
+)
+def test_an_active_5xx_backup_serves_a_route_whose_primary_was_stopped(
+    world, monkeypatch, codes, state, serves
+):
+    """A deployment without a scaling policy that was stopped on purpose leaves
+    its route to the backup, which takes no normal traffic but still counts."""
+    world.gate.covered = set()
+    stopped = SimpleNamespace(
+        id=7,
+        replicas=0,
+        deleted_at=None,
+        scaling_status=None,
+        scaling_schedule=None,
+        autoscaling_policy=None,
+    )
+    monkeypatch.setattr(cold_start.Model, "one_by_id", AsyncMock(return_value=stopped))
+    monkeypatch.setattr(cold_start, "refuse_stopped_route", REFUSE_STOPPED_ROUTE)
+    primary, backup = _target(7), _target(8, codes)
+    primary.state, backup.state = TargetStateEnum.UNAVAILABLE, state
+    primary.deleted_at = backup.deleted_at = None
+    world.active, world.targets = [], [primary, backup]
+    monkeypatch.setattr(
+        openai_route.ModelRouteTarget,
+        "all_by_field",
+        AsyncMock(return_value=world.targets),
+    )
+    select = AsyncMock(
+        side_effect=OpenAIAPIException(
+            status_code=418, reason="selected", message="backup selected"
+        )
+    )
+    monkeypatch.setattr(openai_route, "get_running_instance", select)
+
+    response = ask(world)
+
+    if serves:
+        assert response.status_code == 418
+        assert select.await_args.args[1].id == 8
+    else:
+        assert response.status_code == 503
+        assert response.json()["error"]["type"] == cold_start.MODEL_STOPPED
+        select.assert_not_awaited()
