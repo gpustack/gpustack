@@ -1455,6 +1455,48 @@ class TestServerOnly:
         ]
         assert "registration-token" in refs
 
+    @pytest.mark.parametrize("worker_enabled", ["true", "false"])
+    def test_stored_token_survives_a_changed_registration_token(
+        self, tmp_path, worker_enabled
+    ):
+        """The server keeps the token it created its default cluster with, so an
+        upgrade must not hand workers a different one."""
+        from base64 import b64decode, b64encode
+
+        # `helm template` has no cluster to look the Secret up in.
+        chart = tmp_path / "gpustack-chart"
+        shutil.copytree(CHART, chart)
+        template = chart / "templates" / "registration-token.yaml"
+        source = template.read_text()
+        lookup = (
+            'lookup "v1" "Secret" .Release.Namespace '
+            '(include "gpustack.registrationTokenSecretName" .)'
+        )
+        assert source.count(lookup) == 1
+        stored = b64encode(b"stored-token").decode()
+        template.write_text(
+            source.replace(lookup, f'dict "data" (dict "GPUSTACK_TOKEN" "{stored}")')
+        )
+
+        result = subprocess.run(
+            [
+                HELM,
+                "template",
+                "gpustack",
+                str(chart),
+                *BASE,
+                "--set",
+                f"worker.enabled={worker_enabled},registrationToken=changed-token",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stderr
+        docs = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+        secret = _chart_resource(docs, "Secret", "registration-token")
+        assert b64decode(secret["data"]["GPUSTACK_TOKEN"]) == b"stored-token"
+
 
 def _cpu_millis(quantity: str) -> int:
     """Whole millicores in a Kubernetes CPU quantity, e.g. "2" or "500m"."""

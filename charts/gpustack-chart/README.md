@@ -204,7 +204,7 @@ precedence over the URL derived from the hostname.
 | Parameter                                | Default                           | Description                                                               |
 | ---------------------------------------- | --------------------------------- | ------------------------------------------------------------------------- |
 | debug                                    | null                              | Optional debug mode for Server and Workers. See [Deployment values and Settings](#deployment-values-and-settings). |
-| registrationToken                        | null                              | Registration token; auto-generated if null, reused across upgrades. Required when `server.enabled` is false |
+| registrationToken                        | null                              | Registration token; auto-generated if null, reused across upgrades. Changing it after the Secret exists has no effect while `server.enabled` is true. Required when `server.enabled` is false |
 | registrationTokenSecretName              | ""                                | Reference an existing Secret holding `GPUSTACK_TOKEN` instead of creating one |
 | defaultDataDir                           | /var/lib/gpustack                 | Host data directory path for worker nodes                                 |
 | enableWorkers                            | true                              | Enable worker nodes                                                       |

@@ -15,7 +15,12 @@ demand a token this release is not going to store.
   {{- $token = required "registrationToken is required when server.enabled is false: the token is issued by the server the workers register with." .Values.registrationToken -}}
 {{- else -}}
   {{- $secret := lookup "v1" "Secret" .Release.Namespace (include "gpustack.registrationTokenSecretName" .) -}}
-  {{- if and $secret (not .Values.registrationToken) -}}
+  {{- /*
+    The stored token wins over the value: the server adopts a token only when it
+    first creates its default cluster, so replacing the Secret afterwards would
+    hand workers a token the server rejects.
+  */ -}}
+  {{- if $secret -}}
     {{- $token = index $secret.data "GPUSTACK_TOKEN" | b64dec -}}
   {{- else if .Values.registrationToken -}}
     {{- $token = .Values.registrationToken -}}
