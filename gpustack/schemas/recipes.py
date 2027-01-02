@@ -209,6 +209,8 @@ class RecipeRole(RecipeEnvironment):
     replicas: int = Field(default=1, ge=1)
     backend: Optional[str] = None
     backend_version: Optional[str] = None
+    image_name: Optional[str] = None
+    run_command: Optional[str] = None
     backend_parameters: List[str] = Field(default_factory=list)
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     resources: Optional[RoleResources] = None
@@ -526,6 +528,18 @@ class RecipeVariantRow(BaseModel):
     # A configuration for any model.
     generic: bool = False
     variant: RecipeVariant
+
+
+class RecipeHardwareOption(BaseModel):
+    """One GPU model declared by recipes visible to the caller."""
+
+    label: str
+    vendor: str
+    count: int = 0
+
+
+class RecipeHardwareOptions(BaseModel):
+    items: List[RecipeHardwareOption] = Field(default_factory=list)
 
 
 class RecipePublic(Recipe):

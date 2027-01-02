@@ -55,6 +55,7 @@ from gpustack.schemas.recipes import (
     RecipeFeatureChoice,
     RecipeFitEnum,
     RecipeHardware,
+    RecipeHardwareOption,
     RecipeIdentifyResponse,
     RecipeMatch,
     RecipeMatchedByEnum,
@@ -127,7 +128,7 @@ def recipe_id(name: str) -> str:
         re.fullmatch(r"[a-z0-9._-]+(?:/[a-z0-9._-]+)?", key)
         and "--" not in key
         and not re.search(r"-/|/-", key)
-        and key not in (GENERIC_RECIPE_ID, "variants", "new", ".", "..")
+        and key not in (GENERIC_RECIPE_ID, "variants", "hardware", "new", ".", "..")
     ):
         return key.replace("/", "--")
     return "r~" + hashlib.sha256(key.encode()).hexdigest()
@@ -970,6 +971,57 @@ def _listing_order(row: RecipeVariantRow) -> Tuple[bool, str]:
     return True, ""
 
 
+_HARDWARE_SEP = re.compile(r"[\s_-]+")
+
+
+def _hardware_key(value: str) -> str:
+    return _HARDWARE_SEP.sub("", value.strip().lower())
+
+
+def _matches_hardware(hardware: Optional[str], variant: RecipeVariant) -> bool:
+    if not hardware:
+        return True
+    if not variant.hardware:
+        return False
+    target = _hardware_key(hardware)
+    if not target:
+        return True
+    return target in (
+        _hardware_key(variant.hardware.label),
+        _hardware_key(variant.hardware.id),
+    )
+
+
+def hardware_options(
+    index: "RecipeIndex", vendor: Optional[str] = None
+) -> List[RecipeHardwareOption]:
+    """List distinct GPU models declared across visible recipes, most common first."""
+    wanted_vendor = (vendor or "").strip().lower()
+    counts: Dict[Tuple[str, str], Counter] = {}
+    for recipe in index.recipes.values():
+        for variant in recipe.variants:
+            hw = variant.hardware
+            if not hw or not hw.label.strip():
+                continue
+            hw_vendor = hw.vendor.strip().lower()
+            if wanted_vendor and hw_vendor != wanted_vendor:
+                continue
+            key = (hw_vendor, _hardware_key(hw.label))
+            if not key[1]:
+                continue
+            counts.setdefault(key, Counter())[hw.label.strip()] += 1
+    options = [
+        RecipeHardwareOption(
+            label=labels.most_common(1)[0][0],
+            vendor=hw_vendor,
+            count=sum(labels.values()),
+        )
+        for (hw_vendor, _), labels in counts.items()
+    ]
+    options.sort(key=lambda item: (-item.count, item.label.lower(), item.vendor))
+    return options
+
+
 def variant_rows(
     index: "RecipeIndex",
     search: Optional[str] = None,
@@ -978,6 +1030,7 @@ def variant_rows(
     vendor: Optional[str] = None,
     verified: bool = False,
     origin: Optional[str] = None,
+    hardware: Optional[str] = None,
 ) -> List[RecipeVariantRow]:
     """List custom configurations by name, followed by configurations in catalog order.
 
@@ -989,6 +1042,7 @@ def variant_rows(
         vendor: The vendor of the cards it is written for.
         verified: Only those GPUStack or upstream has run as written.
         origin: Exact source in the listing, including ``community``.
+        hardware: GPU model label or hardware id declared by the configuration.
     """
     needle = (search or "").strip().lower()
     rows = []
@@ -1004,6 +1058,8 @@ def variant_rows(
             if backend and variant.backend != backend:
                 continue
             if vendor and vendor.lower() not in declared_vendors(variant):
+                continue
+            if not _matches_hardware(hardware, variant):
                 continue
             if verified and variant.verification not in _VERIFIED:
                 continue
@@ -2309,8 +2365,14 @@ def static_fit(
                 RecipeFitEnum.INCOMPATIBLE,
                 messages=["No GPU satisfies the required filters."],
             )
-    # A variant with its own image needs no backend version.
-    if variant.deployment.get("image_name"):
+    # A variant with its own image (or with every engine role pinned to an
+    # image) needs no backend version from the runner catalog.
+    all_engines_have_image = bool(
+        variant.disaggregation
+        and variant.disaggregation.members
+        and all((r.image_name or "").strip() for r in variant.disaggregation.members)
+    )
+    if (variant.deployment.get("image_name") or "").strip() or all_engines_have_image:
         return _StaticFit(fit)
     version = _resolve_static_version(
         variant, vendors, workers, catalog, summary, version_cache
@@ -2752,11 +2814,14 @@ def _speculative(
 
 
 def _role_settings(role: RecipeRole) -> Dict[str, Any]:
-    return role.model_dump(
+    rendered = role.model_dump(
         mode="json",
         exclude={"gpu_count", "worker_count", "env", "backend_parameters"},
         exclude_none=True,
     )
+    if rendered.get("image_name"):
+        rendered.pop("backend_version", None)
+    return rendered
 
 
 def _disaggregated_roles(
@@ -2790,6 +2855,12 @@ def _disaggregated_roles(
                 recipe, variant.backend, role_params, role_env
             )
         rendered = _role_settings(role)
+        # Explicit role backend blocks inheriting a conflicting model-level
+        # backend_version or image_name through role_backend_field().
+        if rendered.get("image_name") or (
+            rendered.get("backend_version") and variant.deployment.get("image_name")
+        ):
+            rendered.setdefault("backend", variant.backend)
         rendered.update(backend_parameters=role_params, env=role_env)
         if encoder:
             # Explicitly opt out of model-level settings that an encoder cannot run.
@@ -2873,7 +2944,7 @@ def render_variant(
         model_source=model,
         quantization=variant.quantization,
         backend=variant.backend,
-        backend_version=backend_version,
+        backend_version=None if fields.get("image_name") else backend_version,
         backend_parameters=params,
         env=env,
         categories=categories,

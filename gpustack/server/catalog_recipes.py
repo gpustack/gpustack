@@ -68,7 +68,7 @@ def load_recipe_document(raw: str) -> RecipeDocument:
     if not isinstance(data, dict):
         raise ValueError("the recipe document must be a YAML mapping with recipes")
     try:
-        return validate_recipe_document(data)
+        return validate_recipe_document(data, strict_custom_backend=False)
     except Exception as e:
         raise ValueError(f"the recipe document is unreadable: {e}")
 

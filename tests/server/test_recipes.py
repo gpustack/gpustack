@@ -2749,10 +2749,21 @@ async def test_the_configuration_list_without_a_page_returns_every_row(
 
 
 def test_recipe_ids_keep_reserved_names_and_paths_distinct():
-    names = ["Org/ABC", "Org--ABC", "*", "any-model", "variants", "/data/A", "/data/a"]
+    names = [
+        "Org/ABC",
+        "Org--ABC",
+        "*",
+        "any-model",
+        "variants",
+        "hardware",
+        "/data/A",
+        "/data/a",
+    ]
     ids = {service.recipe_id(name) for name in names}
     assert len(ids) == len(names)
     assert "variants" not in ids
+    assert "hardware" not in ids
+    assert service.recipe_id("Hardware") == service.recipe_id("hardware")
     assert all("/" not in rid for rid in ids)
     assert service.recipe_id("ORG/abc") == service.recipe_id("org/ABC")
 

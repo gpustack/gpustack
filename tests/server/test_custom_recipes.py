@@ -1347,3 +1347,299 @@ def test_role_cache_service_ids_are_not_portable():
                 "cache_service_id": 19,
             },
         )
+
+
+@pytest.mark.parametrize(
+    "backend,deployment,reason",
+    [
+        ("Custom", {}, "image_name"),
+        (
+            "custom",
+            {"image_name": "   ", "run_command": "serve {{model_path}}"},
+            "image_name",
+        ),
+        ("CUSTOM", {"image_name": "repo/custom:v1"}, "run_command"),
+        (
+            " Custom ",
+            {"image_name": "repo/custom:v1", "run_command": "   "},
+            "run_command",
+        ),
+    ],
+)
+def test_custom_backend_variant_requires_image_and_run_command(
+    backend, deployment, reason
+):
+    from gpustack.validation.recipe_disaggregation import validate_recipe_document
+
+    submitted = recipe_in(
+        variant("custom-engine", backend=backend, deployment=deployment)
+    )
+    with pytest.raises(ValueError, match=reason):
+        service.validate_custom_recipe(submitted)
+    with pytest.raises(ValueError, match=reason):
+        validate_recipe_document(
+            {
+                "recipes": [
+                    {
+                        "name": "org/New-8B",
+                        "title": "New-8B",
+                        "variants": [
+                            {
+                                **variant(
+                                    "custom-engine",
+                                    backend=backend,
+                                    deployment=deployment,
+                                ),
+                                "origin": {"source": "custom"},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+
+
+def test_existing_incomplete_custom_recipes_and_catalog_specs_remain_readable():
+    from gpustack.schemas.custom_recipes import CustomRecipePublic
+    from gpustack.schemas.model_sets import ModelSpec
+    from gpustack.schemas.recipes import RecipeOrigin, RecipeVerificationEnum
+    from gpustack.server.recipes import RecipeIndex, catalog_variant
+
+    stored = CustomRecipePublic.model_validate(
+        {
+            "id": 1,
+            "revision": 1,
+            "name": "org/Legacy",
+            "recipe": {
+                "name": "org/Legacy",
+                "title": "Legacy",
+                "variants": [
+                    {
+                        "name": "legacy-custom",
+                        "backend": "Custom",
+                        "repo_id": "org/Legacy",
+                        "deployment": {"image_name": "repo/custom:v1"},
+                        "origin": {"source": "custom"},
+                    }
+                ],
+            },
+        }
+    )
+    assert stored.recipe.variants[0].backend == "Custom"
+
+    spec = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="org/Catalog-Custom",
+        backend="Custom",
+        image_name="repo/custom:v1",
+        mode="standard",
+    )
+    converted = catalog_variant(
+        spec,
+        RecipeVerificationEnum.CUSTOM_PROVIDED,
+        RecipeOrigin(source="custom-catalog"),
+    )
+    assert converted is not None
+    index = RecipeIndex.build(
+        [
+            stored.recipe.model_copy(
+                update={
+                    "name": "org/Catalog-Custom",
+                    "variants": [converted],
+                }
+            )
+        ]
+    )
+    assert len(index.recipes) == 1
+
+
+@pytest.mark.asyncio
+async def test_custom_backend_and_custom_image_variants_render_without_version():
+    from gpustack.schemas.recipes import RecipeFitEnum
+    from gpustack.server.recipes import BackendCatalog, static_fit
+
+    custom_item = variant(
+        "custom-engine",
+        backend="Custom",
+        deployment={
+            "image_name": "registry.example.com/custom:v1",
+            "run_command": "serve {{model_path}} --port {{port}}",
+        },
+    )
+    custom_recipe = await service.prepare_custom_recipe(recipe_in(custom_item))
+    custom_variant = custom_recipe.variants[0]
+    fit = static_fit(custom_variant, [], BackendCatalog([], []))
+    assert fit.fit == RecipeFitEnum.MATCHED
+    assert fit.version is None
+    rendered_custom = render_variant(
+        custom_recipe, custom_variant, {}, backend_version="0.1.0"
+    )
+    assert rendered_custom.backend == "Custom"
+    assert rendered_custom.backend_version is None
+    assert rendered_custom.fields["image_name"] == "registry.example.com/custom:v1"
+    assert (
+        rendered_custom.fields["run_command"] == "serve {{model_path}} --port {{port}}"
+    )
+
+    image_item = variant(
+        "vllm-nightly",
+        backend="vLLM",
+        deployment={"image_name": "vllm/vllm-openai:nightly"},
+    )
+    image_recipe = await service.prepare_custom_recipe(recipe_in(image_item))
+    image_variant = image_recipe.variants[0]
+    image_fit = static_fit(image_variant, [], BackendCatalog([], []))
+    assert image_fit.fit == RecipeFitEnum.MATCHED
+    assert image_fit.version is None
+    rendered_image = render_variant(
+        image_recipe, image_variant, {}, backend_version="0.12.0"
+    )
+    assert rendered_image.backend == "vLLM"
+    assert rendered_image.backend_version is None
+    assert rendered_image.fields["image_name"] == "vllm/vllm-openai:nightly"
+
+
+@pytest.mark.asyncio
+async def test_disaggregated_role_custom_image_blocks_version_inheritance_in_pd_resolution():
+    from gpustack.schemas.model_sets import ModelSpec
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.server.pd.role_resolution import resolve_engine_role
+
+    pd = {
+        "mode": "vllm-nixl",
+        "roles": [
+            {
+                "name": "prefill",
+                "backend_version": "0.12.0",
+                "image_name": "registry.example.com/vllm-prefill:custom",
+                "run_command": "vllm serve {{model_path}}",
+            },
+            {"name": "decode"},
+        ],
+    }
+    recipe = await service.prepare_custom_recipe(
+        recipe_in(variant("pd-custom-img", disaggregation=pd))
+    )
+    rendered = render_variant(recipe, recipe.variants[0], {}, backend_version="0.33.0")
+    prefill_data = next(r for r in rendered.fields["roles"] if r["name"] == "prefill")
+    assert prefill_data["backend"] == "vLLM"
+    assert prefill_data["image_name"] == "registry.example.com/vllm-prefill:custom"
+    assert prefill_data["run_command"] == "vllm serve {{model_path}}"
+    assert "backend_version" not in prefill_data
+
+    # Verify PD role resolution accepts the rendered prefill role without
+    # conflicting with the cluster-selected model backend_version.
+    spec = ModelSpec(
+        name="pd-custom-img",
+        source=rendered.model_source.source,
+        huggingface_repo_id=rendered.model_source.huggingface_repo_id,
+        backend=rendered.backend,
+        backend_version=rendered.backend_version,
+        disaggregation=rendered.fields["disaggregation"],
+        roles=rendered.fields["roles"],
+    )
+    pd_recipe = next(
+        r
+        for r in load_pd_mode_catalog().recipes["vllm-nixl"]
+        if r.topology == "pd" and r.default
+    )
+    prefill_role = next(r for r in spec.roles if r.name == "prefill")
+    resolved, _ = resolve_engine_role(spec, prefill_role, pd_recipe, None, {})
+    assert resolved.artifact is not None
+    assert resolved.artifact.image_name == "registry.example.com/vllm-prefill:custom"
+
+
+def test_conductor_role_rejects_custom_image():
+    pd = {
+        "mode": "vllm-ascend-mooncake",
+        "features": ["kv_event_routing"],
+        "roles": [
+            {"name": "prefill"},
+            {"name": "decode"},
+            {"name": "router", "backend": "MindIE-Motor"},
+            {"name": "kv-conductor", "image_name": "custom:latest"},
+        ],
+    }
+    with pytest.raises(ValueError, match="KV Conductor"):
+        service.validate_custom_recipe(
+            recipe_in(variant("bad-conductor", disaggregation=pd))
+        )
+
+
+@pytest.mark.asyncio
+async def test_static_fit_skips_version_check_only_when_all_pd_engines_pin_images():
+    from gpustack.schemas.recipes import RecipeFitEnum
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStatus,
+    )
+    from gpustack.server.recipes import BackendCatalog, static_fit
+
+    workers = [
+        Worker(
+            id=i,
+            name=f"w{i}",
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        index=0,
+                        name="NVIDIA H200",
+                        vendor="nvidia",
+                        memory=MemoryInfo(total=140 * 1024**3),
+                    )
+                ]
+            ),
+        )
+        for i in (1, 2)
+    ]
+
+    all_pinned = await service.prepare_custom_recipe(
+        recipe_in(
+            variant(
+                "pd-all-images",
+                disaggregation={
+                    "mode": "vllm-nixl",
+                    "roles": [
+                        {
+                            "name": "prefill",
+                            "image_name": "registry.example.com/vllm:p1",
+                        },
+                        {
+                            "name": "decode",
+                            "image_name": "registry.example.com/vllm:d1",
+                        },
+                        {
+                            "name": "router",
+                            "image_name": "registry.example.com/router:r1",
+                        },
+                    ],
+                },
+            )
+        )
+    )
+    fit = static_fit(all_pinned.variants[0], workers, BackendCatalog([], []))
+    assert fit.fit == RecipeFitEnum.MATCHED
+    assert fit.version is None
+
+    mixed = await service.prepare_custom_recipe(
+        recipe_in(
+            variant(
+                "pd-mixed",
+                disaggregation={
+                    "mode": "vllm-nixl",
+                    "roles": [
+                        {
+                            "name": "prefill",
+                            "image_name": "registry.example.com/vllm:p1",
+                        },
+                        {"name": "decode"},
+                    ],
+                },
+            )
+        )
+    )
+    mixed_fit = static_fit(mixed.variants[0], workers, BackendCatalog([], []))
+    assert mixed_fit.fit == RecipeFitEnum.INCOMPATIBLE
+    assert mixed_fit.missing_version == ""

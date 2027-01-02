@@ -4,6 +4,7 @@ from math import isfinite
 from typing import Optional, Set
 
 from gpustack.schemas.gpu_filters import GPUFilters
+from gpustack.schemas.models import BackendEnum, canonical_builtin_backend_name
 from gpustack.schemas.recipes import (
     CONDUCTOR_ROLE,
     CPU_ROLES,
@@ -47,6 +48,8 @@ def _check_role(role: RecipeRole, pd: RecipeDisaggregation, backend: str) -> Non
         and "kv_event_routing" in pd.features
         and not role.backend
         and not role.backend_version
+        and not role.image_name
+        and not role.run_command
     ):
         raise ValueError("KV Conductor requires managed MindIE-Motor KV Event Routing.")
 
@@ -72,11 +75,31 @@ def _check_hardware(
         )
 
 
-def validate_recipe_document(data: dict) -> RecipeDocument:
+def validate_custom_backend(variant: RecipeVariant) -> None:
+    """Require explicit image and run command when authoring a Custom backend variant."""
+    if canonical_builtin_backend_name(variant.backend) != BackendEnum.CUSTOM.value:
+        return
+    image_name = (variant.deployment.get("image_name") or "").strip()
+    run_command = (variant.deployment.get("run_command") or "").strip()
+    if not image_name:
+        raise ValueError(
+            f"{variant.name}: Custom backend requires image_name in deployment."
+        )
+    if not run_command:
+        raise ValueError(
+            f"{variant.name}: Custom backend requires run_command in deployment."
+        )
+
+
+def validate_recipe_document(
+    data: dict, *, strict_custom_backend: bool = True
+) -> RecipeDocument:
     """Check a document against the local deployment catalog before publication."""
     document = RecipeDocument.model_validate(data)
     for recipe in document.recipes:
         for variant in recipe.variants:
+            if strict_custom_backend:
+                validate_custom_backend(variant)
             validate_recipe_disaggregation(variant)
     return document
 

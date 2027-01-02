@@ -19,6 +19,7 @@ from gpustack.schemas.recipes import (
     Recipe,
     RecipeEvaluateRequest,
     RecipeEvaluateResponse,
+    RecipeHardwareOptions,
     RecipeIdentifyRequest,
     RecipeIdentifyResponse,
     RecipePublic,
@@ -120,18 +121,26 @@ async def list_recipe_variants(
     source: Optional[str] = None,
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
+    hardware: Optional[str] = None,
     verified: bool = False,
     origin: Optional[str] = None,
 ):
     """List configurations by source group or exact display origin.
 
-    ``source`` selects gpustack, vllm, sglang, community or custom. The broader
-    platform and generic filters are also supported. ``origin`` narrows the
-    result to one origin, such as vllm-omni or custom-catalog.
+    ``source`` selects gpustack, vllm, sglang, hygon, community or custom. The
+    broader platform and generic filters are also supported. ``origin`` narrows
+    the result to one origin, such as vllm-omni or custom-catalog.
     """
     index = await recipe_service.load_recipe_index(session, viewing_org(ctx))
     rows = recipe_service.variant_rows(
-        index, search, source, backend, vendor, verified, origin=origin
+        index,
+        search,
+        source,
+        backend,
+        vendor,
+        verified,
+        origin=origin,
+        hardware=hardware,
     )
     rows = recipe_service.sort_variant_rows(rows, params.order_by)
     page, per_page = params.page, params.perPage
@@ -152,6 +161,19 @@ async def list_recipe_variants(
             total=len(rows),
             totalPage=math.ceil(len(rows) / per_page),
         ),
+    )
+
+
+@router.get("/hardware", response_model=RecipeHardwareOptions)
+async def list_recipe_hardware(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    vendor: Optional[str] = None,
+):
+    """List distinct GPU models declared by recipes visible to the caller."""
+    index = await recipe_service.load_recipe_index(session, viewing_org(ctx))
+    return RecipeHardwareOptions(
+        items=recipe_service.hardware_options(index, vendor=vendor)
     )
 
 

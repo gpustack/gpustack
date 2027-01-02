@@ -32,7 +32,10 @@ from gpustack.server.recipes import (
     recipe_repos,
 )
 from gpustack.server.sources.core import sha256_of
-from gpustack.validation.recipe_disaggregation import validate_recipe_disaggregation
+from gpustack.validation.recipe_disaggregation import (
+    validate_custom_backend,
+    validate_recipe_disaggregation,
+)
 from gpustack.utils.recipes import (
     MODELSLIM_DESCRIPTION,
     declares_quantization,
@@ -146,6 +149,7 @@ def validate_custom_recipe(recipe_in: CustomRecipeIn) -> None:
             raise ValueError("A configuration needs a name and backend.")
         if not generic:
             _check_features(recipe_in, variant)
+        validate_custom_backend(variant)
         validate_recipe_disaggregation(variant)
         if not generic and not variant.repo_id.strip():
             raise ValueError(f"{variant.name}: names no model to deploy.")

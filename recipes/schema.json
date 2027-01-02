@@ -422,6 +422,30 @@
           "default": null,
           "title": "Backend Version"
         },
+        "image_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Name"
+        },
+        "run_command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Command"
+        },
         "backend_parameters": {
           "items": {
             "type": "string"
