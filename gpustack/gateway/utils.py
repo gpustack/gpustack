@@ -2804,7 +2804,7 @@ def model_instances_ai_proxy_service_names(
     return names
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_model_ingress(
     ingress_name: str,
     ingress_class_name: str,
@@ -2846,6 +2846,7 @@ async def ensure_model_ingress(
             except ApiException as e:
                 if e.status != 404:
                     logger.error(f"Failed to delete ingress {ingress_name}: {e}")
+                    raise
             return
 
         expected_destinations = '\n'.join(
@@ -2863,7 +2864,7 @@ async def ensure_model_ingress(
         except ApiException as e:
             if e.status != 404:
                 logger.error(f"Failed to get ingress {ingress_name}: {e}")
-                return
+                raise
             existing_ingress = None
         anchor = await mirror_from_anchor_ingress(
             network_v1_client=networking_api,
@@ -3577,7 +3578,7 @@ async def ensure_internal_headers_filter(
     return True
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_fallback_filter(
     event_type: EventType,
     ingress_name: str,
