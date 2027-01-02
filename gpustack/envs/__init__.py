@@ -72,6 +72,14 @@ PROXY_TTFT_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS", 300))
 # the tunnel is per message. The first chunk after a quiet spell is never
 # held: only output already arriving back to back is batched. 0 disables it.
 TUNNEL_COALESCE_MS = float(os.getenv("GPUSTACK_TUNNEL_COALESCE_MS", 5))
+# Maximum unread bytes buffered in memory for a single WebSocket tunnel session
+# before that session is aborted to protect the process from OOM. The tunnel has
+# no flow control, so a peer that reads steadily but slower than the sender also
+# reaches the limit on a large transfer and gets a truncated body. 0, the
+# default, disables it.
+TUNNEL_MAX_SESSION_BUFFER_BYTES = int(
+    os.getenv("GPUSTACK_TUNNEL_MAX_SESSION_BUFFER_BYTES", 0)
+)
 # Inter-chunk budget, applied only once a streaming response has started.
 PROXY_STREAM_IDLE_TIMEOUT = int(
     os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 300)

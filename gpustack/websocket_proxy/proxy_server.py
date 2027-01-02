@@ -160,6 +160,15 @@ async def _read_headers(reader: asyncio.StreamReader) -> Dict[str, str]:
     return headers
 
 
+def _release_manager_connection(
+    connection_manager: BaseConnectionManager,
+    connection: Optional[IOConnection],
+) -> None:
+    session_id = getattr(connection, "session_id", None)
+    if session_id is not None and hasattr(connection_manager, "pop_connection"):
+        connection_manager.pop_connection(session_id)
+
+
 async def _handle_connect(
     client_connection: AsyncIOConnection,
     target: str,
@@ -190,9 +199,22 @@ async def _handle_connect(
         await client_connection.send_error(502, str(e))
         return
 
-    # Send 200 Connection Established
-    await client_connection.write_connect_established()
-    await tunnel(client_connection, connection)
+    try:
+        # Send 200 Connection Established
+        await client_connection.write_connect_established()
+        await tunnel(client_connection, connection)
+    finally:
+        _release_manager_connection(connection_manager, connection)
+        await _safe_close_connection(connection)
+
+
+async def _safe_close_connection(connection: Optional[IOConnection]) -> None:
+    if connection is None:
+        return
+    try:
+        await connection.close()
+    except Exception as e:
+        logger.debug(f"[Proxy] Error closing upstream connection: {e}")
 
 
 # Hop-by-hop headers that should not be forwarded
@@ -353,8 +375,8 @@ async def _handle_http(
     except HTTPException as e:
         await client_connection.send_error(e.status_code, e.detail)
     finally:
-        if connection:
-            await connection.close()
+        _release_manager_connection(connection_manager, connection)
+        await _safe_close_connection(connection)
 
 
 def _header_get(headers: list[tuple[str, str]], key: str) -> str:
