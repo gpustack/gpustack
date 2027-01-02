@@ -3844,17 +3844,14 @@ class ServeManager(SleepManager, ContainerLogPersister):
             # default) for a scheduler response before returning 503, and
             # _probe_sglang_component_health follows /health with /server_info
             # within the same deadline.
-            override = (
-                safe_int(
-                    (model.env or {}).get(
-                        'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT'
-                    ),
+            if model is not None and model.env:
+                override = safe_int(
+                    model.env.get('GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT'),
                     25,
                 )
-                if model is not None
-                else 25
-            )
-            return max(25, override)
+                if override > 0:
+                    return override
+            return 25
         return 15
 
     def _component_health_targets(self, mi, model=None):

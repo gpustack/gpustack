@@ -6728,19 +6728,14 @@ def test_running_sglang_engine_component_health_allows_25s_and_honors_override(
     )
     assert (healthy, reason) == (True, '')
 
-    # Larger per-model health check timeouts raise the running engine budget,
-    # while smaller values never undercut the 25s SGLang floor.
-    s.model.env = {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT': '45'}
-    override_targets = s.manager._component_health_targets(s.mi, s.model)
-    assert {key[3]: val[2] for key, val in override_targets.items()}[
-        'sglang_engine'
-    ] == 45
-
-    s.model.env = {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT': '10'}
-    floored_targets = s.manager._component_health_targets(s.mi, s.model)
-    assert {key[3]: val[2] for key, val in floored_targets.items()}[
-        'sglang_engine'
-    ] == 25
+    # Explicit positive per-model overrides take precedence, matching
+    # _get_inference_health_check_config, while non-positive values fall back to 25s.
+    for raw_val, expected_timeout in (('45', 45), ('10', 10), ('0', 25)):
+        s.model.env = {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT': raw_val}
+        override_targets = s.manager._component_health_targets(s.mi, s.model)
+        assert {key[3]: val[2] for key, val in override_targets.items()}[
+            'sglang_engine'
+        ] == expected_timeout
 
 
 @pytest.mark.parametrize(
