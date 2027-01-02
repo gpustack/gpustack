@@ -18,6 +18,7 @@ def _router(**changes):
     identity = {
         "id": 72,
         "model_id": 12,
+        "model_name": "qwen3-8b-motor",
         "owner_principal_id": 2,
         "group_id": "pdo",
         "worker_id": 8,
@@ -39,6 +40,11 @@ def test_motor_config_uses_platform_ports_and_launch_fences_private_key():
 
     router = _router()
     config = coordinator_config(router)["motor_coordinator_config"]
+    assert config["aigw"] == {
+        "id": "qwen3-8b-motor",
+        "object": "model",
+        "owned_by": "motor",
+    }
     assert config["api_config"]["coordinator_api_infer_port"] == 40001
     assert config["api_config"]["coordinator_api_mgmt_port"] == 40002
     assert config["api_config"]["coordinator_obs_port"] == 40003
@@ -49,6 +55,23 @@ def test_motor_config_uses_platform_ports_and_launch_fences_private_key():
     assert key != management_key("server-test-secret", _router(restart_count=1))
     with pytest.raises(ValueError, match="distinct"):
         coordinator_config(_router(port=40003))
+
+
+@pytest.mark.parametrize(
+    ("instance_name", "override_name"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("qwen3-8b-motor", ""),
+        ("qwen3-8b-motor", "   "),
+    ],
+)
+def test_motor_config_rejects_missing_served_model_name(instance_name, override_name):
+    from gpustack.server.pd.motor_config import coordinator_config
+
+    with pytest.raises(ValueError, match="served model name"):
+        coordinator_config(_router(model_name=instance_name), model_name=override_name)
 
 
 def test_motor_preserves_unchanged_member_ids_and_never_reuses_retired_ids():
@@ -369,7 +392,7 @@ async def test_private_motor_launch_requires_worker_and_exact_fence(
         kind=PrincipalType.SYSTEM, worker=SimpleNamespace(id=8, cluster_id=5)
     )
     ctx = SimpleNamespace(user=user)
-    live_model = SimpleNamespace(owner_principal_id=2)
+    live_model = SimpleNamespace(owner_principal_id=2, name="qwen3-8b-live")
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=live_model))
     monkeypatch.setattr(
@@ -414,6 +437,11 @@ async def test_private_motor_launch_requires_worker_and_exact_fence(
     router.backend_parameters = ["--log-level", " debug "]
     material = await model_instances.get_motor_router_launch_config(**query)
     coordinator = material["coordinator_config"]["motor_coordinator_config"]
+    assert coordinator["aigw"] == {
+        "id": "qwen3-8b-live",
+        "object": "model",
+        "owned_by": "motor",
+    }
     assert coordinator["logging_config"]["log_level"] == "DEBUG"
 
     router.backend_parameters = [

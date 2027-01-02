@@ -52,10 +52,14 @@ def management_key(root: str, instance) -> str:
 def coordinator_config(
     instance,
     *,
+    model_name: Optional[str] = None,
     conductor: Optional[MotorConductorEndpoint] = None,
     tuning: Optional[MotorTuningArgs] = None,
 ) -> dict:
     """Produce a non-secret configuration with separate business/control/metrics."""
+    served_model = instance.model_name if model_name is None else model_name
+    if not isinstance(served_model, str) or not served_model.strip():
+        raise ValueError("Motor requires a served model name")
     named = instance.named_ports or {}
     ports = [instance.port] + [
         getattr(named.get(name), "base", None) for name in ("management", "prometheus")
@@ -92,6 +96,11 @@ def coordinator_config(
             }
     return {
         "motor_coordinator_config": {
+            "aigw": {
+                "id": served_model,
+                "object": "model",
+                "owned_by": "motor",
+            },
             "api_config": {
                 "coordinator_api_host": "0.0.0.0",
                 "coordinator_api_infer_port": ports[0],
