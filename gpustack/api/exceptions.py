@@ -7,7 +7,6 @@ import logging
 import re
 from pydantic import BaseModel
 
-
 logger = logging.getLogger(__name__)
 
 # Starlette renamed HTTP_422_UNPROCESSABLE_ENTITY to HTTP_422_UNPROCESSABLE_CONTENT
@@ -114,6 +113,11 @@ InvalidException = http_exception_factory(
 )
 BadRequestException = http_exception_factory(
     status.HTTP_400_BAD_REQUEST, "BadRequest", "Bad request"
+)
+TooManyRequestsException = http_exception_factory(
+    status.HTTP_429_TOO_MANY_REQUESTS,
+    "TooManyRequests",
+    "Too many requests",
 )
 InternalServerErrorException = http_exception_factory(
     status.HTTP_500_INTERNAL_SERVER_ERROR,

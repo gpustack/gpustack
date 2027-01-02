@@ -147,6 +147,8 @@ class RouteTargetResolution(NamedTuple):
     model_id: int
     overridden_model_name: Optional[str]
     weight: int
+    target_id: Optional[int] = None
+    max_running_requests: Optional[int] = None
 
 
 class _AccessibleModelScopes(NamedTuple):
@@ -1488,14 +1490,20 @@ class ModelRouteService:
             )
             allowed_route_ids = {r.id for r in owner_routes if r.id in route_ids}
             targets = [t for t in targets if t.route_id in allowed_route_ids]
+        eligible = [t for t in targets if t.model_id is not None]
+        main_targets = [
+            t for t in eligible if not getattr(t, "fallback_status_codes", None)
+        ]
+        selected = main_targets or eligible
         return [
             RouteTargetResolution(
                 model_id=target.model_id,
                 overridden_model_name=target.overridden_model_name,
                 weight=target.weight,
+                target_id=getattr(target, "id", None),
+                max_running_requests=getattr(target, "max_running_requests", None),
             )
-            for target in targets
-            if target.model_id is not None
+            for target in selected
         ]
 
     @locked_cached()
