@@ -12,10 +12,9 @@ from gpustack.api.exceptions import (
     BadRequestException,
 )
 from gpustack.server.services import (
-    APIKeyService as _CachedAPIKeyService,
+    APIKeyService,
     ModelRouteService,
     UserService,
-    UserService as _CachedUserService,
 )
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.users import User
@@ -186,7 +185,7 @@ async def _caller_priority(session, user, api_key) -> Optional[int]:
 
 
 async def _marker_caller(
-    session, marker: dict
+    session: object, marker: dict
 ) -> Tuple[Optional[int], Optional[ApiKey]]:
     """``(priority, key)`` for the caller a verified marker names, as of now.
 
@@ -225,10 +224,13 @@ async def _marker_caller(
     user_id = tail[len("gpustack-") :]
     if not user_id.isdigit():
         return None, None
-    use_cached_services = isinstance(session, AsyncSession)
+    # Direct unit-test callers may pass lightweight session/service stubs;
+    # dispatch through cached services whenever a real AsyncSession is active.
+    user_service = UserService(session) if isinstance(session, AsyncSession) else None
+    key_service = APIKeyService(session) if isinstance(session, AsyncSession) else None
     user = (
-        await _CachedUserService(session).get_by_id(int(user_id))
-        if use_cached_services
+        await user_service.get_by_id(int(user_id))
+        if user_service is not None and hasattr(user_service, "get_by_id")
         else await User.one_by_id(session, int(user_id))
     )
     if user is None or not user.is_active:
@@ -238,8 +240,8 @@ async def _marker_caller(
         key_id = marker.get("key")
         if isinstance(key_id, int):
             api_key = (
-                await _CachedAPIKeyService(session).get_by_id(key_id)
-                if use_cached_services
+                await key_service.get_by_id(key_id)
+                if key_service is not None and hasattr(key_service, "get_by_id")
                 else await ApiKey.one_by_id(session, key_id)
             )
             # The row behind the id must still be the key the marker was
@@ -252,8 +254,8 @@ async def _marker_caller(
                 return None, None
         else:
             api_key = (
-                await _CachedAPIKeyService(session).get_by_access_key(access_key)
-                if use_cached_services
+                await key_service.get_by_access_key(access_key)
+                if key_service is not None and hasattr(key_service, "get_by_access_key")
                 else await ApiKey.one_by_fields(session, {"access_key": access_key})
             )
             if api_key is None or api_key.user_id != user.id:

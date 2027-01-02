@@ -770,8 +770,7 @@ class APIKeyService:
             result = await ApiKey.one_by_id(self.session, key_id)
             if result is None:
                 return None
-            if isinstance(self.session, AsyncSession):
-                self.session.expunge(result)
+            self.session.expunge(result)
             return result
         async with async_session() as session:
             result = await ApiKey.one_by_id(session, key_id)
@@ -1244,7 +1243,10 @@ def _invalidate_user_cache_on_commit(event: Event) -> None:
             UserService.get_by_id, event.id, sync_coordinator=False
         )
     data = getattr(event, "data", None)
-    username = getattr(data, "username", None) or getattr(data, "name", None)
+    if isinstance(data, dict):
+        username = data.get("username") or data.get("name")
+    else:
+        username = getattr(data, "username", None) or getattr(data, "name", None)
     if username:
         invalidate_cache_by_key_sync(
             UserService.get_by_username, username, sync_coordinator=False
@@ -1269,7 +1271,11 @@ def _invalidate_api_key_cache_on_commit(event: Event) -> None:
             APIKeyService.get_by_id, event.id, sync_coordinator=False
         )
     data = getattr(event, "data", None)
-    access_key = getattr(data, "access_key", None)
+    access_key = (
+        data.get("access_key")
+        if isinstance(data, dict)
+        else getattr(data, "access_key", None)
+    )
     if access_key is not None:
         invalidate_cache_by_key_sync(
             APIKeyService.get_by_access_key, access_key, sync_coordinator=False
