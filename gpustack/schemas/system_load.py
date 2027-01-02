@@ -8,7 +8,11 @@ from gpustack.mixins.active_record import ActiveRecordMixin
 
 class SystemLoad(SQLModel, ActiveRecordMixin, table=True):
     __tablename__ = 'system_loads'
-    __table_args__ = (sa.Index("idx_system_loads_cluster_id", "cluster_id"),)
+    __table_args__ = (
+        sa.Index("idx_system_loads_cluster_id", "cluster_id"),
+        sa.Index("idx_system_loads_cluster_id_timestamp", "cluster_id", "timestamp"),
+        sa.Index("idx_system_loads_timestamp", "timestamp"),
+    )
     id: Optional[int] = Field(default=None, primary_key=True)
     timestamp: int = Field(
         default_factory=lambda: int(datetime.now(timezone.utc).timestamp())
