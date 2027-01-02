@@ -1106,13 +1106,7 @@ async def authenticate_gateway_asserted_identity(
         key_id = _parse_key_ref(key_ref)
         if key_id is None:
             return None, None
-        # Detached like the access-key branch above, which goes through a cached
-        # service that expunges. Harmless either way under
-        # ``expire_on_commit=False``, but two paths returning objects with
-        # different session affinity is a difference waiting to matter.
-        api_key = await ApiKey.one_by_id(session, key_id)
-        if api_key is not None:
-            session.expunge(api_key)
+        api_key = await APIKeyService(session).get_by_id(key_id)
     if api_key is None:
         return None, None
     # The access-key branch is already filtered by ``get_by_access_key``; the

@@ -326,6 +326,8 @@ class UserService:
             await delete_cache_by_key(
                 APIKeyService.get_by_access_key, apikey.access_key
             )
+            if apikey.id is not None:
+                await delete_cache_by_key(APIKeyService.get_by_id, apikey.id)
         return result
 
     async def model_allowed_for_user(
@@ -758,8 +760,24 @@ async def sync_user_group_memberships(
 class APIKeyService:
     def __init__(self, session: Optional[AsyncSession] = None):
         """Initialize with a session; ``session=None`` is only supported for
-        lazy-session cached reads via ``get_by_access_key``."""
+        lazy-session cached reads via ``get_by_access_key`` and ``get_by_id``."""
         self.session = session
+
+    @locked_cached(ttl=_auth_cache_ttl)
+    async def get_by_id(self, key_id: int) -> Optional[ApiKey]:
+        """Look up an API key by primary key id, detached for caching."""
+        if self.session is not None:
+            result = await ApiKey.one_by_id(self.session, key_id)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await ApiKey.one_by_id(session, key_id)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     @locked_cached(ttl=_auth_cache_ttl)
     async def get_by_access_key(self, access_key: str) -> Optional[ApiKey]:
@@ -831,11 +849,17 @@ class APIKeyService:
     async def update(self, api_key: ApiKey, source: Union[dict, SQLModel, None] = None):
         result = await api_key.update(self.session, source)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
+        if api_key.id is not None:
+            await delete_cache_by_key(self.get_by_id, api_key.id)
         return result
 
     async def delete(self, api_key: ApiKey):
+        key_id = api_key.id
+        access_key = api_key.access_key
         result = await api_key.delete(self.session)
-        await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
+        await delete_cache_by_key(self.get_by_access_key, access_key)
+        if key_id is not None:
+            await delete_cache_by_key(self.get_by_id, key_id)
         return result
 
 
@@ -1219,7 +1243,10 @@ def _invalidate_user_cache_on_commit(event: Event) -> None:
             UserService.get_by_id, event.id, sync_coordinator=False
         )
     data = getattr(event, "data", None)
-    username = getattr(data, "username", None) or getattr(data, "name", None)
+    if isinstance(data, dict):
+        username = data.get("username") or data.get("name")
+    else:
+        username = getattr(data, "username", None) or getattr(data, "name", None)
     if username:
         invalidate_cache_by_key_sync(
             UserService.get_by_username, username, sync_coordinator=False
@@ -1239,16 +1266,37 @@ def _invalidate_user_cache_on_commit(event: Event) -> None:
 
 
 def _invalidate_api_key_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            APIKeyService.get_by_id, event.id, sync_coordinator=False
+        )
     data = getattr(event, "data", None)
-    access_key = getattr(data, "access_key", None)
-    if access_key:
+    access_key = (
+        data.get("access_key")
+        if isinstance(data, dict)
+        else getattr(data, "access_key", None)
+    )
+    if access_key is not None:
         invalidate_cache_by_key_sync(
             APIKeyService.get_by_access_key, access_key, sync_coordinator=False
         )
 
 
+def _invalidate_request_priority_class_on_remote(event: Event) -> None:
+    from gpustack.schemas.request_priority_classes import (
+        invalidate_request_priority_class_cache,
+    )
+
+    invalidate_request_priority_class_cache(event)
+
+
 register_post_commit_hook("principal", _invalidate_user_cache_on_commit)
 register_post_commit_hook("apikey", _invalidate_api_key_cache_on_commit)
+event_bus.add_remote_event_listener("principal", _invalidate_user_cache_on_commit)
+event_bus.add_remote_event_listener("apikey", _invalidate_api_key_cache_on_commit)
+event_bus.add_remote_event_listener(
+    "requestpriorityclass", _invalidate_request_priority_class_on_remote
+)
 
 
 def _invalidate_worker_cache_on_commit(event: Event) -> None:

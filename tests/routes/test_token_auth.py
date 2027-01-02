@@ -95,18 +95,21 @@ _live = {"users": {}, "keys": {}, "keys_by_id": {}}
 def stub_rows(monkeypatch):
     """Stand in for the two tables the marker hit reads the caller from."""
 
-    async def user_one_by_id(session, user_id, *args, **kwargs):
+    class _APIKeyService:
+        def __init__(self, session):
+            pass
+
+        async def get_by_id(self, key_id):
+            return _live["keys_by_id"].get(key_id)
+
+        async def get_by_access_key(self, access_key):
+            return _live["keys"].get(access_key)
+
+    async def user_by_id(self, user_id):
         return _live["users"].get(user_id)
 
-    async def key_one_by_id(session, key_id, *args, **kwargs):
-        return _live["keys_by_id"].get(key_id)
-
-    async def key_one_by_fields(session, fields, *args, **kwargs):
-        return _live["keys"].get(fields.get("access_key"))
-
-    monkeypatch.setattr("gpustack.routes.token.User.one_by_id", user_one_by_id)
-    monkeypatch.setattr("gpustack.routes.token.ApiKey.one_by_id", key_one_by_id)
-    monkeypatch.setattr("gpustack.routes.token.ApiKey.one_by_fields", key_one_by_fields)
+    monkeypatch.setattr("gpustack.routes.token.APIKeyService", _APIKeyService)
+    monkeypatch.setattr("gpustack.routes.token.UserService.get_by_id", user_by_id)
     for table in _live.values():
         table.clear()
     yield
@@ -178,6 +181,9 @@ def route_policy(monkeypatch):
         async def model_allowed_for_user(self, model_name, user_id, api_key):
             return True
 
+        async def get_by_id(self, user_id):
+            return _live["users"].get(user_id)
+
     monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
     monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
     return state
@@ -191,6 +197,9 @@ def _install_asserted_lookups(monkeypatch, api_key, user):
         async def get_by_access_key(self, access_key):
             return api_key
 
+        async def get_by_id(self, key_id):
+            return api_key
+
     class _AuthUserService:
         def __init__(self, session):
             pass
@@ -198,12 +207,8 @@ def _install_asserted_lookups(monkeypatch, api_key, user):
         async def get_by_id(self, user_id):
             return user
 
-    async def _one_by_id(session, key_id):
-        return api_key
-
     monkeypatch.setattr("gpustack.api.auth.APIKeyService", _APIKeyService)
     monkeypatch.setattr("gpustack.api.auth.UserService", _AuthUserService)
-    monkeypatch.setattr("gpustack.api.auth.ApiKey.one_by_id", _one_by_id)
 
 
 def _forbid_credential_auth(monkeypatch):
@@ -1567,6 +1572,9 @@ async def test_resource_cache_hit_miss_and_legacy_marker(monkeypatch):
 
         async def model_allowed_for_user(self, model_name, user_id, api_key):
             return True
+
+        async def get_by_id(self, user_id):
+            return _live["users"].get(user_id)
 
     monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
     monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
