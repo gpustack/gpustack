@@ -819,10 +819,7 @@ async def test_server_proxy_enforces_target_max_running_requests(monkeypatch, st
     )
     instance = new_model_instance(7, "qwen3", 1, worker_id=1)
     instance.worker_ip, instance.port = "10.0.0.1", 40000
-    monkeypatch.setattr(
-        openai_route, "get_running_instance", AsyncMock(return_value=instance)
-    )
-    monkeypatch.setattr(openai_route, "get_model_instance_workloads", lambda _: None)
+    _stub_running_instances(monkeypatch, {1: [instance]})
     monkeypatch.setattr(
         openai_route.WorkerService,
         "get_by_id",
@@ -925,34 +922,116 @@ async def test_server_proxy_enforces_target_max_running_requests(monkeypatch, st
         assert openai_route._inflight_by_target == {}
 
 
-@pytest.mark.asyncio
-async def test_server_proxy_overflows_to_peer_target_with_headroom(monkeypatch):
-    """When one weighted target reaches max_running_requests, requests overflow
-    to a peer target with remaining capacity."""
+def _stub_running_instances(monkeypatch, by_model, endpoints=1):
+    """Serve ``by_model`` as the running instances, all on usable workers."""
+    openai_route._inflight_by_target.clear()
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        "get_running_instances",
+        AsyncMock(side_effect=lambda model_id: by_model.get(model_id, [])),
+    )
+    monkeypatch.setattr(
+        openai_route, "_proxy_endpoint_workers", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        openai_route, "_proxy_endpoints", lambda instance, workers: [None] * endpoints
+    )
+    monkeypatch.setattr(openai_route, "get_model_instance_workloads", lambda _: None)
+
+
+def _stub_models(monkeypatch):
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        "get_by_id",
+        AsyncMock(side_effect=lambda id: SimpleNamespace(id=id, roles=None)),
+    )
+
+
+def _limited(model_id, limit, weight=100):
     from gpustack.server.services import RouteTargetResolution
 
-    openai_route._inflight_by_target.clear()
-    primary = RouteTargetResolution(1, None, 100, target_id=10, max_running_requests=1)
-    peer = RouteTargetResolution(2, None, 100, target_id=11, max_running_requests=1)
-
-    _, lease1 = await openai_route._select_target_with_lease(
-        MagicMock(), [primary], "qa-cap17"
+    return RouteTargetResolution(
+        model_id, None, weight, target_id=model_id * 10, max_running_requests=limit
     )
-    try:
-        chosen, lease2 = await openai_route._select_target_with_lease(
-            MagicMock(), [primary, peer], "qa-cap17"
-        )
-        assert chosen.target_id == 11
-        lease2.release()
-    finally:
-        lease1.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight", [0, 100])
+@pytest.mark.parametrize(
+    "replicas, endpoints, limit, admitted",
+    [(1, 1, 1, 1), (2, 1, 1, 2), (3, 1, 2, 6), (1, 4, 1, 4), (1, 1, 0, 0)],
+)
+async def test_max_running_requests_applies_to_each_instance(
+    monkeypatch, replicas, endpoints, limit, admitted, weight
+):
+    """A target admits its limit once per instance endpoint, and no instance
+    takes more than its own share while others have room."""
+    from collections import Counter
+
+    from gpustack.api.exceptions import TooManyRequestsException
+    from tests.utils.model import new_model_instance
+
+    instances = [
+        new_model_instance(id, f"i{id}", 1, worker_id=1) for id in range(replicas)
+    ]
+    _stub_running_instances(monkeypatch, {1: instances}, endpoints)
+    _stub_models(monkeypatch)
+    target = _limited(1, limit, weight)
+
+    results = await asyncio.gather(
+        *(openai_route._select_target(None, [target]) for _ in range(admitted + 2)),
+        return_exceptions=True,
+    )
+
+    taken = [result for result in results if isinstance(result, tuple)]
+    refused = [r for r in results if isinstance(r, TooManyRequestsException)]
+    assert (len(taken), len(refused)) == (admitted, 2)
+    per_instance = Counter(instance.id for _, instance, _ in taken)
+    assert all(count == limit * endpoints for count in per_instance.values())
+
+    for _, _, lease in taken:
+        lease.release()
+        lease.release()
     assert openai_route._inflight_by_target == {}
 
 
 @pytest.mark.asyncio
-async def test_serving_ahead_of_state_preserves_target_concurrency_cap_and_skips_fallback(
-    monkeypatch,
-):
+async def test_server_proxy_overflows_to_peer_target_with_headroom(monkeypatch):
+    """A full weighted target passes requests on to a weighted peer, never to a
+    target without a weight."""
+    from gpustack.api.exceptions import TooManyRequestsException
+    from tests.utils.model import new_model_instance
+
+    _stub_running_instances(
+        monkeypatch,
+        {id: [new_model_instance(id, f"i{id}", id, worker_id=1)] for id in (1, 2, 3)},
+    )
+    _stub_models(monkeypatch)
+    targets = [_limited(1, 1), _limited(2, 1), _limited(3, 1, weight=0)]
+
+    held = [await openai_route._select_target(None, targets) for _ in range(2)]
+    assert {target.model_id for target, _, _ in held} == {1, 2}
+    with pytest.raises(TooManyRequestsException):
+        await openai_route._select_target(None, targets)
+
+    for _, _, lease in held:
+        lease.release()
+    assert openai_route._inflight_by_target == {}
+
+
+@pytest.mark.asyncio
+async def test_a_target_without_running_instances_reserves_nothing(monkeypatch):
+    """Whether such a deployment starts for the request is decided later."""
+    _stub_running_instances(monkeypatch, {})
+    _stub_models(monkeypatch)
+    target = _limited(1, 1)
+
+    assert await openai_route._select_target(None, [target]) == (target, None, None)
+    assert openai_route._inflight_by_target == {}
+
+
+@pytest.mark.asyncio
+async def test_serving_ahead_of_state_preserves_target_concurrency_cap(monkeypatch):
     from gpustack.schemas.model_routes import TargetStateEnum
     from gpustack.server.services import RouteTargetResolution
 
@@ -964,15 +1043,6 @@ async def test_serving_ahead_of_state_preserves_target_concurrency_cap_and_skips
             weight=100,
             max_running_requests=1,
             fallback_status_codes=None,
-            state=TargetStateEnum.UNAVAILABLE,
-        ),
-        SimpleNamespace(
-            id=214,
-            model_id=2,
-            overridden_model_name=None,
-            weight=100,
-            max_running_requests=5,
-            fallback_status_codes=["5xx"],
             state=TargetStateEnum.UNAVAILABLE,
         ),
     ]

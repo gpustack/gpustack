@@ -3,7 +3,17 @@ import re
 import random
 import asyncio
 from contextlib import aclosing
-from typing import Any, AsyncGenerator, Coroutine, List, Optional, Tuple, Union, Dict
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Coroutine,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    Dict,
+)
 import aiohttp
 import logging
 
@@ -41,7 +51,7 @@ from gpustack.schemas.audio import (
 from gpustack.schemas.images import IMAGE_GENERATION_ENDPOINTS, ImageRequestParams
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.videos import VIDEO_SYNC_ENDPOINTS, VideoRequestParams
-from gpustack.schemas.models import Model, servable_instances
+from gpustack.schemas.models import Model, servable_instances, ModelInstance
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -141,42 +151,24 @@ async def _get_dispatch_worker(
 load_balancer = LoadBalancer()
 
 _MAX_INFLIGHT_MESSAGE = "max inflight requests reached, please retry later"
+# Requests this process has in flight per (route target, model instance), for
+# targets with ``max_running_requests`` only. Each Server replica counts its own.
 _inflight_by_target: Dict[Tuple[Any, ...], int] = {}
 
 
-def _target_slot_key(target: RouteTargetResolution, model_name: str) -> Tuple[Any, ...]:
-    target_id = getattr(target, "target_id", None)
-    if target_id is not None:
-        return ("target", target_id)
-    return (
-        "model",
-        model_name,
-        target.model_id,
-        target.overridden_model_name,
-    )
-
-
-def _target_has_headroom(target: RouteTargetResolution, model_name: str) -> bool:
-    limit = getattr(target, "max_running_requests", None)
-    if limit is None:
-        return True
-    return _inflight_by_target.get(_target_slot_key(target, model_name), 0) < limit
-
-
 class _TargetInflightLease:
-    """Idempotent lease tracking one in-flight server-proxied request on a
-    route target with ``max_running_requests`` configured."""
+    """Idempotent lease tracking one in-flight server-proxied request on an
+    instance of a route target with ``max_running_requests`` configured."""
 
     __slots__ = ("_key", "_released")
 
-    def __init__(self, key: Optional[Tuple[Any, ...]]):
+    def __init__(self, key: Tuple[Any, ...]):
         self._key = key
-        self._released = key is None
-        if key is not None:
-            _inflight_by_target[key] = _inflight_by_target.get(key, 0) + 1
+        self._released = False
+        _inflight_by_target[key] = _inflight_by_target.get(key, 0) + 1
 
     def release(self) -> None:
-        if self._released or self._key is None:
+        if self._released:
             return
         self._released = True
         remaining = _inflight_by_target.get(self._key, 1) - 1
@@ -189,44 +181,94 @@ class _TargetInflightLease:
         self.release()
 
 
-def _acquire_target_lease(
-    target: RouteTargetResolution, model_name: str
-) -> _TargetInflightLease:
+async def _reserve_instance(
+    session: AsyncSession, model: Model, target: RouteTargetResolution
+) -> Tuple[ModelInstance, Optional[_TargetInflightLease]]:
+    """Pick an instance of the target and take one of its request slots.
+
+    ``max_running_requests`` applies to each instance of a target, as it does at
+    the gateway, where every endpoint of an instance is a candidate with its own
+    limit. A target without a limit needs no slot.
+
+    Raises:
+        TooManyRequestsException: Every instance is at its limit.
+        ServiceUnavailableException: No instance is running.
+    """
     limit = getattr(target, "max_running_requests", None)
     if limit is None:
-        return _TargetInflightLease(None)
-    return _TargetInflightLease(_target_slot_key(target, model_name))
-
-
-async def _select_target_with_lease(
-    session: AsyncSession,
-    route_targets: List[RouteTargetResolution],
-    model_name: str,
-) -> Tuple[RouteTargetResolution, _TargetInflightLease]:
-    """Pick a target that is under its ``max_running_requests`` cap and acquire
-    its in-flight lease synchronously before yielding back to the event loop."""
-    available = [t for t in route_targets if _target_has_headroom(t, model_name)]
-    if not available:
-        raise TooManyRequestsException(
-            message=_MAX_INFLIGHT_MESSAGE,
-            is_openai_exception=True,
+        instance = await get_running_instance(
+            session, model, target.overridden_model_name
         )
-    target_weights = [t.weight for t in available]
-    if sum(target_weights) > 0:
-        target = random.choices(available, weights=target_weights, k=1)[0]
-        return target, _acquire_target_lease(target, model_name)
+        return instance, None
 
-    candidates = await _without_starts(session, available)
-    ready = [t for t in candidates if _target_has_headroom(t, model_name)]
-    if not ready:
-        ready = [t for t in route_targets if _target_has_headroom(t, model_name)]
-    if not ready:
-        raise TooManyRequestsException(
-            message=_MAX_INFLIGHT_MESSAGE,
-            is_openai_exception=True,
+    def slot_key(instance: ModelInstance) -> Tuple[Any, ...]:
+        return (target.target_id, target.model_id, instance.id)
+
+    capacity: Dict[int, int] = {}
+
+    def has_headroom(instance: ModelInstance, endpoint_count: int) -> bool:
+        capacity[instance.id] = limit * endpoint_count
+        return _inflight_by_target.get(slot_key(instance), 0) < capacity[instance.id]
+
+    while True:
+        instance = await get_running_instance(
+            session, model, target.overridden_model_name, has_headroom=has_headroom
         )
-    target = random.choice(ready)
-    return target, _acquire_target_lease(target, model_name)
+        # Another request may have taken the last slot during the await. There is
+        # none between this check and the lease.
+        key = slot_key(instance)
+        if _inflight_by_target.get(key, 0) < capacity[instance.id]:
+            return instance, _TargetInflightLease(key)
+
+
+async def _select_target(
+    session: AsyncSession, route_targets: List[RouteTargetResolution]
+) -> Tuple[
+    RouteTargetResolution, Optional[ModelInstance], Optional[_TargetInflightLease]
+]:
+    """Draw a target, passing over those whose instances are all at their limit.
+
+    Returns:
+        The target, with the instance and the slot reserved on it. Both are None
+        where the target has no limit or no running instance yet.
+    """
+    # Weighted target selection mirrors the Higress gateway path (ModelRouteTarget.weight).
+    # random.choices raises on an all-zero weight vector, so fall back to uniform there.
+    weighted = [t for t in route_targets if t.weight > 0]
+    pool = weighted or list(await _without_starts(session, route_targets))
+    while pool:
+        if weighted:
+            target = random.choices(pool, weights=[t.weight for t in pool], k=1)[0]
+        else:
+            target = random.choice(pool)
+        if getattr(target, "max_running_requests", None) is None:
+            return target, None, None
+        model = await ModelService(session).get_by_id(target.model_id)
+        if not model:
+            return target, None, None
+        try:
+            instance, lease = await _reserve_instance(session, model, target)
+        except TooManyRequestsException:
+            pool.remove(target)
+            continue
+        except ServiceUnavailableException:
+            # The caller decides whether the deployment starts for the request.
+            return target, None, None
+        return target, instance, lease
+    raise TooManyRequestsException(
+        message=_MAX_INFLIGHT_MESSAGE,
+        is_openai_exception=True,
+    )
+
+
+def _target_resolution(target: ModelRouteTarget) -> RouteTargetResolution:
+    return RouteTargetResolution(
+        model_id=target.model_id,
+        overridden_model_name=target.overridden_model_name,
+        weight=target.weight,
+        target_id=getattr(target, "id", None),
+        max_running_requests=getattr(target, "max_running_requests", None),
+    )
 
 
 # Endpoints served by a dedicated server router (e.g. rerank.router), so the
@@ -528,19 +570,12 @@ async def proxy_request_by_model(
                     is_openai_exception=True,
                 )
             model_route_service = ModelRouteService(session)
-            route_targets: List[RouteTargetResolution] = (
-                await model_route_service.resolve_route_targets(model_name)
+            route_targets = await _targets_for_request(
+                session, request, model_route_service, model_name
             )
-            _check_assistant_deployment(request, route_targets)
-            await _refuse_stopped_route(session, model_name, bool(route_targets))
-            if not route_targets:
-                route_targets = await _targets_of_unready_route(
-                    session, model_route_service, model_name
-                )
-                _check_assistant_deployment(request, route_targets)
             request.state.stream = stream
-            target, target_lease = await _select_target_with_lease(
-                session, route_targets, model_name
+            target, instance, target_lease = await _select_target(
+                session, route_targets
             )
             model = await ModelService(session).get_by_id(target.model_id)
             if not model:
@@ -566,9 +601,8 @@ async def proxy_request_by_model(
             )
             if held is not None:
                 return held
-            instance = await get_running_instance(
-                session, model, target.overridden_model_name
-            )
+            if instance is None:
+                instance, target_lease = await _reserve_instance(session, model, target)
             instance, rank_endpoint = await _select_managed_endpoint(session, instance)
             span.set_attribute("gpustack.model_instance_id", instance.id)
             span.set_attribute("gpustack.model_instance_name", instance.name)
@@ -629,11 +663,12 @@ async def proxy_request_by_model(
                     ),
                     target_lease=target_lease,
                 )
-                hand_off_to_stream = True
-                return StreamingResponseWithStatusCode(
+                response = StreamingResponseWithStatusCode(
                     stream_gen,
                     media_type="text/event-stream",
                 )
+                hand_off_to_stream = True
+                return response
             else:
                 # raise_on_error=False: a non-2xx here is an answer, not a transport
                 # failure. The engine's own rejection (an unsupported parameter, a
@@ -848,8 +883,6 @@ def _proxy_endpoints(instance, workers):
 async def _select_managed_endpoint(session, instance):
     rank_endpoint = None
     if get_model_instance_workloads(instance) is not None:
-        from gpustack.schemas.models import ModelInstance
-
         instance = await ModelInstance.one_by_id(session, instance.id, refresh=True)
         workers = await _proxy_endpoint_workers(session, [instance]) if instance else {}
         endpoints = _proxy_endpoints(instance, workers) if instance else []
@@ -1035,6 +1068,24 @@ def _worker_response_headers(headers) -> Dict[str, str]:
     }
 
 
+async def _targets_for_request(
+    session: AsyncSession,
+    request: Request,
+    model_route_service: ModelRouteService,
+    model_name: str,
+) -> List[RouteTargetResolution]:
+    """The targets a request may be sent to, or the error that says why none."""
+    route_targets = await model_route_service.resolve_route_targets(model_name)
+    _check_assistant_deployment(request, route_targets)
+    await _refuse_stopped_route(session, model_name, bool(route_targets))
+    if not route_targets:
+        route_targets = await _targets_of_unready_route(
+            session, model_route_service, model_name
+        )
+        _check_assistant_deployment(request, route_targets)
+    return route_targets
+
+
 async def _targets_of_unready_route(
     session: AsyncSession, model_route_service: ModelRouteService, model_name: str
 ) -> List[RouteTargetResolution]:
@@ -1071,11 +1122,7 @@ async def _targets_of_unready_route(
     ) or await _targets_to_start(session, primary_targets)
     if not route_targets and fallback_5xx_targets:
         active_fallbacks = [
-            RouteTargetResolution(
-                model_id=target.model_id,
-                overridden_model_name=target.overridden_model_name,
-                weight=target.weight,
-            )
+            _target_resolution(target)
             for target in fallback_5xx_targets
             if _is_active_5xx_fallback(target)
         ]
@@ -1099,13 +1146,7 @@ async def _targets_to_start(
     if not cold_start.gate_installed():
         return []
     return [
-        RouteTargetResolution(
-            model_id=target.model_id,
-            overridden_model_name=target.overridden_model_name,
-            weight=target.weight,
-            target_id=getattr(target, "id", None),
-            max_running_requests=getattr(target, "max_running_requests", None),
-        )
+        _target_resolution(target)
         for target in targets
         if target.model_id is not None
         and not target.fallback_status_codes
@@ -1189,8 +1230,7 @@ async def _targets_serving_ahead_of_state(
     second. Disaggregated groups are left out: their readiness is a property
     of the whole group, which only the status pass decides.
     """
-    main_serving = []
-    fallback_serving = []
+    serving = []
     for target in targets:
         if target.model_id is None:
             continue
@@ -1199,29 +1239,23 @@ async def _targets_serving_ahead_of_state(
             continue
         running = await ModelInstanceService(session).get_running_instances(model.id)
         if servable_instances(model, running):
-            resolution = RouteTargetResolution(
-                model_id=target.model_id,
-                overridden_model_name=target.overridden_model_name,
-                weight=target.weight,
-                target_id=getattr(target, "id", None),
-                max_running_requests=getattr(target, "max_running_requests", None),
-            )
-            if getattr(target, "fallback_status_codes", None):
-                fallback_serving.append(resolution)
-            else:
-                main_serving.append(resolution)
-    return main_serving or fallback_serving
+            serving.append(_target_resolution(target))
+    return serving
 
 
 async def get_running_instance(
     session: AsyncSession,
     model: Model,
     overridden_model_name: Optional[str] = None,
+    has_headroom: Optional[Callable[[ModelInstance, int], bool]] = None,
 ):
     """Pick a RUNNING instance, narrowing by ``mounted_loras`` when a
     LoRA ``overridden_model_name`` is given. The filter is needed
     because ``mounted_loras`` is a one-shot snapshot taken at STARTING
     and never hot-reloaded
+
+    ``has_headroom`` is asked with each instance and its number of usable
+    endpoints; 429 is raised when it accepts none of them.
     """
     running_instances = await ModelInstanceService(session).get_running_instances(
         model.id
@@ -1253,16 +1287,29 @@ async def get_running_instance(
                 is_openai_exception=True,
             )
     workers = await _proxy_endpoint_workers(session, running_instances)
-    running_instances = [
-        instance
+    endpoint_counts = {
+        instance.id: len(_proxy_endpoints(instance, workers))
         for instance in running_instances
-        if _proxy_endpoints(instance, workers)
+    }
+    running_instances = [
+        instance for instance in running_instances if endpoint_counts[instance.id]
     ]
     if not running_instances:
         raise ServiceUnavailableException(
             message="No running instances available",
             is_openai_exception=True,
         )
+    if has_headroom is not None:
+        running_instances = [
+            instance
+            for instance in running_instances
+            if has_headroom(instance, endpoint_counts[instance.id])
+        ]
+        if not running_instances:
+            raise TooManyRequestsException(
+                message=_MAX_INFLIGHT_MESSAGE,
+                is_openai_exception=True,
+            )
     return await load_balancer.get_instance(running_instances)
 
 
