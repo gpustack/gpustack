@@ -102,6 +102,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。部分后端在生成长工具调用参数期间不会输出任何数据，因此该值不宜过小；设为 `0` 可关闭此检查，仅保留 `GPUSTACK_PROXY_TIMEOUT_SECONDS` 总超时。 | `300`  | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
 | `GPUSTACK_TUNNEL_COALESCE_MS` | Worker 转发隧道会话的响应后、读取下一个数据块前的等待时间，单位为毫秒，使连续到达的数据块合并为一条隧道消息。流式响应每批最多增加相应的延迟；空闲之后的首个数据块不会被延迟。仅适用于隧道代理模式的 Worker。设为 `0` 可禁用。 | `5` | Worker |
+| `GPUSTACK_TUNNEL_MAX_SESSION_BUFFER_BYTES` | 单个隧道会话在内存中缓存的未读数据上限，单位为字节。超过上限的会话会被中止。隧道没有流量控制，因此下载速度低于 Worker 发送速度的客户端也可能触及上限，并收到不完整的响应体。设为 `0` 表示不限制。 | `0` | Server & Worker |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
 

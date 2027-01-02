@@ -116,6 +116,9 @@ class TunnelConnection(IOConnection):
         )
         self._queued_bytes: int = 0
         self._read_error: Optional[Exception] = None
+        # Keeps the overflow notification alive: the event loop holds only a
+        # weak reference to its tasks.
+        self._disconnect_task: Optional[asyncio.Task] = None
         self._connection_error: Optional[Exception] = None
         self._closed: bool = False
         self._eof_sent: bool = False
@@ -194,7 +197,9 @@ class TunnelConnection(IOConnection):
                 )
                 self._drain_response_queue()
                 await self.close(notify_peer=False)
-                asyncio.create_task(self._send_bounded_disconnect())
+                self._disconnect_task = asyncio.create_task(
+                    self._send_bounded_disconnect()
+                )
                 return
             logger.trace(f"[Tunnel] Queuing {len(data)} bytes for response tracking")
             self._queued_bytes += len(data)

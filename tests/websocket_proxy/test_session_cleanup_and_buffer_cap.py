@@ -96,3 +96,35 @@ async def test_tunnel_connection_aborts_session_when_response_buffer_exceeds_lim
     with pytest.raises(BufferError):
         await conn.read(timeout=0.5)
     assert conn._closed is True
+
+
+@pytest.mark.asyncio
+async def test_slow_reader_gets_every_byte_by_default():
+    """The tunnel has no flow control, so a reader slower than the sender must
+    not lose its session to the buffer limit unless one is configured."""
+    conn = TunnelConnection(session_id=uuid.uuid4(), websocket=MagicMock())
+    conn.set_connected()
+
+    chunk = b"x" * (16 * 1024 * 1024)
+    for _ in range(5):
+        await conn.handle_data(chunk)
+
+    received = 0
+    for _ in range(5):
+        received += len(await conn.read(timeout=0.5))
+    assert received == 5 * len(chunk)
+    assert conn._closed is False
+
+
+@pytest.mark.asyncio
+async def test_overflow_notification_is_referenced_until_it_is_sent():
+    """The event loop keeps only weak references to tasks."""
+    ws = MagicMock()
+    ws.send_bytes = AsyncMock()
+    conn = TunnelConnection(session_id=uuid.uuid4(), websocket=ws, max_buffered_bytes=4)
+    conn.set_connected()
+
+    await conn.handle_data(b"too long")
+    assert conn._disconnect_task is not None
+    await conn._disconnect_task
+    ws.send_bytes.assert_awaited_once()
