@@ -177,10 +177,8 @@ def ext_auth_module_source(cfg: Config) -> Dict[str, Any]:
     Resolved from the bundled plugin package at whatever version that package
     ships, unless ``gateway_plugin.gpustack-ext-auth.url`` overrides it. Nothing
     is defaulted when neither yields a URL -- a package carrying no such plugin
-    at all. The alternative failure is Envoy unable to pull the module, which
-    means the filter does not load, which under ``FAIL_OPEN`` serves every
-    inference route unauthenticated and silently. A refused startup is the loud
-    form of the same problem.
+    at all. Refusing startup surfaces the missing build immediately with an
+    actionable configuration error instead of publishing an unloadable CR.
     """
     try:
         return plugin_spec_overrides(ext_auth_plugin_name, cfg=cfg)
@@ -197,8 +195,8 @@ def model_route_prefix(cfg: Config) -> str:
 
     Higress qualifies a route name with ``<namespace>/`` when the ingresses
     live outside the gateway's own namespace. Getting this wrong does not fail
-    loudly -- the matcher simply returns nothing, and under ``FAIL_OPEN`` the
-    inference APIs are then served unauthenticated.
+    loudly -- the matcher simply returns nothing, and the plugin then skips
+    routes it does not recognize as inference routes.
     """
     namespace = cfg.get_namespace()
     service_namespace_prefix = (
@@ -218,9 +216,8 @@ def route_match_regexes(cfg: Config) -> List[str]:
 
     Anchored explicitly. The plugin does not anchor patterns for you, and an
     unanchored prefix would match a route that merely contains it somewhere.
-    Empty matches nothing, so an over-narrow pattern fails closed for this
-    plugin -- but under ``FAIL_OPEN`` that means the inference routes are
-    served unauthenticated, not that they are refused.
+    Empty matches nothing, so an over-narrow pattern leaves unmatched routes
+    outside the plugin's ownership gate rather than refusing them.
     """
     return [f"^{re.escape(model_route_prefix(cfg))}"]
 
@@ -449,24 +446,13 @@ def ext_auth_spec(
         # what carries every route the gateway may skip locally.
         matchRules=None,
         defaultConfigDisable=False,
-        # Unchanged from the upstream plugin, and the exposure it carries is a
-        # real one: a module Envoy cannot load means this filter is absent, and
-        # absent means every inference route is served with no authentication,
-        # silently.
-        #
-        # It stays open because the alternative is worse where it matters. The
-        # supported deployments serve modules from their own workload, so a
-        # gateway pod can load them whether or not the server is up (see
-        # ``get_plugin_url_prefix``); what FAIL_CLOSE would add there is a total
-        # inference outage on any transient fetch failure. Where the server does
-        # serve them -- embedded mode, or ``gateway_plugin_server_url`` unset --
-        # FAIL_CLOSE would couple every gateway pod restart to the server being
-        # up, which is the coupling this whole design exists to remove.
-        #
-        # Worth revisiting only alongside a guarantee that the module is always
-        # loadable, which is a property of how it is distributed rather than of
-        # this field.
-        failStrategy="FAIL_OPEN",
+        # Fail closed on Wasm VM initialization, ECDS reload, or runtime trap:
+        # bypassing this filter lets downstream ``gpustack-ai-proxy`` inject
+        # upstream model/provider credentials onto an unauthenticated client
+        # request. Embedded deployments read the module from local ``file://``
+        # storage and external/in-cluster deployments serve modules from their
+        # dedicated plugin endpoint with verified SHA-256 rollouts.
+        failStrategy="FAIL_CLOSE",
         phase="AUTHN",
         priority=360,
         **ext_auth_module_source(cfg),
@@ -643,8 +629,8 @@ def ext_auth_reconcile_spec_diff(
     convention cannot be borrowed here twice over. ``ensure_wasm_plugin``
     passes the result straight to *create* when the CR is absent, so returning
     ``None`` would create one carrying no spec at all; and for this plugin
-    specifically, absent means no authentication filter on any inference route,
-    which ``failStrategy: FAIL_OPEN`` then serves unauthenticated and silently.
+    specifically, an absent CR installs no authentication filter on inference
+    routes at all.
     Every input needed to rebuild it is already in hand, so rebuilding is both
     possible and plainly better than either alternative.
 
