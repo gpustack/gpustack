@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
-import time
 from types import SimpleNamespace
 
 import httpx
@@ -857,9 +856,19 @@ async def test_cycle_timeout_bounds_slow_blackhole_targets_and_loops_are_indepen
             ),
         )
 
+        provider_calls = 0
+        provider_cancelled = 0
+        provider_started = asyncio.Event()
+
         async def slow_provider(url, headers, proxy_url=None, timeout=5.0):
-            await asyncio.sleep(5.0)
-            return (200, b"{}", None)
+            nonlocal provider_calls, provider_cancelled
+            provider_calls += 1
+            provider_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                provider_cancelled += 1
+                raise
 
         async def fast_worker(**kwargs):
             return (
@@ -874,26 +883,41 @@ async def test_cycle_timeout_bounds_slow_blackhole_targets_and_loops_are_indepen
         )
         monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fast_worker)
 
-        reconciler = VideoUsageReconciler(
+        # Self-hosted loop finishes without polling or waiting for slow providers.
+        instance_reconciler = VideoUsageReconciler(
             grace_period_seconds=15.0,
-            cycle_timeout_seconds=0.25,
+            cycle_timeout_seconds=30.0,
         )
-
-        # Self-hosted loop finishes immediately without waiting for slow providers.
-        t0 = time.monotonic()
-        inst_done = await reconciler.reconcile_instances_once()
+        inst_done = await instance_reconciler.reconcile_instances_once()
         assert inst_done == 1
-        assert (time.monotonic() - t0) < 0.5
+        assert provider_calls == 0
 
-        # Provider cycle hits cycle_timeout_seconds (~0.25s) instead of stalling 5s+.
-        t1 = time.monotonic()
-        prov_done = await reconciler.reconcile_providers_once()
-        elapsed = time.monotonic() - t1
+        # Provider cycle cancels in-flight blackhole polls on timeout instead of
+        # hanging, isolated from pre-poll SQLite query latency.
+        async def controlled_provider_wait(fs, *, timeout=None, **kwargs):
+            assert timeout is not None and timeout > 0
+            await asyncio.wait_for(provider_started.wait(), timeout=10.0)
+            return await asyncio.wait(fs, timeout=0, **kwargs)
+
+        monkeypatch.setattr(
+            video_usage_reconciler,
+            "asyncio",
+            _AsyncioWaitProxy(controlled_provider_wait),
+        )
+        provider_reconciler = VideoUsageReconciler(
+            grace_period_seconds=15.0,
+            cycle_timeout_seconds=30.0,
+        )
+        prov_done = await asyncio.wait_for(
+            provider_reconciler.reconcile_providers_once(),
+            timeout=5.0,
+        )
         assert prov_done == 0
-        assert elapsed < 1.0
+        assert provider_calls > 0
+        assert provider_cancelled == provider_calls
         # Cancelled/timed-out tasks must NOT be recorded as polled.
-        assert not reconciler._provider_polled_keys
-        assert not reconciler._provider_last_polled_at
+        assert not provider_reconciler._provider_polled_keys
+        assert not provider_reconciler._provider_last_polled_at
 
 
 @pytest.mark.asyncio
@@ -1137,25 +1161,59 @@ async def test_cycle_timeout_during_commit_does_not_lose_metered_usage_or_audit_
 
         original_complete = metrics_collector._complete_video_job
         original_terminate = metrics_collector._terminate_video_job
+        both_committed = asyncio.Event()
+        release_settlements = asyncio.Event()
+        committed_count = 0
+        completed_polls = 0
+        cancelled_polls = 0
+
+        async def _pause_after_commit():
+            nonlocal committed_count
+            committed_count += 1
+            if committed_count == 2:
+                both_committed.set()
+            await release_settlements.wait()
 
         async def slow_commit_complete(session, job_key, metric):
             resolved = await original_complete(session, job_key, metric)
-            # Simulate cancellation hitting right after DB commit, before buffering.
-            await asyncio.sleep(0.25)
+            # Pause right after DB commit, before usage/audit buffering.
+            await _pause_after_commit()
             return resolved
 
         async def slow_commit_terminate(session, job_key, terminal_status, metric=None):
             resolved = await original_terminate(
                 session, job_key, terminal_status, metric
             )
-            await asyncio.sleep(0.25)
+            await _pause_after_commit()
             return resolved
+
+        async def controlled_wait(fs, *, timeout=None, **kwargs):
+            assert timeout is not None and timeout > 0
+            await asyncio.wait_for(both_committed.wait(), timeout=10.0)
+            poll_tasks = list(fs)
+
+            def _on_poll_done(task):
+                nonlocal completed_polls, cancelled_polls
+                completed_polls += 1
+                if task.cancelled():
+                    cancelled_polls += 1
+                if completed_polls == len(poll_tasks):
+                    release_settlements.set()
+
+            for task in poll_tasks:
+                task.add_done_callback(_on_poll_done)
+            return await asyncio.wait(poll_tasks, timeout=0, **kwargs)
 
         monkeypatch.setattr(
             metrics_collector, "_complete_video_job", slow_commit_complete
         )
         monkeypatch.setattr(
             metrics_collector, "_terminate_video_job", slow_commit_terminate
+        )
+        monkeypatch.setattr(
+            video_usage_reconciler,
+            "asyncio",
+            _AsyncioWaitProxy(controlled_wait),
         )
 
         async def fake_worker(**kwargs):
@@ -1173,13 +1231,21 @@ async def test_cycle_timeout_during_commit_does_not_lose_metered_usage_or_audit_
 
         monkeypatch.setattr(video_usage_reconciler, "request_to_worker", fake_worker)
 
-        # Cycle timeout (0.1s) fires mid-settlement (0.25s) AFTER DB commit.
+        # Trigger cycle-timeout cancellation deterministically after both DB commits
+        # and before metric buffering, regardless of SQLite setup latency.
         reconciler = VideoUsageReconciler(
             grace_period_seconds=15.0,
-            cycle_timeout_seconds=0.1,
+            cycle_timeout_seconds=30.0,
             instance_concurrency=2,
         )
-        transitioned = await reconciler.reconcile_instances_once()
+        try:
+            transitioned = await asyncio.wait_for(
+                reconciler.reconcile_instances_once(),
+                timeout=5.0,
+            )
+        finally:
+            release_settlements.set()
+        assert cancelled_polls == 2
         assert transitioned == 2
 
         # Both DB rows are terminal AND both usage/audit rows landed in the buffer!
@@ -1750,6 +1816,18 @@ async def test_delivered_job_transient_503_on_aged_row_retries_and_meters_actual
                 )
             ).scalar_one()
             assert row.status == VIDEO_JOB_STATUS_METERED
+
+
+class _AsyncioWaitProxy:
+    """Delegate all ``asyncio`` attributes except ``wait`` for deterministic tests."""
+
+    def __init__(self, wait_fn):
+        self._wait_fn = wait_fn
+
+    def __getattr__(self, name):
+        if name == "wait":
+            return self._wait_fn
+        return getattr(asyncio, name)
 
 
 async def _async_return(value):
