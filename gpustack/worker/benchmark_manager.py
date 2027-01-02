@@ -324,12 +324,11 @@ class BenchmarkManager:
                 # so re-running it only produces failing I/O — see `_torn_down_ids`.
                 return
             try:
-                self._stop_benchmark(benchmark)
-                logger.trace(
-                    f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
-                )
-            finally:
-                self._release_teardown_claim(benchmark.id)
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._teardown_deleted_benchmark(benchmark)
+                return
+            asyncio.create_task(self._handle_delete_benchmark_event(benchmark))
             return
 
         if is_queued_or_pending:
@@ -349,9 +348,21 @@ class BenchmarkManager:
                 return
             asyncio.create_task(self._handle_stop_benchmark_event(benchmark))
 
-    async def _handle_stop_benchmark_event(self, benchmark: Benchmark):
-        if not self._claim_teardown(benchmark.id):
-            return
+    def _teardown_deleted_benchmark(self, benchmark: Benchmark) -> None:
+        try:
+            self._stop_benchmark(benchmark)
+            logger.trace(
+                f"DELETED event: stopped deleted benchmark {benchmark.name}(id={benchmark.id})."
+            )
+        except Exception as e:
+            logger.error(f"Failed to tear down deleted benchmark {benchmark.name}: {e}")
+        finally:
+            self._release_teardown_claim(benchmark.id)
+
+    async def _handle_delete_benchmark_event(self, benchmark: Benchmark) -> None:
+        await asyncio.to_thread(self._teardown_deleted_benchmark, benchmark)
+
+    def _teardown_stopped_benchmark(self, benchmark: Benchmark) -> None:
         try:
             # Before the teardown below, which drops the partial-sync bookkeeping:
             # a stopped run keeps the points it did measure, so their analysis must
@@ -377,6 +388,11 @@ class BenchmarkManager:
                 self._clear_active_benchmark(benchmark.id)
             finally:
                 self._release_teardown_claim(benchmark.id)
+
+    async def _handle_stop_benchmark_event(self, benchmark: Benchmark):
+        if not self._claim_teardown(benchmark.id):
+            return
+        await asyncio.to_thread(self._teardown_stopped_benchmark, benchmark)
 
     @staticmethod
     def _cancel_key(benchmark: Benchmark) -> Union[int, Tuple[int, str]]:

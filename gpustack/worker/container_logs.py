@@ -369,16 +369,21 @@ class ContainerLogPersister:
                     since=cursor.epoch,
                     follow=True,
                 )
-                # Stopped while the runtime was connecting: the instance may be
-                # gone, and copying now would recreate its purged directory.
-                if stop_event.is_set():
-                    break
+                try:
+                    # Stopped while the runtime was connecting: the instance may be
+                    # gone, and copying now would recreate its purged directory.
+                    if stop_event.is_set():
+                        break
 
-                if hasattr(log_stream, '__iter__'):
-                    self._copy_container_log_stream(
-                        log_stream, log_path, cursor, stop_event
-                    )
-                    retry_count = 0
+                    if hasattr(log_stream, '__iter__'):
+                        self._copy_container_log_stream(
+                            log_stream, log_path, cursor, stop_event
+                        )
+                        retry_count = 0
+                finally:
+                    close = getattr(log_stream, "close", None)
+                    if close is not None:
+                        close()
 
                 # A restart briefly looks terminated at EOF; wait for the
                 # container to return before giving up, so logs aren't dropped.
