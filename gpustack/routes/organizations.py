@@ -7,10 +7,11 @@ on/off the unified principals table.
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException as FastAPIHTTPException
 from fastapi.responses import StreamingResponse
 from sqlmodel import select
 
+from gpustack.gpu_instances.principal_cleanup import delete_principal_namespaces
 from gpustack.server.db import async_session
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.server.services import DeletedApiKeyService
@@ -19,6 +20,7 @@ from gpustack.api.exceptions import (
     AlreadyExistsException,
     ConflictException,
     ForbiddenException,
+    HTTPException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -149,20 +151,14 @@ async def update_organization(session: SessionDep, id: int, org_in: Organization
     return _to_public(org)
 
 
-@router.delete("/{id}")
-async def delete_organization(session: SessionDep, id: int):
-    org = await Principal.one_by_id(session, id)
+def _require_org(org: Optional[Principal]) -> Principal:
     if not org or org.deleted_at is not None or org.kind != PrincipalType.ORG:
         raise NotFoundException(message="Organization not found")
-    if org.id == platform_principal_id():
-        raise ConflictException(
-            message="The built-in platform organization cannot be deleted"
-        )
+    return org
 
-    # Block delete when any tenant-owned resource still references this org.
-    # FK CASCADE would silently destroy users' resources; surfacing the
-    # conflict lets the operator decide.
-    blockers = await _has_resources(session, id)
+
+async def _assert_no_resources(session: SessionDep, org_id: int) -> None:
+    blockers = await _has_resources(session, org_id)
     if blockers:
         raise ConflictException(
             message=(
@@ -171,19 +167,47 @@ async def delete_organization(session: SessionDep, id: int):
             )
         )
 
+
+@router.delete("/{id}")
+async def delete_organization(session: SessionDep, id: int):
+    org = _require_org(await Principal.one_by_id(session, id))
+    if org.id == platform_principal_id():
+        raise ConflictException(
+            message="The built-in platform organization cannot be deleted"
+        )
+
+    # Block delete when any tenant-owned resource still references this org.
+    # FK CASCADE would silently destroy users' resources; surfacing the
+    # conflict lets the operator decide.
+    await _assert_no_resources(session, id)
+
     try:
+        # Clean up per-org Kubernetes namespaces before recording API key
+        # tombstones or deleting the Org row; this releases any open read
+        # transaction prior to loopback cluster proxy calls.
+        await delete_principal_namespaces(session, org)
+
+        # Re-fetch and lock the Org row after external Kubernetes calls so a
+        # resource created in the window cannot slip past into FK CASCADE.
+        locked = _require_org(
+            await Principal.one_by_id(session, id, for_update=True, refresh=True)
+        )
+        await _assert_no_resources(session, id)
+
         # ``_has_resources`` above already refuses an Org that still has live
-        # keys, so this set is normally empty. It stays for the window between
-        # that check and the delete, and because the DB cascade is what takes
-        # the rows: a usage report in flight should still resolve them. The
-        # delete's commit takes the rows and keeps the copies together.
+        # keys, so this set is normally empty. It stays for soft-deleted keys
+        # and because the DB cascade is what takes the rows: a usage report in
+        # flight should still resolve them. The delete's commit takes the rows
+        # and keeps the copies together.
         keys = await ApiKey.all_by_fields(
             session,
             fields={},
             extra_conditions=[ApiKey.owner_principal_id == id],
         )
         await DeletedApiKeyService(session).record(keys)
-        await org.delete(session)
+        await locked.delete(session)
+    except (HTTPException, FastAPIHTTPException):
+        raise
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete organization: {e}"
@@ -196,13 +220,23 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
     Cover every tenant-scoped resource (anything carrying an
     ``owner_principal_id``) so an admin who deletes an Org can't
     silently orphan or destroy clusters, worker pools, cloud
-    credentials, user groups, benchmarks, or backend overrides. The
-    check matches the spirit of FK CASCADE — but surfaces the
-    conflict so the operator can decide what to do.
+    credentials, user groups, benchmarks, backend overrides, or
+    GPU Service resources. The check matches the spirit of FK
+    CASCADE — but surfaces the conflict so the operator can decide
+    what to do.
     """
     from gpustack.schemas.api_keys import ApiKey
     from gpustack.schemas.benchmark import Benchmark
     from gpustack.schemas.clusters import Cluster, CloudCredential, WorkerPool
+    from gpustack.schemas.gpu_instance_persistent_volume_types import (
+        GPUInstancePersistentVolumeType,
+    )
+    from gpustack.schemas.gpu_instance_persistent_volumes import (
+        GPUInstancePersistentVolume,
+    )
+    from gpustack.schemas.gpu_instance_ssh_public_keys import GPUInstanceSSHPublicKey
+    from gpustack.schemas.gpu_instance_templates import GPUInstanceTemplate
+    from gpustack.schemas.gpu_instances import GPUInstance
     from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.model_routes import ModelRoute
     from gpustack.schemas.models import Model, ModelInstance
@@ -218,6 +252,11 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
         (CloudCredential, "cloud_credentials"),
         (Benchmark, "benchmarks"),
         (InferenceBackend, "inference_backends"),
+        (GPUInstance, "gpu_instances"),
+        (GPUInstancePersistentVolume, "gpu_instance_persistent_volumes"),
+        (GPUInstancePersistentVolumeType, "gpu_instance_persistent_volume_types"),
+        (GPUInstanceSSHPublicKey, "gpu_instance_ssh_public_keys"),
+        (GPUInstanceTemplate, "gpu_instance_templates"),
     ):
         stmt = (
             select(resource_cls.id)

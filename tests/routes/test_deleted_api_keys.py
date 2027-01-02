@@ -27,6 +27,7 @@ from gpustack.schemas.api_keys import (
     ApiKeyUpdate,
     PermissionScope,
 )
+from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.security import get_key_pair
@@ -59,6 +60,7 @@ async def session():
         await conn.run_sync(Principal.__table__.create)
         await conn.run_sync(ApiKey.__table__.create)
         await conn.run_sync(DeletedApiKey.__table__.create)
+        await conn.run_sync(Cluster.__table__.create)
     async with AsyncSession(engine, expire_on_commit=False) as s:
         s.add(
             Principal(id=USER_ID, name="alice", kind=PrincipalType.USER, is_admin=False)
