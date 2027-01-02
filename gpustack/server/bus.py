@@ -1,12 +1,16 @@
 import asyncio
+from collections import deque
 import logging
 from dataclasses import replace
 from enum import Enum
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy import inspect
 
-from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
+from gpustack.envs import (
+    EVENT_BUS_COORDINATOR_FETCH_CONCURRENCY,
+    EVENT_BUS_SUBSCRIBER_QUEUE_SIZE,
+)
 from gpustack.server.cache import evict_cached_all
 
 # Re-export from coordinator.base for backward compatibility
@@ -437,6 +441,25 @@ class EventBus:
         # Topics already reported as missing from ``_ModelRegistry``, so that
         # warning fires once each rather than once per dropped event.
         self._unregistered_topics_warned: Set[str] = set()
+        # Per-(topic, entity_id) FIFO queues ensuring cross-instance events for
+        # the same entity are enriched and routed strictly in arrival order.
+        self._coordinator_key_queues: Dict[Tuple[str, Any], Deque[Event]] = {}
+        self._fetch_semaphore: Optional[asyncio.Semaphore] = None
+        self._fetch_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._fetch_semaphore_limit: Optional[int] = None
+
+    def _get_fetch_semaphore(self) -> asyncio.Semaphore:
+        limit = max(1, int(EVENT_BUS_COORDINATOR_FETCH_CONCURRENCY))
+        loop = asyncio.get_running_loop()
+        if (
+            self._fetch_semaphore is None
+            or self._fetch_semaphore_loop is not loop
+            or self._fetch_semaphore_limit != limit
+        ):
+            self._fetch_semaphore = asyncio.Semaphore(limit)
+            self._fetch_semaphore_loop = loop
+            self._fetch_semaphore_limit = limit
+        return self._fetch_semaphore
 
     def _spawn(self, coro) -> asyncio.Task:
         """``asyncio.create_task`` plus retain-and-discard bookkeeping."""
@@ -639,12 +662,39 @@ class EventBus:
             # A change another server committed. The cache invalidation it
             # sends as well is a message of its own and may come much later.
             self._evict_snapshot(topic)
+        entity_id = resolve_event_id(event)
         try:
-            self._spawn(self._process_coordinator_event(event, topic))
+            if entity_id is not None:
+                key = (topic, entity_id)
+                existing_queue = self._coordinator_key_queues.get(key)
+                if existing_queue is not None:
+                    existing_queue.append(event)
+                    return
+                queue: Deque[Event] = deque([event])
+                self._coordinator_key_queues[key] = queue
+                self._spawn(self._drain_coordinator_key_queue(key, topic, queue))
+            else:
+                self._spawn(self._process_coordinator_event(event, topic))
         except RuntimeError:
+            if entity_id is not None:
+                self._coordinator_key_queues.pop((topic, entity_id), None)
             logger.warning(
                 f"No running event loop for coordinator event on topic {topic}, skipping"
             )
+
+    async def _drain_coordinator_key_queue(
+        self, key: Tuple[str, Any], topic: str, queue: Deque[Event]
+    ) -> None:
+        try:
+            while queue:
+                next_event = queue[0]
+                try:
+                    await self._process_coordinator_event(next_event, topic)
+                finally:
+                    queue.popleft()
+        finally:
+            if not queue and self._coordinator_key_queues.get(key) is queue:
+                self._coordinator_key_queues.pop(key, None)
 
     def _remember_local_row(self, event: Event, topic: str):
         """Cache a locally-published row so a later cross-instance DELETE for
@@ -703,10 +753,11 @@ class EventBus:
         if model_class is None:
             return
         try:
-            async with async_session() as session:
-                obj = await model_class.one_by_id(session, event.id)
-                if obj is None:
-                    return
+            async with self._get_fetch_semaphore():
+                async with async_session() as session:
+                    obj = await model_class.one_by_id(session, event.id)
+                    if obj is None:
+                        return
             self._route_event(
                 Event(
                     type=event.type,
@@ -785,73 +836,73 @@ class EventBus:
 
             # Use ChangeDetector to detect changes and manage cache
             detector = get_change_detector(topic)
-            old_obj = detector.get(event.id)
 
-            async with async_session() as session:
-                # Fetch full object from database
-                obj = await model_class.one_by_id(session, event.id)
-
-                if event.type == EventType.DELETED:
-                    # For DELETED events, object is already gone from DB
-                    # Use cached old_obj as the data for the event
-                    if old_obj is not None:
-                        # Use cached object to provide full data for DELETED event
-                        enriched_event = Event(
-                            type=event.type,
-                            data=old_obj,
-                            changed_fields={},
-                            id=event.id,
-                        )
-                        logger.trace(
-                            f"Enriched DELETED event for topic {topic}: id={event.id}, "
-                            f"using cached {type(old_obj).__name__}"
-                        )
-                        self._notify_remote_listeners(topic, enriched_event)
-                        self._route_event(enriched_event, topic)
-                    else:
-                        # No cached object, route ID-only event for DELETED
-                        # so clients know the object was deleted
-                        logger.trace(
-                            f"Routing ID-only DELETED event for topic {topic}: id={event.id}, "
-                            f"no cached object available"
-                        )
-                        self._notify_remote_listeners(topic, event)
-                        self._route_event(event, topic)
-                    # Always remove from cache on DELETE
-                    detector.remove(event.id)
-                    return
-
-                if obj is None:
-                    # Object not in DB (race condition or already deleted), skip
-                    logger.debug(
-                        f"Skipping event for topic {topic}: object {event.id} not found in database."
+            if event.type == EventType.DELETED:
+                old_obj = detector.get(event.id)
+                # For DELETED events, object is already gone from DB;
+                # use cached old_obj as the data for the event without
+                # checking out a database session.
+                if old_obj is not None:
+                    enriched_event = Event(
+                        type=event.type,
+                        data=old_obj,
+                        changed_fields={},
+                        id=event.id,
+                    )
+                    logger.trace(
+                        f"Enriched DELETED event for topic {topic}: id={event.id}, "
+                        f"using cached {type(old_obj).__name__}"
+                    )
+                    self._notify_remote_listeners(topic, enriched_event)
+                    self._route_event(enriched_event, topic)
+                else:
+                    logger.trace(
+                        f"Routing ID-only DELETED event for topic {topic}: id={event.id}, "
+                        f"no cached object available"
                     )
                     self._notify_remote_listeners(topic, event)
-                    return
+                    self._route_event(event, topic)
+                detector.remove(event.id)
+                return
 
-                await _enrich_coordinator_object(session, topic, obj)
+            async with self._get_fetch_semaphore():
+                async with async_session() as session:
+                    # Fetch full object from database
+                    obj = await model_class.one_by_id(session, event.id)
 
-                # Detect changes for non-DELETE events
-                changed_fields = detector.detect_changes(old_obj, obj)
+                    if obj is None:
+                        # Object not in DB (race condition or already deleted), skip
+                        logger.debug(
+                            f"Skipping event for topic {topic}: object {event.id} not found in database."
+                        )
+                        self._notify_remote_listeners(topic, event)
+                        return
 
-                # Update cache with new object
-                detector.put(event.id, obj)
+                    await _enrich_coordinator_object(session, topic, obj)
 
-                # Reconstruct event with full data and detected changes
-                enriched_event = Event(
-                    type=event.type,
-                    data=obj,
-                    changed_fields=changed_fields,
-                    id=event.id,
-                    changes_unknown=event.type == EventType.UPDATED and old_obj is None,
-                )
-                logger.trace(
-                    f"Enriched event for topic {topic}: id={event.id}, "
-                    f"model={type(obj).__name__}, changed_fields={list(changed_fields.keys())}"
-                )
+            old_obj = detector.get(event.id)
 
-                self._notify_remote_listeners(topic, enriched_event)
-                self._route_event(enriched_event, topic)
+            # Detect changes for non-DELETE events
+            changed_fields = detector.detect_changes(old_obj, obj)
+
+            # Update cache with new object
+            detector.put(event.id, obj)
+
+            # Reconstruct event with full data and detected changes
+            enriched_event = Event(
+                type=event.type,
+                data=obj,
+                changed_fields=changed_fields,
+                id=event.id,
+                changes_unknown=event.type == EventType.UPDATED and old_obj is None,
+            )
+            logger.trace(
+                f"Enriched event for topic {topic}: id={event.id}, "
+                f"model={type(obj).__name__}, changed_fields={list(changed_fields.keys())}"
+            )
+
+            self._notify_remote_listeners(topic, enriched_event)
+            self._route_event(enriched_event, topic)
 
         except Exception as e:
             logger.error(

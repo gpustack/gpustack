@@ -263,6 +263,10 @@ SERVER_CACHE_LOCKS_MAX_SIZE = int(
 EVENT_BUS_SUBSCRIBER_QUEUE_SIZE = int(
     os.getenv("GPUSTACK_EVENT_BUS_SUBSCRIBER_QUEUE_SIZE", 1024)
 )
+# Maximum concurrent DB sessions used to enrich cross-instance coordinator events.
+EVENT_BUS_COORDINATOR_FETCH_CONCURRENCY = int(
+    os.getenv("GPUSTACK_EVENT_BUS_COORDINATOR_FETCH_CONCURRENCY", 16)
+)
 
 # Worker configuration
 WORKER_HEARTBEAT_INTERVAL = int(

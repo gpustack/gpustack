@@ -1680,3 +1680,275 @@ async def test_coordinator_event_enriches_cluster_and_worker_pool_summary_counts
         bus.unsubscribe("workerpool", pool_sub)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_events_for_same_key_preserve_arrival_order():
+    """A slow UPDATED DB fetch must not overtake a subsequent DELETED for the same ID
+    and resurrect the deleted entity in ChangeDetector or downstream subscribers."""
+    from gpustack.schemas.models import Model, SourceEnum
+
+    clear_all_caches()
+    bus = EventBus()
+    bus.set_coordinator(_FakeDistributedCoordinator())
+    sub = bus.subscribe("model", source="test")
+
+    detector = get_change_detector("model")
+    initial = Model(
+        id=7,
+        name="m-initial",
+        replicas=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m",
+        backend="vllm",
+    )
+    detector.put(7, initial)
+
+    update_fetch_started = asyncio.Event()
+    release_update_fetch = asyncio.Event()
+
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    call_count = 0
+
+    async def fake_one_by_id(_session, obj_id):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            update_fetch_started.set()
+            await release_update_fetch.wait()
+            return Model(
+                id=obj_id,
+                name="m-initial",
+                replicas=2,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/m",
+                backend="vllm",
+            )
+        return None
+
+    with (
+        patch("gpustack.server.db.async_session", lambda: _DummySessionCtx()),
+        patch.object(Model, "one_by_id", side_effect=fake_one_by_id),
+    ):
+        bus._on_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": 7}, id=7), "model"
+        )
+        await asyncio.wait_for(update_fetch_started.wait(), timeout=1)
+
+        bus._on_coordinator_event(
+            Event(type=EventType.DELETED, data={"id": 7}, id=7), "model"
+        )
+        # Let any unserialized tasks run while the first fetch is still blocked.
+        await asyncio.sleep(0.05)
+        release_update_fetch.set()
+
+        first = await asyncio.wait_for(sub.receive(), timeout=1)
+        second = await asyncio.wait_for(sub.receive(), timeout=1)
+
+    assert first.type == EventType.UPDATED
+    assert second.type == EventType.DELETED
+    assert detector.get(7) is None
+    bus.unsubscribe("model", sub)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_event_db_fetches_respect_concurrency_limit(monkeypatch):
+    """Concurrent cross-instance event enrichment must bound simultaneous DB sessions."""
+    import gpustack.server.bus as bus_mod
+    from gpustack.schemas.models import Model, SourceEnum
+
+    clear_all_caches()
+    monkeypatch.setattr(
+        bus_mod, "EVENT_BUS_COORDINATOR_FETCH_CONCURRENCY", 3, raising=False
+    )
+
+    bus = EventBus()
+    bus.set_coordinator(_FakeDistributedCoordinator())
+    sub = bus.subscribe("model", source="test")
+
+    active_sessions = 0
+    peak_sessions = 0
+
+    class _CountingSessionCtx:
+        async def __aenter__(self):
+            nonlocal active_sessions, peak_sessions
+            active_sessions += 1
+            peak_sessions = max(peak_sessions, active_sessions)
+            await asyncio.sleep(0.02)
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            nonlocal active_sessions
+            active_sessions -= 1
+            return False
+
+    async def fake_one_by_id(_session, obj_id):
+        return Model(
+            id=obj_id,
+            name=f"m-{obj_id}",
+            replicas=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/m",
+            backend="vllm",
+        )
+
+    total = 15
+    with (
+        patch("gpustack.server.db.async_session", lambda: _CountingSessionCtx()),
+        patch.object(Model, "one_by_id", side_effect=fake_one_by_id),
+    ):
+        for idx in range(1, total + 1):
+            bus._on_coordinator_event(
+                Event(type=EventType.CREATED, data={"id": idx}, id=idx), "model"
+            )
+        received = [
+            await asyncio.wait_for(sub.receive(), timeout=2) for _ in range(total)
+        ]
+
+    assert len(received) == total
+    assert peak_sessions <= 3
+    bus.unsubscribe("model", sub)
+
+
+@pytest.mark.asyncio
+async def test_worker_preload_and_change_detector_omit_worker_status():
+    """Preloading and caching Worker rows in ChangeDetector must not load or pin
+    Worker.status blobs, while live enriched Worker events keep their status."""
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+    from gpustack.server.coordinator.cache import preload_cache
+
+    clear_all_caches()
+    engine = create_async_engine("sqlite+aiosqlite://")
+    executed_sql = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Worker.__table__.create)
+
+        status_blob = WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=0,
+                    name="NVIDIA H100",
+                    vendor="nvidia",
+                    memory=MemoryInfo(total=80 * 1024**3, used=1024),
+                )
+            ]
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(
+                Worker(
+                    id=1,
+                    name="w-cache",
+                    hostname="h-cache",
+                    cluster_id=1,
+                    ip="10.0.0.1",
+                    ifname="eth0",
+                    port=10150,
+                    metrics_port=10151,
+                    worker_uuid="u-cache-1",
+                    labels={"env": "dev"},
+                    state=WorkerStateEnum.READY,
+                    status=status_blob,
+                )
+            )
+            await session.commit()
+
+        sa_event.listen(engine.sync_engine, "before_cursor_execute", _capture_sql)
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                count = await preload_cache("worker", Worker, session)
+                assert count == 1
+        finally:
+            sa_event.remove(engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+        worker_selects = [s for s in executed_sql if "FROM workers" in s]
+        assert worker_selects
+        assert all("workers.status" not in s for s in worker_selects)
+
+        detector = get_change_detector("worker")
+        cached = detector.get(1)
+        assert cached is not None
+        assert cached.status is None
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            db_worker = await Worker.one_by_id(session, 1)
+            db_worker.labels = {"env": "prod"}
+            session.add(db_worker)
+            await session.commit()
+
+        bus = EventBus()
+        bus.set_coordinator(_FakeDistributedCoordinator())
+        sub = bus.subscribe("worker", source="streaming")
+        with patch(
+            "gpustack.server.db.async_session",
+            lambda: AsyncSession(engine, expire_on_commit=False),
+        ):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": 1}, id=1), "worker"
+            )
+
+        delivered = await asyncio.wait_for(sub.receive(), timeout=1)
+        assert delivered.data.status is not None
+        assert "labels" in delivered.changed_fields
+        assert "status" not in delivered.changed_fields
+        assert detector.get(1).status is None
+        bus.unsubscribe("worker", sub)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_server_preload_change_detector_cache_rolls_back_failed_topic():
+    """A failed topic preload must roll back the shared session so remaining topics
+    do not fail with an aborted transaction."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gpustack.server.server import Server
+
+    fake_session = SimpleNamespace(rollback=AsyncMock())
+
+    class _FakeSessionCtx:
+        async def __aenter__(self):
+            return fake_session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    preloaded_topics = []
+
+    async def fake_preload(topic, _model_cls, _session):
+        if topic == "worker":
+            raise RuntimeError("simulated table failure")
+        preloaded_topics.append(topic)
+        return 1
+
+    fake_server = SimpleNamespace(_coordinator=_FakeDistributedCoordinator())
+    with (
+        patch("gpustack.server.server.async_session", lambda: _FakeSessionCtx()),
+        patch("gpustack.server.server.preload_cache", side_effect=fake_preload),
+    ):
+        await Server._preload_change_detector_cache(fake_server)
+
+    fake_session.rollback.assert_awaited_once()
+    assert "model" in preloaded_topics

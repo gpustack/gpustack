@@ -6,14 +6,39 @@ Subscribers use this cache to store the previous state and detect what fields ch
 """
 
 import logging
-from typing import Any, Dict, Generic, NamedTuple, Optional, Tuple, TypeVar
+from typing import Any, Dict, FrozenSet, Generic, NamedTuple, Optional, Tuple, TypeVar
 from cachetools import LRUCache
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
+from sqlmodel import select
 
 from gpustack.server.coordinator.base import event_field
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Large telemetry payloads transmitted on dedicated status topics (such as
+# ``Worker.status`` via ``WORKER_STATUS_TOPIC``) are omitted from the
+# cross-instance ChangeDetector cache so up to ``maxsize`` cached rows do not
+# pin multi-megabyte JSON snapshots in memory.
+_OMITTED_CACHE_FIELDS: Dict[str, FrozenSet[str]] = {
+    "worker": frozenset({"status"}),
+}
+
+
+def _strip_omitted_fields(obj: T, omitted: FrozenSet[str]) -> T:
+    if not omitted or obj is None or isinstance(obj, dict):
+        return obj
+    cls = type(obj)
+    model_fields = getattr(cls, "model_fields", None)
+    if model_fields is not None and hasattr(cls, "model_construct"):
+        values = {
+            name: (None if name in omitted else getattr(obj, name, None))
+            for name in model_fields
+        }
+        return cls.model_construct(**values)
+    return obj
 
 
 class ListDelta(NamedTuple):
@@ -78,6 +103,9 @@ class ChangeDetector(Generic[T]):
 
     def put(self, id: Any, obj: T) -> None:
         """Cache an object."""
+        omitted = _OMITTED_CACHE_FIELDS.get(self._entity_name)
+        if omitted:
+            obj = _strip_omitted_fields(obj, omitted)
         self._cache[id] = obj
 
     def remove(self, id: Any) -> None:
@@ -104,9 +132,10 @@ class ChangeDetector(Generic[T]):
             return {}
 
         changed_fields = {}
+        omitted = _OMITTED_CACHE_FIELDS.get(self._entity_name, frozenset())
 
         # Get fields to compare (exclude internal SQLModel fields)
-        fields_to_compare = getattr(new_obj, "model_fields", None)
+        fields_to_compare = getattr(type(new_obj), "model_fields", None)
         if fields_to_compare is None:
             # Fallback: compare all attributes
             fields_to_compare = [
@@ -117,7 +146,7 @@ class ChangeDetector(Generic[T]):
             ]
 
         for field_name in fields_to_compare:
-            if field_name.startswith("_"):
+            if field_name.startswith("_") or field_name in omitted:
                 continue
 
             try:
@@ -214,7 +243,20 @@ async def preload_cache(entity_name: str, model_class, session) -> int:
         return 0
 
     detector = manager.get_detector(entity_name)
-    records = await model_class.all(session)
+    omitted = _OMITTED_CACHE_FIELDS.get(entity_name, frozenset())
+    defer_opts = [
+        defer(getattr(model_class, field_name))
+        for field_name in omitted
+        if hasattr(model_class, field_name)
+    ]
+    if defer_opts:
+        records = (await session.exec(select(model_class).options(*defer_opts))).all()
+        for record in records:
+            for field_name in omitted:
+                if hasattr(model_class, field_name):
+                    set_committed_value(record, field_name, None)
+    else:
+        records = await model_class.all(session)
 
     for record in records:
         if hasattr(record, 'id'):
