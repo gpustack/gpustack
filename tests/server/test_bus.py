@@ -1952,3 +1952,51 @@ async def test_server_preload_change_detector_cache_rolls_back_failed_topic():
 
     fake_session.rollback.assert_awaited_once()
     assert "model" in preloaded_topics
+
+
+@pytest.mark.asyncio
+async def test_cancelled_coordinator_key_queue_evicts_key_mapping():
+    """Cancelling an in-flight per-key drain task with pending queued events
+    must propagate CancelledError and clear _coordinator_key_queues[key]."""
+    from gpustack.schemas.models import Model
+
+    clear_all_caches()
+    bus = EventBus()
+    bus.set_coordinator(_FakeDistributedCoordinator())
+    sub = bus.subscribe("model", source="test")
+
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def blocked_one_by_id(_session, _obj_id):
+        started.set()
+        await never.wait()
+
+    with (
+        patch("gpustack.server.db.async_session", lambda: _DummySessionCtx()),
+        patch.object(Model, "one_by_id", side_effect=blocked_one_by_id),
+    ):
+        bus._on_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": 99}, id=99), "model"
+        )
+        await asyncio.wait_for(started.wait(), timeout=1)
+        bus._on_coordinator_event(
+            Event(type=EventType.DELETED, data={"id": 99}, id=99), "model"
+        )
+        assert ("model", 99) in bus._coordinator_key_queues
+
+        tasks = list(bus._pending_tasks)
+        assert len(tasks) == 1
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+
+    assert ("model", 99) not in bus._coordinator_key_queues
+    bus.unsubscribe("model", sub)

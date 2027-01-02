@@ -10,7 +10,6 @@ from typing import Any, Dict, FrozenSet, Generic, NamedTuple, Optional, Tuple, T
 from cachetools import LRUCache
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import set_committed_value
-from sqlmodel import select
 
 from gpustack.server.coordinator.base import event_field
 
@@ -21,7 +20,9 @@ T = TypeVar("T")
 # Large telemetry payloads transmitted on dedicated status topics (such as
 # ``Worker.status`` via ``WORKER_STATUS_TOPIC``) are omitted from the
 # cross-instance ChangeDetector cache so up to ``maxsize`` cached rows do not
-# pin multi-megabyte JSON snapshots in memory.
+# pin multi-megabyte JSON snapshots in memory. Enriched DELETED events built
+# from the cache therefore carry ``status=None``, while live CREATED/UPDATED
+# events retain the full database row.
 _OMITTED_CACHE_FIELDS: Dict[str, FrozenSet[str]] = {
     "worker": frozenset({"status"}),
 }
@@ -33,10 +34,15 @@ def _strip_omitted_fields(obj: T, omitted: FrozenSet[str]) -> T:
     cls = type(obj)
     model_fields = getattr(cls, "model_fields", None)
     if model_fields is not None and hasattr(cls, "model_construct"):
-        values = {
-            name: (None if name in omitted else getattr(obj, name, None))
-            for name in model_fields
-        }
+        values = {}
+        for name in model_fields:
+            if name in omitted:
+                values[name] = None
+            else:
+                try:
+                    values[name] = getattr(obj, name, None)
+                except Exception:
+                    values[name] = None
         return cls.model_construct(**values)
     return obj
 
@@ -250,7 +256,7 @@ async def preload_cache(entity_name: str, model_class, session) -> int:
         if hasattr(model_class, field_name)
     ]
     if defer_opts:
-        records = (await session.exec(select(model_class).options(*defer_opts))).all()
+        records = await model_class.all(session, options=defer_opts)
         for record in records:
             for field_name in omitted:
                 if hasattr(model_class, field_name):

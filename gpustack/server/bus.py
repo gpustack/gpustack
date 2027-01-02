@@ -690,10 +690,16 @@ class EventBus:
                 next_event = queue[0]
                 try:
                     await self._process_coordinator_event(next_event, topic)
+                except BaseException:
+                    logger.warning(
+                        f"Draining coordinator queue for {key} aborted; dropping "
+                        f"{len(queue)} pending events"
+                    )
+                    raise
                 finally:
                     queue.popleft()
         finally:
-            if not queue and self._coordinator_key_queues.get(key) is queue:
+            if self._coordinator_key_queues.get(key) is queue:
                 self._coordinator_key_queues.pop(key, None)
 
     def _remember_local_row(self, event: Event, topic: str):
@@ -841,7 +847,8 @@ class EventBus:
                 old_obj = detector.get(event.id)
                 # For DELETED events, object is already gone from DB;
                 # use cached old_obj as the data for the event without
-                # checking out a database session.
+                # checking out a database session (note: omitted large fields
+                # such as Worker.status read as None on cached tombstones).
                 if old_obj is not None:
                     enriched_event = Event(
                         type=event.type,
