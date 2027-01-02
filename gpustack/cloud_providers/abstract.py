@@ -132,7 +132,7 @@ class ProviderClientBase(ABC):
         image_name: str,
         os_image: str,
         worker_name: str,
-        secret_configs: Dict[str, Any] = {},
+        secret_configs: Optional[Dict[str, Any]] = None,
         ssh_public_key: Optional[str] = None,
         *,
         trace_otlp_endpoint: Optional[str] = None,
@@ -152,7 +152,7 @@ class ProviderClientBase(ABC):
             server_url=server_url,
             token=token,
             image_name=image_name,
-            secret_configs=secret_configs,
+            secret_configs=secret_configs if secret_configs is not None else {},
             worker_name=worker_name,
             trace_otlp_endpoint=trace_otlp_endpoint,
         )
@@ -177,3 +177,7 @@ class ProviderClientBase(ABC):
     @classmethod
     def process_header(cls, ak: str, sk: str, options: dict, headers: dict) -> dict:
         return headers
+
+    async def aclose(self) -> None:
+        """Close any underlying HTTP transport owned by this client."""
+        return None

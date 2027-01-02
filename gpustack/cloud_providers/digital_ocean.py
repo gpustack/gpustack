@@ -51,12 +51,20 @@ class DigitalOceanClient(ProviderClientBase):
 
     async def delete_instance(self, external_id: str):
         logger.info(f"Deleting digital ocean instance with id {external_id}")
-        delete_response = (
-            await self.client.droplets.destroy_with_associated_resources_dangerous(
-                external_id,
-                x_dangerous=True,
+        try:
+            delete_response = (
+                await self.client.droplets.destroy_with_associated_resources_dangerous(
+                    external_id,
+                    x_dangerous=True,
+                )
             )
-        )
+        except Exception as e:
+            if getattr(e, "status_code", None) == 404:
+                logger.info(
+                    f"DigitalOcean droplet {external_id} no longer exists, skipping delete: {e}"
+                )
+                return
+            raise
         if delete_response is None:
             return
         logger.warning(
@@ -129,7 +137,22 @@ class DigitalOceanClient(ProviderClientBase):
         return str(id)
 
     async def delete_ssh_key(self, id: str):
-        await self.client.ssh_keys.delete(id)
+        try:
+            await self.client.ssh_keys.delete(id)
+        except Exception as e:
+            if getattr(e, "status_code", None) == 404:
+                logger.info(
+                    f"DigitalOcean SSH key {id} no longer exists, skipping delete: {e}"
+                )
+                return
+            raise
+
+    async def aclose(self) -> None:
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if asyncio.iscoroutine(result):
+                await result
 
     async def create_volumes_and_attach(
         self, worker_id: int, external_id: str, region: str, *volumes: Volume
@@ -196,7 +219,7 @@ class DigitalOceanClient(ProviderClientBase):
         image_name,
         os_image,
         worker_name,
-        secret_configs: Dict[str, Any] = {},
+        secret_configs: Optional[Dict[str, Any]] = None,
         ssh_public_key: Optional[str] = None,
         *,
         trace_otlp_endpoint: Optional[str] = None,
