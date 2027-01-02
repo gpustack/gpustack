@@ -143,7 +143,13 @@ class ModelFileManager:
     def _spawn_background_task(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+
+        def _on_done(t: asyncio.Task):
+            self._background_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error(f"Background model file task failed: {t.exception()}")
+
+        task.add_done_callback(_on_done)
         return task
 
     async def watch_model_files(self):
