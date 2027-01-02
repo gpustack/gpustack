@@ -664,3 +664,125 @@ async def test_a_deployment_already_serving_is_used_before_its_target_says_so(
             request=_request(), user=SimpleNamespace(id=1)
         )
     openai_route.ModelService.get_by_id.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'primary_running,fallback_codes,fallback_state,fallback_running,expected_model_id',
+    [
+        pytest.param(
+            True,
+            ['5xx'],
+            'active',
+            True,
+            1,
+            id='primary-serving-ahead-wins-over-active-5xx-fallback',
+        ),
+        pytest.param(
+            False,
+            ['5xx'],
+            'active',
+            True,
+            2,
+            id='unready-primary-falls-back-to-active-5xx-target',
+        ),
+        pytest.param(
+            False,
+            ['5xx'],
+            'unavailable',
+            True,
+            2,
+            id='unready-primary-falls-back-to-serving-5xx-target',
+        ),
+        pytest.param(
+            False,
+            ['4xx'],
+            'active',
+            True,
+            None,
+            id='unready-primary-does-not-fall-back-to-4xx-only-target',
+        ),
+    ],
+)
+async def test_unready_route_orders_primary_ahead_of_5xx_fallback(
+    monkeypatch,
+    primary_running,
+    fallback_codes,
+    fallback_state,
+    fallback_running,
+    expected_model_id,
+):
+    """When no primary target is marked ACTIVE yet, primary replicas already
+    serving take precedence; 5xx fallback targets only step in when no primary
+    serves or cold-starts, and 4xx-only fallbacks never absorb 503 unavailability."""
+    from gpustack.schemas.model_routes import TargetStateEnum
+    from gpustack.server.services import RouteTargetResolution
+
+    route = SimpleNamespace(id=7, name='qwen3', deleted_at=None)
+    targets = [
+        SimpleNamespace(
+            model_id=1,
+            overridden_model_name=None,
+            weight=100,
+            state=TargetStateEnum.UNAVAILABLE,
+            fallback_status_codes=None,
+        ),
+        SimpleNamespace(
+            model_id=2,
+            overridden_model_name=None,
+            weight=20,
+            state=(
+                TargetStateEnum.ACTIVE
+                if fallback_state == 'active'
+                else TargetStateEnum.UNAVAILABLE
+            ),
+            fallback_status_codes=fallback_codes,
+        ),
+    ]
+    models = {
+        1: SimpleNamespace(id=1, deleted_at=None, roles=None),
+        2: SimpleNamespace(id=2, deleted_at=None, roles=None),
+    }
+    running = {
+        1: [SimpleNamespace(id=10)] if primary_running else [],
+        2: [SimpleNamespace(id=20)] if fallback_running else [],
+    }
+    monkeypatch.setattr(
+        openai_route.ModelRouteTarget, 'all_by_fields', AsyncMock(return_value=targets)
+    )
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        'get_by_id',
+        AsyncMock(side_effect=lambda mid: models[mid]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        'get_running_instances',
+        AsyncMock(side_effect=lambda mid: running[mid]),
+    )
+    monkeypatch.setattr(
+        openai_route, 'servable_instances', lambda _model, instances: instances
+    )
+    route_service = SimpleNamespace(
+        get_by_name=AsyncMock(return_value=route),
+        get_live_target_model_ids=AsyncMock(return_value=[1, 2]),
+    )
+
+    if expected_model_id is None:
+        with pytest.raises(ServiceUnavailableException) as exc:
+            await openai_route._targets_of_unready_route(
+                MagicMock(), route_service, 'qwen3'
+            )
+        assert exc.value.status_code == 503
+        return
+
+    resolved = await openai_route._targets_of_unready_route(
+        MagicMock(), route_service, 'qwen3'
+    )
+    assert resolved == [
+        RouteTargetResolution(
+            model_id=expected_model_id,
+            overridden_model_name=None,
+            weight=100 if expected_model_id == 1 else 20,
+        )
+    ]
