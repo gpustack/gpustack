@@ -706,6 +706,13 @@ async def wait_for_complete_response(  # noqa: C901
                     f"[Proxy] Head parsed, content_length={content_length}, "
                     f"event_stream={is_event_stream}, status={status_code}"
                 )
+                if status_code == 101:
+                    # Protocol-upgrade handshakes have no standard HTTP body;
+                    # flush 101 immediately so the client can transmit upgraded
+                    # frames, then continue relaying until the stream closes.
+                    await client_writer.write(head)
+                    headers_sent = True
+                    continue
                 # A response that carries no body would otherwise wait out the
                 # first-byte budget and be misreported as a stall.
                 if not expect_body or content_length == 0 or status_code in (204, 304):

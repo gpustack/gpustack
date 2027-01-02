@@ -93,6 +93,29 @@ async def test_interim_100_continue_followed_by_pre_body_stall_returns_504():
 
 
 @pytest.mark.asyncio
+async def test_101_switching_protocols_flushes_head_immediately_and_relays_frames():
+    """A 101 Switching Protocols response must be flushed immediately without
+    rewriting Connection: Upgrade to Connection: close, then relay upgraded bytes."""
+    upgrade_head = (
+        b"HTTP/1.1 101 Switching Protocols\r\n"
+        b"Upgrade: websocket\r\n"
+        b"Connection: Upgrade\r\n\r\n"
+    )
+    remote = ScriptedRemote([(0, upgrade_head), (0.15, b"\x81\x02hi")])
+    client = RecordingClient()
+    await wait_for_complete_response(
+        remote,
+        client,
+        stall_policy=_policy(),
+        close_connection=True,
+    )
+
+    assert client.writes[0] == upgrade_head
+    assert b"Connection: close" not in client.body
+    assert client.body == upgrade_head + b"\x81\x02hi"
+
+
+@pytest.mark.asyncio
 async def test_http_proxy_signals_connection_close_to_pooled_clients():
     """HTTPSProxyServer closes each client TCP connection after one HTTP response,
     so relayed HTTP/1.1 responses must advertise Connection: close rather than
