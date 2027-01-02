@@ -112,6 +112,7 @@ async def test_cluster_proxy_uncompressed_passthrough(monkeypatch):
 
     assert resp.status_code == 200
     assert "content-encoding" not in {k.lower() for k in resp.headers}
+    assert resp.headers.get_list("content-type") == ["application/json"]
     assert json.loads(resp.content) == json.loads(payload)
 
 
@@ -306,6 +307,7 @@ async def test_cluster_proxy_closes_upstream_when_client_disconnects_before_body
 
     req = StarletteRequest(scope, receive)
     response = await cluster_proxy.cluster_proxy("api/v1/pods", req)
+    assert isinstance(response, cluster_proxy.StreamingResponse)
 
     async def failing_send(_message):
         raise ConnectionResetError("downstream client gone before body iteration")

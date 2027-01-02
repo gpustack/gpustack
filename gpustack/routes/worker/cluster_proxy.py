@@ -8,7 +8,7 @@ from typing import Optional, Tuple
 
 import aiohttp
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 from urllib.parse import unquote
 
@@ -218,17 +218,16 @@ async def cluster_proxy(path: str, request: Request):
         streaming = StreamingResponse(
             streamer(),
             status_code=resp.status,
-            media_type=resp.headers.get("Content-Type"),
         )
         for k, v in response_headers:
             streaming.headers.append(k, v)
         return _ClusterProxyResponse(streaming, resp)
-    except BaseException:
+    except Exception:
         resp.close()
         raise
 
 
-class _ClusterProxyResponse(Response):
+class _ClusterProxyResponse(StreamingResponse):
     """Ensure the upstream aiohttp response is closed even if ASGI streaming aborts
     before the body generator starts iterating."""
 
@@ -241,6 +240,7 @@ class _ClusterProxyResponse(Response):
         self.raw_headers = inner.raw_headers
         self.media_type = inner.media_type
         self.background = inner.background
+        self.body_iterator = inner.body_iterator
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
