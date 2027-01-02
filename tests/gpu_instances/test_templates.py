@@ -1504,32 +1504,70 @@ async def test_sync_mysql_existing_connection_bind_is_not_closed():
     assert conn.closed is False
 
 
-@pytest.mark.parametrize(
-    "lock_status, expected_exc",
-    [
-        (0, TimeoutError),
-        (None, RuntimeError),
-    ],
-)
 @pytest.mark.asyncio
-async def test_sync_mysql_get_lock_failure_raises_without_release(
-    lock_status, expected_exc
-):
+async def test_sync_mysql_get_lock_error_status_raises_without_release():
     events = []
-    conn = _RecordingMySQLConnection(events, get_lock_result=lock_status)
+    conn = _RecordingMySQLConnection(events, get_lock_result=None)
     engine = _RecordingMySQLEngine(events, conn, database="gpustack_db")
     caller_session = _RecordingCallerSession(events, engine, in_tx=False)
     fake_sync = AsyncMock(return_value=True)
 
     with (
         patch.object(templates_module, "_sync_builtin_templates_unlocked", fake_sync),
-        pytest.raises(expected_exc),
+        pytest.raises(RuntimeError),
     ):
         await sync_builtin_templates_to_db(caller_session)
 
     fake_sync.assert_not_awaited()
     assert not any(ev[0] == "conn.execute" and "RELEASE_LOCK" in ev[1] for ev in events)
     assert events[-1] == ("conn.close",)
+
+
+@pytest.mark.asyncio
+async def test_sync_mysql_get_lock_timeout_warns_and_falls_back_unlocked(caplog):
+    events = []
+    conn = _RecordingMySQLConnection(events, get_lock_result=0)
+    engine = _RecordingMySQLEngine(events, conn, database="gpustack_db")
+    caller_session = _RecordingCallerSession(events, engine, in_tx=False)
+
+    def _session_factory(bind, expire_on_commit=False):
+        return _RecordingBoundSession(events, bind, expire_on_commit=expire_on_commit)
+
+    async def _fake_sync(active_session):
+        assert active_session.bind is conn
+        active_session.mark_active()
+        events.append(("sync",))
+        return True
+
+    with (
+        caplog.at_level("WARNING", logger="gpustack.gpu_instances.templates"),
+        patch.object(templates_module, "AsyncSession", side_effect=_session_factory),
+        patch.object(
+            templates_module,
+            "_sync_builtin_templates_unlocked",
+            side_effect=_fake_sync,
+        ),
+    ):
+        await sync_builtin_templates_to_db(caller_session)
+
+    scoped_name = _expected_mysql_scoped_name("gpustack_db")
+    assert events == [
+        ("engine.connect",),
+        (
+            "conn.execute",
+            "SELECT GET_LOCK(:name, :timeout)",
+            {
+                "name": scoped_name,
+                "timeout": BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS,
+            },
+        ),
+        ("conn.rollback",),
+        ("sync",),
+        ("lock_session.commit",),
+        ("conn.close",),
+    ]
+    assert not any(ev[0] == "conn.execute" and "RELEASE_LOCK" in ev[1] for ev in events)
+    assert "continuing without lock" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1867,3 +1905,69 @@ async def test_sync_mysql_invalidates_and_closes_when_post_get_lock_commit_cance
 
     fake_sync.assert_not_awaited()
     _assert_mysql_conn_invalidated(events, conn, owns_conn=True)
+
+
+@pytest.mark.asyncio
+async def test_sync_postgresql_missing_function_noop_rolls_back_read_tx():
+    events = []
+    session = _RecordingPostgresSession(
+        events,
+        execute_error=_fake_db_error("undefined function", sqlstate="42883"),
+    )
+
+    async def _fake_noop_sync(active_session):
+        active_session._in_tx = True
+        events.append(("sync",))
+        return False
+
+    with patch.object(
+        templates_module,
+        "_sync_builtin_templates_unlocked",
+        side_effect=_fake_noop_sync,
+    ):
+        await sync_builtin_templates_to_db(session)
+
+    assert events[-2:] == [("sync",), ("rollback",)]
+    assert session.in_transaction() is False
+
+
+@pytest.mark.asyncio
+async def test_sync_sqlite_noop_rolls_back_read_transaction():
+    async with _sqlite_template_engine() as engine:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await sync_builtin_templates_to_db(session)
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await sync_builtin_templates_to_db(session)
+            assert session.in_transaction() is False
+
+
+def test_resolve_session_bind_handles_unbound_session():
+    class _UnboundSession:
+        bind = None
+
+        def get_bind(self):
+            raise sa.exc.UnboundExecutionError("Session is not bound to an Engine")
+
+    assert templates_module._resolve_session_bind(_UnboundSession()) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_invalidate_connection_ignores_rollback_error_during_cancel():
+    events = []
+    conn = _RecordingMySQLConnection(events, get_lock_error=asyncio.CancelledError())
+
+    async def _failing_rollback():
+        events.append(("conn.rollback_error",))
+        raise RuntimeError("connection already closed")
+
+    conn.rollback = _failing_rollback
+    engine = _RecordingMySQLEngine(events, conn, database="gpustack_db")
+    caller_session = _RecordingCallerSession(events, engine, in_tx=False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await sync_builtin_templates_to_db(caller_session)
+
+    assert ("conn.invalidate",) in events
+    assert ("conn.rollback_error",) in events
+    assert conn.closed is True

@@ -358,9 +358,7 @@ async def _reconcile_current_templates(
 
     for template in reversed(templates):
         name = template.name
-        current_fp = BUILTIN_TEMPLATE_CURRENT_FINGERPRINTS.get(
-            name
-        ) or compute_template_fingerprint(template)
+        current_fp = compute_template_fingerprint(template)
         superseded_fps = BUILTIN_TEMPLATE_SUPERSEDED_FINGERPRINTS.get(name, frozenset())
         rows = existing_by_name.get(name, [])
 
@@ -500,7 +498,14 @@ def _resolve_session_bind(session: AsyncSession) -> Tuple[Any, Optional[str]]:
 
     get_bind = getattr(session, "get_bind", None)
     if callable(get_bind):
-        bind = get_bind()
+        try:
+            bind = get_bind()
+        except Exception:
+            logger.debug(
+                "Could not resolve database bind via session.get_bind()",
+                exc_info=True,
+            )
+            return None, None
         dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
         if isinstance(dialect_name, str):
             return bind, dialect_name
@@ -536,10 +541,10 @@ async def _sync_builtin_templates_postgresql(session: AsyncSession) -> None:
         dirty = await _sync_builtin_templates_unlocked(session)
         if dirty:
             await session.commit()
-        elif lock_acquired:
+        elif lock_acquired or session.in_transaction():
             await session.rollback()
     except BaseException:
-        if lock_acquired:
+        if lock_acquired or session.in_transaction():
             await session.rollback()
         raise
 
@@ -580,7 +585,13 @@ async def _invalidate_connection(lock_conn: Any) -> None:
         await result
     in_tx = getattr(lock_conn, "in_transaction", None)
     if callable(in_tx) and in_tx():
-        await lock_conn.rollback()
+        try:
+            await lock_conn.rollback()
+        except Exception:
+            logger.debug(
+                "Ignoring rollback failure after connection invalidation",
+                exc_info=True,
+            )
 
 
 async def _release_mysql_template_sync_lock(
@@ -651,6 +662,52 @@ async def _open_mysql_lock_connection(bind: Any) -> Tuple[Any, bool]:
     return bind, False
 
 
+async def _acquire_mysql_template_sync_lock(
+    lock_conn: Any,
+    scoped_name: str,
+) -> bool:
+    """Acquire a MySQL/OceanBase named lock, returning False on unlocked fallback."""
+    try:
+        result = await lock_conn.execute(
+            text("SELECT GET_LOCK(:name, :timeout)"),
+            {
+                "name": scoped_name,
+                "timeout": BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS,
+            },
+        )
+    except Exception as exc:
+        if not _is_missing_function_error(exc):
+            raise
+        if lock_conn.in_transaction():
+            await lock_conn.rollback()
+        logger.warning(
+            "Could not acquire MySQL advisory lock '%s' for built-in GPU "
+            "instance template sync (%s: %s); continuing without lock.",
+            scoped_name,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+
+    lock_status = result.scalar()
+    if lock_status == 1:
+        return True
+    if lock_status == 0:
+        if lock_conn.in_transaction():
+            await lock_conn.rollback()
+        logger.warning(
+            "Timed out after %ds waiting for MySQL advisory lock '%s' for "
+            "built-in GPU instance template sync; continuing without lock.",
+            BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS,
+            scoped_name,
+        )
+        return False
+    raise RuntimeError(
+        f"Failed to acquire MySQL advisory lock '{scoped_name}' "
+        f"(GET_LOCK returned {lock_status!r})"
+    )
+
+
 async def _sync_builtin_templates_mysql(bind: Any) -> None:
     """Serialize built-in template sync on a pinned MySQL/OceanBase connection."""
     lock_conn, owns_conn = await _open_mysql_lock_connection(bind)
@@ -658,45 +715,11 @@ async def _sync_builtin_templates_mysql(bind: Any) -> None:
     scoped_name = ""
     try:
         scoped_name = await _mysql_template_sync_lock_name(lock_conn, bind)
-        try:
-            result = await lock_conn.execute(
-                text("SELECT GET_LOCK(:name, :timeout)"),
-                {
-                    "name": scoped_name,
-                    "timeout": BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS,
-                },
-            )
-        except Exception as exc:
-            if not _is_missing_function_error(exc):
-                raise
-            if lock_conn.in_transaction():
-                await lock_conn.rollback()
-            logger.warning(
-                "Could not acquire MySQL advisory lock '%s' for built-in GPU "
-                "instance template sync (%s: %s); continuing without lock.",
-                scoped_name,
-                type(exc).__name__,
-                exc,
-            )
-            await _run_sync_on_connection(lock_conn)
-            return
-
-        lock_status = result.scalar()
-        if lock_status == 0:
-            raise TimeoutError(
-                f"Timed out after {BUILTIN_TEMPLATE_SYNC_LOCK_TIMEOUT_SECONDS}s "
-                f"waiting for MySQL advisory lock '{scoped_name}'"
-            )
-        if lock_status != 1:
-            raise RuntimeError(
-                f"Failed to acquire MySQL advisory lock '{scoped_name}' "
-                f"(GET_LOCK returned {lock_status!r})"
-            )
-
-        acquired = True
-        # End the GET_LOCK transaction immediately so the subsequent sync
-        # starts a fresh REPEATABLE READ snapshot and observes prior writes.
-        await lock_conn.commit()
+        acquired = await _acquire_mysql_template_sync_lock(lock_conn, scoped_name)
+        if acquired:
+            # End the GET_LOCK transaction immediately so the subsequent sync
+            # starts a fresh REPEATABLE READ snapshot and observes prior writes.
+            await lock_conn.commit()
         await _run_sync_on_connection(lock_conn)
     except BaseException as exc:
         if not isinstance(exc, Exception):
@@ -739,3 +762,5 @@ async def sync_builtin_templates_to_db(session: AsyncSession) -> None:
     dirty = await _sync_builtin_templates_unlocked(session)
     if dirty:
         await session.commit()
+    elif session.in_transaction():
+        await session.rollback()
