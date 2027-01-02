@@ -498,6 +498,7 @@ async def get_motor_router_launch_config(
     try:
         coordinator = coordinator_config(
             instance,
+            model_name=model.name,
             conductor=endpoint,
             tuning=parse_motor_parameters(
                 config.plan.roles["router"].backend_parameters

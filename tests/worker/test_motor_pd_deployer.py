@@ -104,6 +104,7 @@ def test_motor_prepares_bound_router_without_backend_definition(monkeypatch):
 def affinity_motor(monkeypatch, tmp_path):
     instance = SimpleNamespace(
         id=1,
+        model_name="qwen3-8b-motor",
         port=40000,
         named_ports={
             "management": PortBand(base=40001),
