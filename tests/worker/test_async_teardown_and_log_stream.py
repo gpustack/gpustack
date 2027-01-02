@@ -1,5 +1,4 @@
 import asyncio
-from collections import OrderedDict
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -29,6 +28,7 @@ async def test_cache_service_deleted_event_runs_teardown_off_event_loop():
     manager._metrics_targets = {}
     manager._start_tokens = {}
     manager._starting = set()
+    manager._stopping = set()
     manager._last_start_attempt = {}
     manager._cache_service_instance_by_instance_id = {}
     manager._assigned_ports = {}
@@ -183,9 +183,7 @@ def test_container_log_persister_closes_follow_stream_on_exit(
             'gpustack.worker.container_logs._read_runtime_logs',
             side_effect=fake_read_runtime_logs,
         ),
-        patch.object(
-            persister, '_wait_for_container_recovery', return_value=False
-        ),
+        patch.object(persister, '_wait_for_container_recovery', return_value=False),
     ):
         persister._persist_container_logs('workload-a', str(log_file), stop_event)
 

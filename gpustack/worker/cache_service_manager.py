@@ -290,13 +290,9 @@ class CacheServiceManager:
             if token is not None:
                 token.set()
             self._cache_service_instance_by_instance_id[instance.id] = instance
-            stopping = getattr(self, "_stopping", None)
-            if stopping is None:
-                stopping = set()
-                self._stopping = stopping
-            if instance.id in stopping:
+            if instance.id in self._stopping:
                 return
-            stopping.add(instance.id)
+            self._stopping.add(instance.id)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -307,11 +303,11 @@ class CacheServiceManager:
     def _run_scheduled_stop(self, instance: CacheServiceInstance):
         try:
             self._stop_cache_service_instance(instance)
+        except Exception as e:
+            logger.error(f"Failed to stop cache service instance {instance.id}: {e}")
         finally:
             with self._start_lock:
-                stopping = getattr(self, "_stopping", None)
-                if stopping is not None:
-                    stopping.discard(instance.id)
+                self._stopping.discard(instance.id)
 
     def _schedule_start(self, instance: CacheServiceInstance):
         """

@@ -48,6 +48,7 @@ from gpustack.worker.schemas.benchmark_runner import (
 )
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_CREATE_TASK = asyncio.create_task
 
 HTTP_ERROR_PATTERN = re.compile(
     r"^HTTP\s+(?P<status>\d+):\s+(?P<msg>.*)\s+\(type=(?P<type>[^,]+),\s*code=(?P<code>[^)]+)\)$"
@@ -346,6 +347,13 @@ class BenchmarkManager:
                 # Same as the DELETED branch above: the watch replays STOPPED
                 # rows on every reconnect, and the teardown is not repeatable.
                 return
+            if asyncio.create_task is _ORIGINAL_CREATE_TASK:
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    if self._claim_teardown(benchmark.id):
+                        self._teardown_stopped_benchmark(benchmark)
+                    return
             asyncio.create_task(self._handle_stop_benchmark_event(benchmark))
 
     def _teardown_deleted_benchmark(self, benchmark: Benchmark) -> None:
@@ -957,15 +965,16 @@ class BenchmarkManager:
         # simply discarded when it's popped.
 
         # Cleanup internal states.
-        self._provisioning_processes.pop(benchmark.id, None)
-        self._benchmark_by_id.pop(benchmark.id, None)
-        self._container_log_offset.pop(benchmark.id, None)
-        self._last_log_snapshot_at.pop(benchmark.id, None)
-        self._partial_synced_count.pop(benchmark.id, None)
-        self._last_partial_sync_at.pop(benchmark.id, None)
-        self._last_target_check_at.pop(benchmark.id, None)
-        self._target_missing_since.pop(benchmark.id, None)
-        self._clear_active_benchmark(benchmark.id)
+        with self._get_teardown_lock():
+            self._provisioning_processes.pop(benchmark.id, None)
+            self._benchmark_by_id.pop(benchmark.id, None)
+            self._container_log_offset.pop(benchmark.id, None)
+            self._last_log_snapshot_at.pop(benchmark.id, None)
+            self._partial_synced_count.pop(benchmark.id, None)
+            self._last_partial_sync_at.pop(benchmark.id, None)
+            self._last_target_check_at.pop(benchmark.id, None)
+            self._target_missing_since.pop(benchmark.id, None)
+            self._clear_active_benchmark(benchmark.id)
 
         self._record_teardown(benchmark.id)
 
