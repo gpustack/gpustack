@@ -205,7 +205,16 @@ async def _handle_connect(
         await tunnel(client_connection, connection)
     finally:
         _release_manager_connection(connection_manager, connection)
+        await _safe_close_connection(connection)
+
+
+async def _safe_close_connection(connection: Optional[IOConnection]) -> None:
+    if connection is None:
+        return
+    try:
         await connection.close()
+    except Exception as e:
+        logger.debug(f"[Proxy] Error closing upstream connection: {e}")
 
 
 # Hop-by-hop headers that should not be forwarded
@@ -367,8 +376,7 @@ async def _handle_http(
         await client_connection.send_error(e.status_code, e.detail)
     finally:
         _release_manager_connection(connection_manager, connection)
-        if connection:
-            await connection.close()
+        await _safe_close_connection(connection)
 
 
 def _header_get(headers: list[tuple[str, str]], key: str) -> str:

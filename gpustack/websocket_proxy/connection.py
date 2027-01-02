@@ -6,11 +6,12 @@ TunnelConnection - Represents a tunnel connection to target server
 from abc import ABC, abstractmethod
 import asyncio
 import logging
-import os
 import uuid
 from functools import partial
 from typing import Optional, Union, TYPE_CHECKING, Callable, Coroutine, Any
 from fastapi import HTTPException
+
+from gpustack import envs
 
 if TYPE_CHECKING:
     from websockets.client import ClientConnection
@@ -21,9 +22,7 @@ from .message import DataMessage, DisconnectMessage, pack_message
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_SESSION_BUFFER_BYTES = int(
-    os.getenv("GPUSTACK_TUNNEL_MAX_SESSION_BUFFER_BYTES", 64 * 1024 * 1024)
-)
+_OVERFLOW_DISCONNECT_TIMEOUT_SECONDS = 5.0
 
 
 class IOConnection(ABC):
@@ -111,7 +110,7 @@ class TunnelConnection(IOConnection):
         # Response tracking queue for WebSocket tunnel mode
         self._response_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._max_buffered_bytes: int = (
-            DEFAULT_MAX_SESSION_BUFFER_BYTES
+            envs.TUNNEL_MAX_SESSION_BUFFER_BYTES
             if max_buffered_bytes is None
             else max_buffered_bytes
         )
@@ -194,12 +193,26 @@ class TunnelConnection(IOConnection):
                     f"({self._max_buffered_bytes} bytes)"
                 )
                 self._drain_response_queue()
-                await self.close()
+                await self.close(notify_peer=False)
+                asyncio.create_task(self._send_bounded_disconnect())
                 return
             logger.trace(f"[Tunnel] Queuing {len(data)} bytes for response tracking")
             self._queued_bytes += len(data)
         await self._response_queue.put(data)
         return
+
+    async def _send_bounded_disconnect(self) -> None:
+        try:
+            msg = DisconnectMessage(session_id=self.session_id)
+            await asyncio.wait_for(
+                self._send_to_websocket(pack_message(msg)),
+                timeout=_OVERFLOW_DISCONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.trace(
+                f"[Tunnel] Failed to send overflow DisconnectMessage: {e}, "
+                f"session_id={self.session_id}"
+            )
 
     def _drain_response_queue(self) -> None:
         while not self._response_queue.empty():
