@@ -3,7 +3,17 @@ import re
 import random
 import asyncio
 from contextlib import aclosing
-from typing import Any, AsyncGenerator, Coroutine, List, Optional, Tuple, Union, Dict
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Coroutine,
+    List,
+    Optional,
+    Tuple,
+    Union,
+    Dict,
+)
 import aiohttp
 import logging
 
@@ -26,6 +36,7 @@ from gpustack.api.exceptions import (
     OpenAIAPIException,
     ServiceUnavailableException,
     GatewayTimeoutException,
+    TooManyRequestsException,
 )
 from gpustack.api.responses import StreamInterrupted, StreamingResponseWithStatusCode
 from gpustack import envs
@@ -40,7 +51,7 @@ from gpustack.schemas.audio import (
 from gpustack.schemas.images import IMAGE_GENERATION_ENDPOINTS, ImageRequestParams
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.videos import VIDEO_SYNC_ENDPOINTS, VideoRequestParams
-from gpustack.schemas.models import Model, servable_instances
+from gpustack.schemas.models import Model, servable_instances, ModelInstance
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -48,9 +59,11 @@ from gpustack.utils.model_instance_workers import (
     maintenance_inference_path_unavailable,
 )
 from gpustack.schemas.model_routes import (
+    FallbackStatusEnum,
     ModelRoute,
     ModelRouteTarget,
     MyModel,
+    TargetStateEnum,
     effective_route_name,
 )
 from gpustack.schemas.principals import Principal, platform_principal_id
@@ -136,6 +149,126 @@ async def _get_dispatch_worker(
 
 
 load_balancer = LoadBalancer()
+
+_MAX_INFLIGHT_MESSAGE = "max inflight requests reached, please retry later"
+# Requests this process has in flight per (route target, model instance), for
+# targets with ``max_running_requests`` only. Each Server replica counts its own.
+_inflight_by_target: Dict[Tuple[Any, ...], int] = {}
+
+
+class _TargetInflightLease:
+    """Idempotent lease tracking one in-flight server-proxied request on an
+    instance of a route target with ``max_running_requests`` configured."""
+
+    __slots__ = ("_key", "_released")
+
+    def __init__(self, key: Tuple[Any, ...]):
+        self._key = key
+        self._released = False
+        _inflight_by_target[key] = _inflight_by_target.get(key, 0) + 1
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        remaining = _inflight_by_target.get(self._key, 1) - 1
+        if remaining <= 0:
+            _inflight_by_target.pop(self._key, None)
+        else:
+            _inflight_by_target[self._key] = remaining
+
+    def __del__(self) -> None:
+        self.release()
+
+
+async def _reserve_instance(
+    session: AsyncSession, model: Model, target: RouteTargetResolution
+) -> Tuple[ModelInstance, Optional[_TargetInflightLease]]:
+    """Pick an instance of the target and take one of its request slots.
+
+    ``max_running_requests`` applies to each instance of a target, as it does at
+    the gateway, where every endpoint of an instance is a candidate with its own
+    limit. A target without a limit needs no slot.
+
+    Raises:
+        TooManyRequestsException: Every instance is at its limit.
+        ServiceUnavailableException: No instance is running.
+    """
+    limit = getattr(target, "max_running_requests", None)
+    if limit is None:
+        instance = await get_running_instance(
+            session, model, target.overridden_model_name
+        )
+        return instance, None
+
+    def slot_key(instance: ModelInstance) -> Tuple[Any, ...]:
+        return (target.target_id, target.model_id, instance.id)
+
+    capacity: Dict[int, int] = {}
+
+    def has_headroom(instance: ModelInstance, endpoint_count: int) -> bool:
+        capacity[instance.id] = limit * endpoint_count
+        return _inflight_by_target.get(slot_key(instance), 0) < capacity[instance.id]
+
+    while True:
+        instance = await get_running_instance(
+            session, model, target.overridden_model_name, has_headroom=has_headroom
+        )
+        # Another request may have taken the last slot during the await. There is
+        # none between this check and the lease.
+        key = slot_key(instance)
+        if _inflight_by_target.get(key, 0) < capacity[instance.id]:
+            return instance, _TargetInflightLease(key)
+
+
+async def _select_target(
+    session: AsyncSession, route_targets: List[RouteTargetResolution]
+) -> Tuple[
+    RouteTargetResolution, Optional[ModelInstance], Optional[_TargetInflightLease]
+]:
+    """Draw a target, passing over those whose instances are all at their limit.
+
+    Returns:
+        The target, with the instance and the slot reserved on it. Both are None
+        where the target has no limit or no running instance yet.
+    """
+    # Weighted target selection mirrors the Higress gateway path (ModelRouteTarget.weight).
+    # random.choices raises on an all-zero weight vector, so fall back to uniform there.
+    weighted = [t for t in route_targets if t.weight > 0]
+    pool = weighted or list(await _without_starts(session, route_targets))
+    while pool:
+        if weighted:
+            target = random.choices(pool, weights=[t.weight for t in pool], k=1)[0]
+        else:
+            target = random.choice(pool)
+        if getattr(target, "max_running_requests", None) is None:
+            return target, None, None
+        model = await ModelService(session).get_by_id(target.model_id)
+        if not model:
+            return target, None, None
+        try:
+            instance, lease = await _reserve_instance(session, model, target)
+        except TooManyRequestsException:
+            pool.remove(target)
+            continue
+        except ServiceUnavailableException:
+            # The caller decides whether the deployment starts for the request.
+            return target, None, None
+        return target, instance, lease
+    raise TooManyRequestsException(
+        message=_MAX_INFLIGHT_MESSAGE,
+        is_openai_exception=True,
+    )
+
+
+def _target_resolution(target: ModelRouteTarget) -> RouteTargetResolution:
+    return RouteTargetResolution(
+        model_id=target.model_id,
+        overridden_model_name=target.overridden_model_name,
+        weight=target.weight,
+        target_id=getattr(target, "id", None),
+        max_running_requests=getattr(target, "max_running_requests", None),
+    )
 
 
 # Endpoints served by a dedicated server router (e.g. rerank.router), so the
@@ -316,15 +449,35 @@ async def _capture_image_request_params(
     )
 
 
-async def _refuse_stopped_route(session, model_name: str, has_backup: bool) -> None:
-    """Raise when the route's deployments were stopped on purpose."""
+async def _refuse_stopped_route(
+    session, model_name: str, has_active_primary: bool
+) -> None:
+    """Raise when the route's deployments were stopped on purpose.
+
+    An ACTIVE 5xx fallback counts as a backup although it takes no normal
+    traffic, so it keeps serving a route whose primaries were stopped.
+    """
     if not cold_start.gate_installed():
         return
     route = await ModelRouteService(session).get_by_name(model_name)
     if route is None:
         return
     targets = await ModelRouteTarget.all_by_field(session, "route_id", route.id)
+    has_backup = has_active_primary or any(
+        _is_active_5xx_fallback(target) for target in targets
+    )
     await cold_start.refuse_stopped_route(session, targets, has_backup=has_backup)
+
+
+def _is_active_5xx_fallback(target: ModelRouteTarget) -> bool:
+    """Whether a target can stand in for primaries that cannot serve."""
+    return (
+        target.model_id is not None
+        and getattr(target, "deleted_at", None) is None
+        and getattr(target, "state", None) == TargetStateEnum.ACTIVE
+        and FallbackStatusEnum.ERROR_500
+        in (getattr(target, "fallback_status_codes", None) or [])
+    )
 
 
 async def _attribute_unavailable_route(
@@ -399,114 +552,104 @@ async def proxy_request_by_model(
     await _capture_video_request_params(request, endpoint, body_json)
     await _capture_audio_request_params(request, endpoint, body_json)
 
-    async with async_session() as session:
-        # Every caller is checked, including the benchmark proxy's worker
-        # principal: `model_allowed_for_user` grants a worker only the routes
-        # its own live route-mode benchmarks drive, so the proxy cannot reach
-        # any other Org's models.
-        if not await UserService(session).model_allowed_for_user(
-            model_name=model_name,
-            user_id=user.id,
-            api_key=getattr(request.state, "api_key", None),
-        ):
-            raise NotFoundException(
-                message="Model not found",
-                is_openai_exception=True,
-            )
-        model_route_service = ModelRouteService(session)
-        route_targets: List[RouteTargetResolution] = (
-            await model_route_service.resolve_route_targets(model_name)
-        )
-        _check_assistant_deployment(request, route_targets)
-        await _refuse_stopped_route(session, model_name, bool(route_targets))
-        if not route_targets:
-            route_targets = await _targets_of_unready_route(
-                session, model_route_service, model_name
-            )
-            _check_assistant_deployment(request, route_targets)
-        request.state.stream = stream
-        # Weighted target selection mirrors the Higress gateway path (ModelRouteTarget.weight).
-        # random.choices raises on an all-zero weight vector, so fall back to uniform there.
-        target_weights = [t.weight for t in route_targets]
-        if sum(target_weights) > 0:
-            target = random.choices(route_targets, weights=target_weights, k=1)[0]
-        else:
-            target = random.choice(await _without_starts(session, route_targets))
-        model = await ModelService(session).get_by_id(target.model_id)
-        if not model:
-            raise NotFoundException(
-                message="Model not found",
-                is_openai_exception=True,
-            )
-        request.state.model = model
-        request.state.overridden_model_name = target.overridden_model_name
-        span = current_inference_span()
-        span.set_attribute("gpustack.model_id", model.id)
-
-        # Resolve the route id so downstream middleware (usage recording) can
-        # attribute the request to the route it entered through. The lookup
-        # is @locked_cached so repeat hits within the same session are cheap.
-        model_route = await model_route_service.get_by_name(model_name)
-        request.state.model_route_id = model_route.id if model_route else None
-
-        mutate_request(request, model_name, body_json, form_data)
-
-        held = await _held_by_gate(
-            session, request, model, endpoint, body_json, form_data
-        )
-        if held is not None:
-            return held
-        instance = await get_running_instance(
-            session, model, target.overridden_model_name
-        )
-        instance, rank_endpoint = await _select_managed_endpoint(session, instance)
-        span.set_attribute("gpustack.model_instance_id", instance.id)
-        span.set_attribute("gpustack.model_instance_name", instance.name)
-        lookup_worker_id = (
-            rank_endpoint.worker_id if rank_endpoint else instance.worker_id
-        )
-        access = getattr(request.state, "inference_access", None)
-        if access is not None:
-            access.update(
-                model_route_id=request.state.model_route_id,
-                model_id=model.id,
-                model_instance_id=instance.id,
-                worker_id=lookup_worker_id,
-            )
-        worker: Worker = await _get_dispatch_worker(session, lookup_worker_id)
-        if not worker or getattr(worker, "deleted_at", None) is not None:
-            raise InternalServerErrorException(
-                message=f"Worker with ID {lookup_worker_id} not found",
-                is_openai_exception=True,
-            )
-    extra_headers = {
-        router_header_key: (
-            f"{rank_endpoint.registry_name}.static"
-            if rank_endpoint
-            else f"{model_instance_prefix(instance)}.static"
-        ),
-    }
-    path = _worker_proxy_path(endpoint)
-    logger.debug(
-        "Proxying instance %s to Worker %s at %s:%s",
-        instance.id,
-        worker.id,
-        worker.ip,
-        rank_endpoint.port if rank_endpoint else instance.port,
-    )
-
+    target_lease: Optional[_TargetInflightLease] = None
+    hand_off_to_stream = False
     try:
-        headers, data = _prepare_proxy_request(
-            request,
-            body_json,
-            form_data,
-            extra_headers,
-            add_stream_options=stream,
+        async with async_session() as session:
+            # Every caller is checked, including the benchmark proxy's worker
+            # principal: `model_allowed_for_user` grants a worker only the routes
+            # its own live route-mode benchmarks drive, so the proxy cannot reach
+            # any other Org's models.
+            if not await UserService(session).model_allowed_for_user(
+                model_name=model_name,
+                user_id=user.id,
+                api_key=getattr(request.state, "api_key", None),
+            ):
+                raise NotFoundException(
+                    message="Model not found",
+                    is_openai_exception=True,
+                )
+            model_route_service = ModelRouteService(session)
+            route_targets = await _targets_for_request(
+                session, request, model_route_service, model_name
+            )
+            request.state.stream = stream
+            target, instance, target_lease = await _select_target(
+                session, route_targets
+            )
+            model = await ModelService(session).get_by_id(target.model_id)
+            if not model:
+                raise NotFoundException(
+                    message="Model not found",
+                    is_openai_exception=True,
+                )
+            request.state.model = model
+            request.state.overridden_model_name = target.overridden_model_name
+            span = current_inference_span()
+            span.set_attribute("gpustack.model_id", model.id)
+
+            # Resolve the route id so downstream middleware (usage recording) can
+            # attribute the request to the route it entered through. The lookup
+            # is @locked_cached so repeat hits within the same session are cheap.
+            model_route = await model_route_service.get_by_name(model_name)
+            request.state.model_route_id = model_route.id if model_route else None
+
+            mutate_request(request, model_name, body_json, form_data)
+
+            held = await _held_by_gate(
+                session, request, model, endpoint, body_json, form_data
+            )
+            if held is not None:
+                return held
+            if instance is None:
+                instance, target_lease = await _reserve_instance(session, model, target)
+            instance, rank_endpoint = await _select_managed_endpoint(session, instance)
+            span.set_attribute("gpustack.model_instance_id", instance.id)
+            span.set_attribute("gpustack.model_instance_name", instance.name)
+            lookup_worker_id = (
+                rank_endpoint.worker_id if rank_endpoint else instance.worker_id
+            )
+            access = getattr(request.state, "inference_access", None)
+            if access is not None:
+                access.update(
+                    model_route_id=request.state.model_route_id,
+                    model_id=model.id,
+                    model_instance_id=instance.id,
+                    worker_id=lookup_worker_id,
+                )
+            worker: Worker = await _get_dispatch_worker(session, lookup_worker_id)
+            if not worker or getattr(worker, "deleted_at", None) is not None:
+                raise InternalServerErrorException(
+                    message=f"Worker with ID {lookup_worker_id} not found",
+                    is_openai_exception=True,
+                )
+        extra_headers = {
+            router_header_key: (
+                f"{rank_endpoint.registry_name}.static"
+                if rank_endpoint
+                else f"{model_instance_prefix(instance)}.static"
+            ),
+        }
+        path = _worker_proxy_path(endpoint)
+        logger.debug(
+            "Proxying instance %s to Worker %s at %s:%s",
+            instance.id,
+            worker.id,
+            worker.ip,
+            rank_endpoint.port if rank_endpoint else instance.port,
         )
-        proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
-        if stream:
-            return StreamingResponseWithStatusCode(
-                _counted_stream(
+
+        try:
+            headers, data = _prepare_proxy_request(
+                request,
+                body_json,
+                form_data,
+                extra_headers,
+                add_stream_options=stream,
+            )
+            proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
+            if stream:
+                stream_gen = _counted_stream(
                     model.id,
                     instance.id,
                     _stream_response(
@@ -518,51 +661,59 @@ async def proxy_request_by_model(
                         proxy_client,
                         no_proxy_client,
                     ),
-                ),
-                media_type="text/event-stream",
-            )
-        else:
-            # raise_on_error=False: a non-2xx here is an answer, not a transport
-            # failure. The engine's own rejection (an unsupported parameter, a
-            # malformed body) carries the status and message the caller needs,
-            # and raising would flatten every 4xx into the 503 below. The
-            # streaming branch forwards the same statuses for the same reason.
-            with count_proxied_request(model.id, instance.id):
-                result = await _request_until_disconnect(
-                    request,
-                    request_to_worker(
-                        worker=worker,
-                        method=request.method,
-                        path=path,
-                        proxy_client=proxy_client,
-                        no_proxy_client=no_proxy_client,
-                        data=data,
-                        headers=headers,
-                        timeout=_proxy_timeout(),
-                        raise_on_error=False,
-                    ),
+                    target_lease=target_lease,
                 )
-            return _worker_response(result)
-    except HTTPException as exc:
-        raise OpenAIAPIException(
-            status_code=exc.status_code, reason="InvalidRequest", message=exc.detail
-        ) from exc
-    except asyncio.TimeoutError as e:
-        error_message = f"Request to worker {worker.id} timed out"
-        if str(e):
-            error_message += f": {e}"
-        raise GatewayTimeoutException(
-            message=error_message,
-            is_openai_exception=True,
-        )
-    except Exception as e:
-        error_message = "An unexpected error occurred"
-        if str(e):
-            error_message += f": {e}"
-        raise ServiceUnavailableException(
-            message=error_message,
-            is_openai_exception=True,
-        )
+                response = StreamingResponseWithStatusCode(
+                    stream_gen,
+                    media_type="text/event-stream",
+                )
+                hand_off_to_stream = True
+                return response
+            else:
+                # raise_on_error=False: a non-2xx here is an answer, not a transport
+                # failure. The engine's own rejection (an unsupported parameter, a
+                # malformed body) carries the status and message the caller needs,
+                # and raising would flatten every 4xx into the 503 below. The
+                # streaming branch forwards the same statuses for the same reason.
+                with count_proxied_request(model.id, instance.id):
+                    result = await _request_until_disconnect(
+                        request,
+                        request_to_worker(
+                            worker=worker,
+                            method=request.method,
+                            path=path,
+                            proxy_client=proxy_client,
+                            no_proxy_client=no_proxy_client,
+                            data=data,
+                            headers=headers,
+                            timeout=_proxy_timeout(),
+                            raise_on_error=False,
+                        ),
+                    )
+                return _worker_response(result)
+        except HTTPException as exc:
+            raise OpenAIAPIException(
+                status_code=exc.status_code, reason="InvalidRequest", message=exc.detail
+            ) from exc
+        except asyncio.TimeoutError as e:
+            error_message = f"Request to worker {worker.id} timed out"
+            if str(e):
+                error_message += f": {e}"
+            raise GatewayTimeoutException(
+                message=error_message,
+                is_openai_exception=True,
+            )
+        except Exception as e:
+            error_message = "An unexpected error occurred"
+            if str(e):
+                error_message += f": {e}"
+            raise ServiceUnavailableException(
+                message=error_message,
+                is_openai_exception=True,
+            )
+    finally:
+        if target_lease is not None and not hand_off_to_stream:
+            target_lease.release()
 
 
 def _worker_response(
@@ -732,8 +883,6 @@ def _proxy_endpoints(instance, workers):
 async def _select_managed_endpoint(session, instance):
     rank_endpoint = None
     if get_model_instance_workloads(instance) is not None:
-        from gpustack.schemas.models import ModelInstance
-
         instance = await ModelInstance.one_by_id(session, instance.id, refresh=True)
         workers = await _proxy_endpoint_workers(session, [instance]) if instance else {}
         endpoints = _proxy_endpoints(instance, workers) if instance else []
@@ -797,12 +946,17 @@ async def _counted_stream(
     model_id: int,
     instance_id: int,
     stream: AsyncGenerator[Tuple[Union[bytes, str], Dict[str, str], int], None],
+    target_lease: Optional[_TargetInflightLease] = None,
 ) -> AsyncGenerator[Tuple[Union[bytes, str], Dict[str, str], int], None]:
     """Count a streamed request until its last chunk or the client's departure."""
-    with count_proxied_request(model_id, instance_id):
-        async with aclosing(stream) as chunks:
-            async for chunk in chunks:
-                yield chunk
+    try:
+        with count_proxied_request(model_id, instance_id):
+            async with aclosing(stream) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+    finally:
+        if target_lease is not None:
+            target_lease.release()
 
 
 async def _stream_response(
@@ -914,6 +1068,24 @@ def _worker_response_headers(headers) -> Dict[str, str]:
     }
 
 
+async def _targets_for_request(
+    session: AsyncSession,
+    request: Request,
+    model_route_service: ModelRouteService,
+    model_name: str,
+) -> List[RouteTargetResolution]:
+    """The targets a request may be sent to, or the error that says why none."""
+    route_targets = await model_route_service.resolve_route_targets(model_name)
+    _check_assistant_deployment(request, route_targets)
+    await _refuse_stopped_route(session, model_name, bool(route_targets))
+    if not route_targets:
+        route_targets = await _targets_of_unready_route(
+            session, model_route_service, model_name
+        )
+        _check_assistant_deployment(request, route_targets)
+    return route_targets
+
+
 async def _targets_of_unready_route(
     session: AsyncSession, model_route_service: ModelRouteService, model_name: str
 ) -> List[RouteTargetResolution]:
@@ -934,9 +1106,29 @@ async def _targets_of_unready_route(
     targets = await ModelRouteTarget.all_by_fields(
         session, fields={"route_id": unready_route.id, "deleted_at": None}
     )
+    primary_targets = [
+        target
+        for target in targets
+        if not getattr(target, "fallback_status_codes", None)
+    ]
+    fallback_5xx_targets = [
+        target
+        for target in targets
+        if FallbackStatusEnum.ERROR_500
+        in (getattr(target, "fallback_status_codes", None) or [])
+    ]
     route_targets = await _targets_serving_ahead_of_state(
-        session, targets
-    ) or await _targets_to_start(session, targets)
+        session, primary_targets
+    ) or await _targets_to_start(session, primary_targets)
+    if not route_targets and fallback_5xx_targets:
+        active_fallbacks = [
+            _target_resolution(target)
+            for target in fallback_5xx_targets
+            if _is_active_5xx_fallback(target)
+        ]
+        route_targets = active_fallbacks or await _targets_serving_ahead_of_state(
+            session, fallback_5xx_targets
+        )
     if not route_targets:
         await _attribute_unavailable_route(model_route_service, unready_route)
         raise ServiceUnavailableException(
@@ -954,11 +1146,7 @@ async def _targets_to_start(
     if not cold_start.gate_installed():
         return []
     return [
-        RouteTargetResolution(
-            model_id=target.model_id,
-            overridden_model_name=target.overridden_model_name,
-            weight=target.weight,
-        )
+        _target_resolution(target)
         for target in targets
         if target.model_id is not None
         and not target.fallback_status_codes
@@ -1051,13 +1239,7 @@ async def _targets_serving_ahead_of_state(
             continue
         running = await ModelInstanceService(session).get_running_instances(model.id)
         if servable_instances(model, running):
-            serving.append(
-                RouteTargetResolution(
-                    model_id=target.model_id,
-                    overridden_model_name=target.overridden_model_name,
-                    weight=target.weight,
-                )
-            )
+            serving.append(_target_resolution(target))
     return serving
 
 
@@ -1065,11 +1247,15 @@ async def get_running_instance(
     session: AsyncSession,
     model: Model,
     overridden_model_name: Optional[str] = None,
+    has_headroom: Optional[Callable[[ModelInstance, int], bool]] = None,
 ):
     """Pick a RUNNING instance, narrowing by ``mounted_loras`` when a
     LoRA ``overridden_model_name`` is given. The filter is needed
     because ``mounted_loras`` is a one-shot snapshot taken at STARTING
     and never hot-reloaded
+
+    ``has_headroom`` is asked with each instance and its number of usable
+    endpoints; 429 is raised when it accepts none of them.
     """
     running_instances = await ModelInstanceService(session).get_running_instances(
         model.id
@@ -1101,16 +1287,29 @@ async def get_running_instance(
                 is_openai_exception=True,
             )
     workers = await _proxy_endpoint_workers(session, running_instances)
-    running_instances = [
-        instance
+    endpoint_counts = {
+        instance.id: len(_proxy_endpoints(instance, workers))
         for instance in running_instances
-        if _proxy_endpoints(instance, workers)
+    }
+    running_instances = [
+        instance for instance in running_instances if endpoint_counts[instance.id]
     ]
     if not running_instances:
         raise ServiceUnavailableException(
             message="No running instances available",
             is_openai_exception=True,
         )
+    if has_headroom is not None:
+        running_instances = [
+            instance
+            for instance in running_instances
+            if has_headroom(instance, endpoint_counts[instance.id])
+        ]
+        if not running_instances:
+            raise TooManyRequestsException(
+                message=_MAX_INFLIGHT_MESSAGE,
+                is_openai_exception=True,
+            )
     return await load_balancer.get_instance(running_instances)
 
 

@@ -664,3 +664,411 @@ async def test_a_deployment_already_serving_is_used_before_its_target_says_so(
             request=_request(), user=SimpleNamespace(id=1)
         )
     openai_route.ModelService.get_by_id.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'primary_running,fallback_codes,fallback_state,fallback_running,expected_model_id',
+    [
+        pytest.param(
+            True,
+            ['5xx'],
+            'active',
+            True,
+            1,
+            id='primary-serving-ahead-wins-over-active-5xx-fallback',
+        ),
+        pytest.param(
+            False,
+            ['5xx'],
+            'active',
+            True,
+            2,
+            id='unready-primary-falls-back-to-active-5xx-target',
+        ),
+        pytest.param(
+            False,
+            ['5xx'],
+            'unavailable',
+            True,
+            2,
+            id='unready-primary-falls-back-to-serving-5xx-target',
+        ),
+        pytest.param(
+            False,
+            ['4xx'],
+            'active',
+            True,
+            None,
+            id='unready-primary-does-not-fall-back-to-4xx-only-target',
+        ),
+    ],
+)
+async def test_unready_route_orders_primary_ahead_of_5xx_fallback(
+    monkeypatch,
+    primary_running,
+    fallback_codes,
+    fallback_state,
+    fallback_running,
+    expected_model_id,
+):
+    """When no primary target is marked ACTIVE yet, primary replicas already
+    serving take precedence; 5xx fallback targets only step in when no primary
+    serves or cold-starts, and 4xx-only fallbacks never absorb 503 unavailability."""
+    from gpustack.schemas.model_routes import TargetStateEnum
+    from gpustack.server.services import RouteTargetResolution
+
+    route = SimpleNamespace(id=7, name='qwen3', deleted_at=None)
+    targets = [
+        SimpleNamespace(
+            model_id=1,
+            overridden_model_name=None,
+            weight=100,
+            state=TargetStateEnum.UNAVAILABLE,
+            fallback_status_codes=None,
+        ),
+        SimpleNamespace(
+            model_id=2,
+            overridden_model_name=None,
+            weight=20,
+            state=(
+                TargetStateEnum.ACTIVE
+                if fallback_state == 'active'
+                else TargetStateEnum.UNAVAILABLE
+            ),
+            fallback_status_codes=fallback_codes,
+        ),
+    ]
+    models = {
+        1: SimpleNamespace(id=1, deleted_at=None, roles=None),
+        2: SimpleNamespace(id=2, deleted_at=None, roles=None),
+    }
+    running = {
+        1: [SimpleNamespace(id=10)] if primary_running else [],
+        2: [SimpleNamespace(id=20)] if fallback_running else [],
+    }
+    monkeypatch.setattr(
+        openai_route.ModelRouteTarget, 'all_by_fields', AsyncMock(return_value=targets)
+    )
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        'get_by_id',
+        AsyncMock(side_effect=lambda mid: models[mid]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        'get_running_instances',
+        AsyncMock(side_effect=lambda mid: running[mid]),
+    )
+    monkeypatch.setattr(
+        openai_route, 'servable_instances', lambda _model, instances: instances
+    )
+    route_service = SimpleNamespace(
+        get_by_name=AsyncMock(return_value=route),
+        get_live_target_model_ids=AsyncMock(return_value=[1, 2]),
+    )
+
+    if expected_model_id is None:
+        with pytest.raises(ServiceUnavailableException) as exc:
+            await openai_route._targets_of_unready_route(
+                MagicMock(), route_service, 'qwen3'
+            )
+        assert exc.value.status_code == 503
+        return
+
+    resolved = await openai_route._targets_of_unready_route(
+        MagicMock(), route_service, 'qwen3'
+    )
+    assert resolved == [
+        RouteTargetResolution(
+            model_id=expected_model_id,
+            overridden_model_name=None,
+            weight=100 if expected_model_id == 1 else 20,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_server_proxy_enforces_target_max_running_requests(monkeypatch, stream):
+    """Requests routed through the server fallback ingress immediately after
+    route creation or renaming must enforce ModelRouteTarget.max_running_requests
+    across both streaming and non-streaming dispatches."""
+    from gpustack.api.exceptions import TooManyRequestsException
+    from gpustack.server.services import RouteTargetResolution
+    from tests.utils.model import new_model_instance
+
+    openai_route._inflight_by_target.clear()
+    _stub_resolution(monkeypatch, route=SimpleNamespace(id=91, name="qa-cap17"))
+    target = RouteTargetResolution(
+        model_id=1,
+        overridden_model_name=None,
+        weight=100,
+        target_id=213,
+        max_running_requests=1,
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "resolve_route_targets",
+        AsyncMock(return_value=[target]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        "get_by_id",
+        AsyncMock(return_value=SimpleNamespace(id=1, name="qwen3")),
+    )
+    instance = new_model_instance(7, "qwen3", 1, worker_id=1)
+    instance.worker_ip, instance.port = "10.0.0.1", 40000
+    _stub_running_instances(monkeypatch, {1: [instance]})
+    monkeypatch.setattr(
+        openai_route.WorkerService,
+        "get_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=1,
+                ip="10.0.0.1",
+                deleted_at=None,
+                proxy_mode=None,
+                proxy_address=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(openai_route, "mutate_request", MagicMock())
+    monkeypatch.setattr(
+        openai_route,
+        "_prepare_proxy_request",
+        lambda request, body, form, headers, **kwargs: (headers, b"{}"),
+    )
+
+    entered_upstream = asyncio.Event()
+    release_upstream = asyncio.Event()
+
+    def make_req():
+        req = _request()
+        req.json = AsyncMock(return_value={"model": "qa-cap17", "stream": stream})
+        return req
+
+    if stream:
+
+        async def fake_stream_response(*args, **kwargs):
+            entered_upstream.set()
+            await release_upstream.wait()
+            yield b"data: {\"choices\":[]}\n\n", {
+                "content-type": "text/event-stream"
+            }, 200
+
+        monkeypatch.setattr(openai_route, "_stream_response", fake_stream_response)
+
+        resp1 = await openai_route.proxy_request_by_model(
+            request=make_req(), user=SimpleNamespace(id=1)
+        )
+        # Even before body iteration begins, the lease is already held so a
+        # simultaneous second request cannot slip through.
+        with pytest.raises(TooManyRequestsException) as exc_info:
+            await openai_route.proxy_request_by_model(
+                request=make_req(), user=SimpleNamespace(id=1)
+            )
+        assert exc_info.value.status_code == 429
+        assert (
+            exc_info.value.message
+            == "max inflight requests reached, please retry later"
+        )
+
+        release_upstream.set()
+        chunks = [chunk async for chunk in resp1.body_iterator]
+        assert chunks
+        assert openai_route._inflight_by_target == {}
+
+        resp3 = await openai_route.proxy_request_by_model(
+            request=make_req(), user=SimpleNamespace(id=1)
+        )
+        _ = [chunk async for chunk in resp3.body_iterator]
+        assert openai_route._inflight_by_target == {}
+    else:
+
+        async def fake_request_to_worker(*args, **kwargs):
+            entered_upstream.set()
+            await release_upstream.wait()
+            return SimpleNamespace(status=200, headers={}), b"{\"ok\":true}"
+
+        monkeypatch.setattr(openai_route, "request_to_worker", fake_request_to_worker)
+
+        task1 = asyncio.create_task(
+            openai_route.proxy_request_by_model(
+                request=make_req(), user=SimpleNamespace(id=1)
+            )
+        )
+        await entered_upstream.wait()
+
+        with pytest.raises(TooManyRequestsException) as exc_info:
+            await openai_route.proxy_request_by_model(
+                request=make_req(), user=SimpleNamespace(id=1)
+            )
+        assert exc_info.value.status_code == 429
+        assert (
+            exc_info.value.message
+            == "max inflight requests reached, please retry later"
+        )
+
+        release_upstream.set()
+        resp1 = await task1
+        assert resp1.status_code == 200
+        assert openai_route._inflight_by_target == {}
+
+        resp3 = await openai_route.proxy_request_by_model(
+            request=make_req(), user=SimpleNamespace(id=1)
+        )
+        assert resp3.status_code == 200
+        assert openai_route._inflight_by_target == {}
+
+
+def _stub_running_instances(monkeypatch, by_model, endpoints=1):
+    """Serve ``by_model`` as the running instances, all on usable workers."""
+    openai_route._inflight_by_target.clear()
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        "get_running_instances",
+        AsyncMock(side_effect=lambda model_id: by_model.get(model_id, [])),
+    )
+    monkeypatch.setattr(
+        openai_route, "_proxy_endpoint_workers", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        openai_route, "_proxy_endpoints", lambda instance, workers: [None] * endpoints
+    )
+    monkeypatch.setattr(openai_route, "get_model_instance_workloads", lambda _: None)
+
+
+def _stub_models(monkeypatch):
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        "get_by_id",
+        AsyncMock(side_effect=lambda id: SimpleNamespace(id=id, roles=None)),
+    )
+
+
+def _limited(model_id, limit, weight=100):
+    from gpustack.server.services import RouteTargetResolution
+
+    return RouteTargetResolution(
+        model_id, None, weight, target_id=model_id * 10, max_running_requests=limit
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight", [0, 100])
+@pytest.mark.parametrize(
+    "replicas, endpoints, limit, admitted",
+    [(1, 1, 1, 1), (2, 1, 1, 2), (3, 1, 2, 6), (1, 4, 1, 4), (1, 1, 0, 0)],
+)
+async def test_max_running_requests_applies_to_each_instance(
+    monkeypatch, replicas, endpoints, limit, admitted, weight
+):
+    """A target admits its limit once per instance endpoint, and no instance
+    takes more than its own share while others have room."""
+    from collections import Counter
+
+    from gpustack.api.exceptions import TooManyRequestsException
+    from tests.utils.model import new_model_instance
+
+    instances = [
+        new_model_instance(id, f"i{id}", 1, worker_id=1) for id in range(replicas)
+    ]
+    _stub_running_instances(monkeypatch, {1: instances}, endpoints)
+    _stub_models(monkeypatch)
+    target = _limited(1, limit, weight)
+
+    results = await asyncio.gather(
+        *(openai_route._select_target(None, [target]) for _ in range(admitted + 2)),
+        return_exceptions=True,
+    )
+
+    taken = [result for result in results if isinstance(result, tuple)]
+    refused = [r for r in results if isinstance(r, TooManyRequestsException)]
+    assert (len(taken), len(refused)) == (admitted, 2)
+    per_instance = Counter(instance.id for _, instance, _ in taken)
+    assert all(count == limit * endpoints for count in per_instance.values())
+
+    for _, _, lease in taken:
+        lease.release()
+        lease.release()
+    assert openai_route._inflight_by_target == {}
+
+
+@pytest.mark.asyncio
+async def test_server_proxy_overflows_to_peer_target_with_headroom(monkeypatch):
+    """A full weighted target passes requests on to a weighted peer, never to a
+    target without a weight."""
+    from gpustack.api.exceptions import TooManyRequestsException
+    from tests.utils.model import new_model_instance
+
+    _stub_running_instances(
+        monkeypatch,
+        {id: [new_model_instance(id, f"i{id}", id, worker_id=1)] for id in (1, 2, 3)},
+    )
+    _stub_models(monkeypatch)
+    targets = [_limited(1, 1), _limited(2, 1), _limited(3, 1, weight=0)]
+
+    held = [await openai_route._select_target(None, targets) for _ in range(2)]
+    assert {target.model_id for target, _, _ in held} == {1, 2}
+    with pytest.raises(TooManyRequestsException):
+        await openai_route._select_target(None, targets)
+
+    for _, _, lease in held:
+        lease.release()
+    assert openai_route._inflight_by_target == {}
+
+
+@pytest.mark.asyncio
+async def test_a_target_without_running_instances_reserves_nothing(monkeypatch):
+    """Whether such a deployment starts for the request is decided later."""
+    _stub_running_instances(monkeypatch, {})
+    _stub_models(monkeypatch)
+    target = _limited(1, 1)
+
+    assert await openai_route._select_target(None, [target]) == (target, None, None)
+    assert openai_route._inflight_by_target == {}
+
+
+@pytest.mark.asyncio
+async def test_serving_ahead_of_state_preserves_target_concurrency_cap(monkeypatch):
+    from gpustack.schemas.model_routes import TargetStateEnum
+    from gpustack.server.services import RouteTargetResolution
+
+    targets = [
+        SimpleNamespace(
+            id=213,
+            model_id=1,
+            overridden_model_name=None,
+            weight=100,
+            max_running_requests=1,
+            fallback_status_codes=None,
+            state=TargetStateEnum.UNAVAILABLE,
+        ),
+    ]
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        "get_by_id",
+        AsyncMock(
+            side_effect=lambda mid: SimpleNamespace(id=mid, deleted_at=None, roles=None)
+        ),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        "get_running_instances",
+        AsyncMock(return_value=[SimpleNamespace(id=10)]),
+    )
+    monkeypatch.setattr(
+        openai_route, "servable_instances", lambda model, instances: instances
+    )
+
+    serving = await openai_route._targets_serving_ahead_of_state(MagicMock(), targets)
+    assert serving == [
+        RouteTargetResolution(
+            model_id=1,
+            overridden_model_name=None,
+            weight=100,
+            target_id=213,
+            max_running_requests=1,
+        )
+    ]

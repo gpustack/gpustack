@@ -115,6 +115,11 @@ InvalidException = http_exception_factory(
 BadRequestException = http_exception_factory(
     status.HTTP_400_BAD_REQUEST, "BadRequest", "Bad request"
 )
+TooManyRequestsException = http_exception_factory(
+    status.HTTP_429_TOO_MANY_REQUESTS,
+    "TooManyRequests",
+    "Too many requests",
+)
 InternalServerErrorException = http_exception_factory(
     status.HTTP_500_INTERNAL_SERVER_ERROR,
     "InternalServerError",

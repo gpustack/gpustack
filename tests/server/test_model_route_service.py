@@ -87,3 +87,102 @@ async def test_route_write_invalidates_single_target_model_cache(
         and call.args[1] == route.id
         for call in invalidate.await_args_list
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'route_name,targets,expected',
+    [
+        pytest.param(
+            'weighted-with-fallback',
+            [
+                SimpleNamespace(
+                    route_id=101,
+                    model_id=1,
+                    overridden_model_name=None,
+                    weight=80,
+                    fallback_status_codes=None,
+                ),
+                SimpleNamespace(
+                    route_id=101,
+                    model_id=2,
+                    overridden_model_name=None,
+                    weight=20,
+                    fallback_status_codes=['5xx'],
+                ),
+            ],
+            [
+                services.RouteTargetResolution(
+                    model_id=1, overridden_model_name=None, weight=80
+                )
+            ],
+            id='weighted-primary-and-fallback',
+        ),
+        pytest.param(
+            'unweighted-with-fallback',
+            [
+                SimpleNamespace(
+                    route_id=102,
+                    model_id=1,
+                    overridden_model_name=None,
+                    weight=0,
+                    fallback_status_codes=None,
+                ),
+                SimpleNamespace(
+                    route_id=102,
+                    model_id=2,
+                    overridden_model_name=None,
+                    weight=0,
+                    fallback_status_codes=['5xx'],
+                ),
+            ],
+            [
+                services.RouteTargetResolution(
+                    model_id=1, overridden_model_name=None, weight=0
+                )
+            ],
+            id='unweighted-primary-and-fallback',
+        ),
+        pytest.param(
+            'only-active-fallback',
+            [
+                SimpleNamespace(
+                    route_id=103,
+                    model_id=2,
+                    overridden_model_name=None,
+                    weight=100,
+                    fallback_status_codes=['5xx'],
+                ),
+            ],
+            [],
+            id='fallback-only-leaves-primary-set-empty',
+        ),
+    ],
+)
+async def test_resolve_route_targets_excludes_fallback_targets(
+    monkeypatch, route_name, targets, expected
+):
+    """Fallback targets never enter the normal active candidate pool."""
+    monkeypatch.setattr(services, 'platform_principal_id', lambda: 1)
+    monkeypatch.setattr(
+        services.ModelRouteTarget,
+        'all_by_fields',
+        AsyncMock(return_value=targets),
+    )
+    monkeypatch.setattr(
+        services.ModelRoute,
+        'all_by_fields',
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(id=101),
+                SimpleNamespace(id=102),
+                SimpleNamespace(id=103),
+            ]
+        ),
+    )
+    service = ModelRouteService(MagicMock())
+    await delete_cache_by_key(service.resolve_route_targets, route_name)
+
+    assert await service.resolve_route_targets(route_name) == expected
+
+    await delete_cache_by_key(service.resolve_route_targets, route_name)
