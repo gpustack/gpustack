@@ -346,6 +346,7 @@ async def _handle_http(
                 stall_policy=stall_policy if routed_by_header else None,
                 expect_body=method != "HEAD",
                 empty_response_status=503 if routed_by_header else None,
+                close_connection=True,
             ),
             initial_send_error_status=upstream_error_status,
         )
@@ -570,12 +571,31 @@ async def _send_missing_connection_manager_error(
         )
 
 
+def _ensure_connection_close(head: bytes, status_code: int) -> bytes:
+    """Advertise ``Connection: close`` on final HTTP/1.x responses relayed by
+    the proxy so downstream connection pools do not reuse single-request sockets."""
+    if status_code == 101 or (100 <= status_code < 200):
+        return head
+    if head[:7].upper() != b'HTTP/1.' or not head.endswith(b'\r\n\r\n'):
+        return head
+    lines = head[:-4].split(b'\r\n')
+    status_line = lines[0]
+    filtered = [
+        line
+        for line in lines[1:]
+        if not line.lower().startswith((b'connection:', b'keep-alive:'))
+    ]
+    filtered.append(b'Connection: close')
+    return b'\r\n'.join([status_line, *filtered]) + b'\r\n\r\n'
+
+
 async def wait_for_complete_response(  # noqa: C901
     remote_reader: IOConnection,
     client_writer: IOConnection,
     stall_policy: Optional[StallPolicy] = None,
     expect_body: bool = True,
     empty_response_status: Optional[int] = None,
+    close_connection: bool = False,
 ) -> None:
     """Wait for complete HTTP response from WebSocket tunnel and forward to client.
 
@@ -654,16 +674,33 @@ async def wait_for_complete_response(  # noqa: C901
             pending_data += chunk
 
             # Parse the head once it is complete, and hold it back.
-            if head is None and b'\r\n\r\n' in pending_data:
+            while head is None and b'\r\n\r\n' in pending_data:
                 header_end = pending_data.find(b'\r\n\r\n') + 4
-                head = pending_data[:header_end]
+                candidate_head = pending_data[:header_end]
                 pending_data = pending_data[header_end:]
                 (
                     content_length,
                     is_event_stream,
                     status_code,
                     is_chunked,
-                ) = _parse_response_head(head)
+                ) = _parse_response_head(candidate_head)
+                if 100 <= status_code < 200 and status_code != 101:
+                    # Interim 1xx responses (e.g. 100 Continue, 103 Early Hints)
+                    # carry no body and precede the final response head. Forward
+                    # immediately without committing headers_sent, then continue
+                    # parsing the final response head.
+                    await client_writer.write(candidate_head)
+                    content_length = None
+                    body_remaining = None
+                    is_event_stream = False
+                    is_chunked = False
+                    continue
+
+                head = (
+                    _ensure_connection_close(candidate_head, status_code)
+                    if close_connection
+                    else candidate_head
+                )
                 body_remaining = content_length
                 logger.trace(
                     f"[Proxy] Head parsed, content_length={content_length}, "
