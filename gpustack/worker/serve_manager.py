@@ -3833,6 +3833,27 @@ class ServeManager(SleepManager, ContainerLogPersister):
                     )
         return targets
 
+    @staticmethod
+    def _component_health_timeout(
+        kind: str, startup: bool, model: Optional[Model]
+    ) -> int:
+        if startup:
+            return 5
+        if kind == 'sglang_engine':
+            # SGLang's /health waits up to SGLANG_HEALTH_CHECK_TIMEOUT (20s by
+            # default) for a scheduler response before returning 503, and
+            # _probe_sglang_component_health follows /health with /server_info
+            # within the same deadline.
+            if model is not None and model.env:
+                override = safe_int(
+                    model.env.get('GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT'),
+                    25,
+                )
+                if override > 0:
+                    return override
+            return 25
+        return 15
+
     def _component_health_targets(self, mi, model=None):
         targets = {}
         for workload in get_model_instance_workloads(mi, self._worker_id) or []:
@@ -3852,7 +3873,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             targets[key] = (
                 component,
                 envs.MODEL_INSTANCE_HEALTH_CHECK_INTERVAL if startup else 10,
-                5 if startup else 15,
+                self._component_health_timeout(component.kind, startup, model),
                 3,
                 workload.state == ModelInstanceWorkloadStateEnum.RUNNING,
             )

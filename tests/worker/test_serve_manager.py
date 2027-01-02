@@ -6678,6 +6678,66 @@ def test_component_health_waits_for_main_engine_manifest(component_health, caplo
     assert len(state.jobs) == 2
 
 
+def test_running_sglang_engine_component_health_allows_25s_and_honors_override(
+    component_health, monkeypatch
+):
+    """Running sglang_engine component health probes grant at least 25s for
+    SGLang's 20s /health budget + /server_info, and honor larger model overrides."""
+    import requests
+    from gpustack.worker import serve_manager
+
+    s = component_health
+    # Startup probes keep the fast 5s timeout before readiness is established.
+    startup_targets = s.manager._component_health_targets(s.mi, s.model)
+    by_kind_startup = {key[3]: val[2] for key, val in startup_targets.items()}
+    assert by_kind_startup == {'sglang_engine': 5, 'sglang_smg': 5}
+
+    # Transition to steady-state running workloads.
+    s.mi.state = ModelInstanceStateEnum.RUNNING
+    for workload in s.mi.distributed_servers.workloads:
+        workload.component.ready = True
+
+    running_targets = s.manager._component_health_targets(s.mi, s.model)
+    by_kind_running = {key[3]: val[2] for key, val in running_targets.items()}
+    assert by_kind_running == {'sglang_engine': 25, 'sglang_smg': 15}
+
+    # Simulate /health taking 18s under prefill load (within SGLang's 20s budget)
+    # followed by 1s for /server_info on a deterministic clock.
+    clock = [100.0]
+    monkeypatch.setattr(serve_manager.time, 'monotonic', lambda: clock[0])
+
+    def timed_get(url, timeout=None, **kwargs):
+        duration = 18.0 if url.endswith('/health') else 1.0
+        if timeout is not None and duration > timeout:
+            clock[0] += timeout
+            raise requests.Timeout(f'timed out after {timeout}s')
+        clock[0] += duration
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {'dp_size': 2},
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(serve_manager.requests, 'get', timed_get)
+    healthy, reason = serve_manager._probe_sglang_component_health(
+        s.mi,
+        'sglang_engine',
+        2,
+        'http://10.0.0.2:41000',
+        by_kind_running['sglang_engine'],
+    )
+    assert (healthy, reason) == (True, '')
+
+    # Explicit positive per-model overrides take precedence, matching
+    # _get_inference_health_check_config, while non-positive values fall back to 25s.
+    for raw_val, expected_timeout in (('45', 45), ('10', 10), ('0', 25)):
+        s.model.env = {'GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT': raw_val}
+        override_targets = s.manager._component_health_targets(s.mi, s.model)
+        assert {key[3]: val[2] for key, val in override_targets.items()}[
+            'sglang_engine'
+        ] == expected_timeout
+
+
 @pytest.mark.parametrize(
     'kind', ['missing_mode', 'no_router', 'missing_custom_command']
 )
