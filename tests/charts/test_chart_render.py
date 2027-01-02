@@ -1424,7 +1424,36 @@ class TestServerOnly:
 
     def test_no_registration_token_secret(self):
         # Nothing registers, so no token is minted.
-        assert "registration-token" not in names(render(), "Secret")
+        docs = render()
+        assert "registration-token" not in names(docs, "Secret")
+        server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+        refs = [
+            source["secretRef"]["name"]
+            for source in server["spec"]["template"]["spec"]["containers"][0].get(
+                "envFrom", []
+            )
+            if "secretRef" in source
+        ]
+        assert "registration-token" not in refs
+
+    def test_explicit_registration_token_creates_secret_and_mounts_on_server(self):
+        from base64 import b64decode
+
+        docs = render("--set", "registrationToken=preset-control-token")
+        secret = _chart_resource(docs, "Secret", "registration-token")
+        assert (
+            b64decode(secret["data"]["GPUSTACK_TOKEN"]).decode()
+            == "preset-control-token"
+        )
+        server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+        refs = [
+            source["secretRef"]["name"]
+            for source in server["spec"]["template"]["spec"]["containers"][0].get(
+                "envFrom", []
+            )
+            if "secretRef" in source
+        ]
+        assert "registration-token" in refs
 
 
 def _cpu_millis(quantity: str) -> int:
@@ -1906,6 +1935,20 @@ class TestRegistrationTokenSecretName:
             "--set",
             "registrationTokenSecretName=shared-token",
         )
+
+    def test_server_only_mounts_external_registration_token_secret(self):
+        docs = render("--set", "registrationTokenSecretName=shared-token")
+        assert "shared-token" not in names(docs, "Secret")
+        assert "registration-token" not in names(docs, "Secret")
+        server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+        refs = [
+            source["secretRef"]["name"]
+            for source in server["spec"]["template"]["spec"]["containers"][0].get(
+                "envFrom", []
+            )
+            if "secretRef" in source
+        ]
+        assert "shared-token" in refs
 
 
 class TestImagePullSecret:
