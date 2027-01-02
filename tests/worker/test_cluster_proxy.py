@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import json
 from contextlib import asynccontextmanager
@@ -240,3 +241,76 @@ def test_gateway_hop_header_is_not_forwarded_to_kubernetes():
         strip_internal_prefix=True,
     )
     assert filtered == {"Accept": "application/json"}
+
+
+@pytest.mark.asyncio
+async def test_cluster_proxy_closes_upstream_when_client_disconnects_before_body_iteration(
+    monkeypatch,
+):
+    """If ASGI send() fails on http.response.start before Starlette ever iterates
+    the streaming body generator, the upstream aiohttp ClientResponse must still
+    be closed immediately so the 64-slot pool does not leak."""
+    monkeypatch.setattr(
+        cluster_proxy, "_resolve_kube_target", lambda: ("https://127.0.0.1:6443", None)
+    )
+    monkeypatch.setattr(cluster_proxy, "_read_token", lambda: "test-token")
+
+    fake_resp = cluster_proxy.aiohttp.ClientResponse  # keep import reference
+    closed_calls = []
+
+    class _FakeUpstreamResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        class _Content:
+            async def iter_any(self):
+                yield b'{"ok":true}'
+
+        content = _Content()
+
+        def release(self):
+            closed_calls.append("release")
+
+        def close(self):
+            closed_calls.append("close")
+
+    class _FakeSession:
+        closed = False
+
+        async def request(self, **_kwargs):
+            return _FakeUpstreamResponse()
+
+    assert fake_resp is not None
+    monkeypatch.setattr(
+        cluster_proxy,
+        "_get_kube_session",
+        lambda _req: asyncio.sleep(0, result=_FakeSession()),
+    )
+
+    from starlette.requests import Request as StarletteRequest
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/cluster-proxy/api/v1/pods",
+        "raw_path": b"/cluster-proxy/api/v1/pods",
+        "query_string": b"",
+        "headers": [],
+    }
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    req = StarletteRequest(scope, receive)
+    response = await cluster_proxy.cluster_proxy("api/v1/pods", req)
+
+    async def failing_send(_message):
+        raise ConnectionResetError("downstream client gone before body iteration")
+
+    with pytest.raises(ConnectionResetError):
+        await response(scope, receive, failing_send)
+
+    assert "close" in closed_calls

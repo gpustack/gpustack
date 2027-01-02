@@ -8,7 +8,8 @@ from typing import Optional, Tuple
 
 import aiohttp
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 from urllib.parse import unquote
 
 from gpustack.api.auth import worker_auth
@@ -208,13 +209,41 @@ async def cluster_proxy(path: str, request: Request):
         finally:
             resp.release()
 
-    response_headers = {
-        k: v for k, v in resp.headers.items() if k.lower() not in _RESPONSE_HEADER_SKIP
-    }
+    try:
+        response_headers = [
+            (k, v)
+            for k, v in resp.headers.items()
+            if k.lower() not in _RESPONSE_HEADER_SKIP
+        ]
+        streaming = StreamingResponse(
+            streamer(),
+            status_code=resp.status,
+            media_type=resp.headers.get("Content-Type"),
+        )
+        for k, v in response_headers:
+            streaming.headers.append(k, v)
+        return _ClusterProxyResponse(streaming, resp)
+    except BaseException:
+        resp.close()
+        raise
 
-    return StreamingResponse(
-        streamer(),
-        status_code=resp.status,
-        headers=response_headers,
-        media_type=resp.headers.get("Content-Type"),
-    )
+
+class _ClusterProxyResponse(Response):
+    """Ensure the upstream aiohttp response is closed even if ASGI streaming aborts
+    before the body generator starts iterating."""
+
+    def __init__(
+        self, inner: StreamingResponse, upstream: aiohttp.ClientResponse
+    ) -> None:
+        self._inner = inner
+        self._upstream = upstream
+        self.status_code = inner.status_code
+        self.raw_headers = inner.raw_headers
+        self.media_type = inner.media_type
+        self.background = inner.background
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self._inner(scope, receive, send)
+        finally:
+            self._upstream.close()
