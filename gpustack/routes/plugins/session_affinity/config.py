@@ -23,6 +23,19 @@ class SessionKey(BaseModel):
         return self
 
 
+DEFAULT_BODY_KEY_PATH_SUFFIXES: List[str] = [
+    "/chat/completions",
+    "/completions",
+    "/responses",
+    "/messages",
+]
+"""Default path suffixes on which bodyKey session sources inspect the
+request body when enableOnPathSuffix is not explicitly set. Covers
+OpenAI chat/completions/responses (which accept prompt_cache_key) and
+Anthropic messages, overriding the Wasm plugin's narrower built-in
+default (["/responses", "/messages"])."""
+
+
 DEFAULT_SESSION_KEYS: List[Dict[str, str]] = [
     {"header": "session-id"},
     {"header": "x-client-request-id"},
@@ -43,10 +56,10 @@ class SessionAffinityConfig(BaseModel):
     so it is rejected here rather than discovered at the gateway."""
 
     enableOnPathSuffix: Optional[List[str]] = None
-    """Body-source gate only. The plugin's default
-    (["/responses", "/messages"]) deliberately excludes
-    /chat/completions — the hottest path, with no known standard
-    session key on it."""
+    """Body-source gate only. When omitted and at least one bodyKey is
+    configured, to_gateway_rule() populates DEFAULT_BODY_KEY_PATH_SUFFIXES
+    so prompt_cache_key works on /chat/completions and /completions in
+    addition to /responses and /messages."""
 
     weight: Optional[float] = Field(default=None, gt=0)
     """Contribution weight in the finisher's L1-weighted sum, in (0, N] —
@@ -61,6 +74,8 @@ class SessionAffinityConfig(BaseModel):
         }
         if self.enableOnPathSuffix is not None:
             rule["enableOnPathSuffix"] = self.enableOnPathSuffix
+        elif any(key.bodyKey is not None for key in self.sessionKeys):
+            rule["enableOnPathSuffix"] = list(DEFAULT_BODY_KEY_PATH_SUFFIXES)
         if self.weight is not None:
             rule["weight"] = self.weight
         return rule

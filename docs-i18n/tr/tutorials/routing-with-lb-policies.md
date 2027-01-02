@@ -55,7 +55,7 @@ Daha büyük rotalarda yükün önemli olmasını sağlamak için ağırlıklar�
 
 Oturumlar artık yapışkan: aynı oturum anahtarını taşıyan istekler aynı hedefte kalıyor — istem önbellekleri sıcak kalıyor — ağır yüklü bir sahip, yukarıdaki tabloya göre oturumları sonunda boşta kalan hedefe aktarıyor.
 
-Her yolda gerçekte hangi anahtar kaynakların geçerli olduğuna dikkat edin: başlık anahtarları (örn. `session-id`) her yerde çalışır, ancak `prompt_cache_key` gibi gövde anahtarları yalnızca `/responses` ve `/messages` istekleri üzerinde etkili olur — standart oturum gövde alanı olmayan `/chat/completions`'de yalnızca zincirin başlık anahtarları dikkate alınır. Sohbet trafiği için başlık anahtarını tercih edin.
+Her yolda hangi anahtar kaynakların geçerli olduğuna dikkat edin: başlık anahtarları (örn. `session-id`) istek gövdesini incelemeden tüm uç noktalarda çalışırken, `prompt_cache_key` gibi gövde anahtarları `enableOnPathSuffix` ile geçersiz kılınmadıkça `/chat/completions`, `/completions`, `/responses` ve `/messages` isteklerinde okunur. Gövde incelemesinden kaçınmak istediğinizde başlık anahtarını tercih edin.
 
 ## Adım 4: Karar Hizmeti Yönlendirmesi Ekleme { #step-4-add-decision-service-routing }
 

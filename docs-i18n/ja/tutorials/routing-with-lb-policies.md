@@ -55,7 +55,7 @@ total(candidate) = Σ over plugins ( plugin weight × normalized score )
 
 同じセッションキーの要求は同じ対象に固定され、プロンプトキャッシュを維持します。ただし固定先の負荷が高くなると、上の表に従ってアイドルの対象へ移動します。
 
-キーの適用範囲に注意してください。ヘッダーのキー（`session-id` など）はすべてのパスで使えますが、本文の `prompt_cache_key` などは `/responses` と `/messages` だけに適用されます。標準のセッション本文フィールドがない `/chat/completions` では、チェーン内のヘッダーキーだけを使います。チャットにはヘッダーキーを推奨します。
+キーの適用範囲に注意してください。ヘッダーのキー（`session-id` など）はリクエスト本文を検査せずにすべてのエンドポイントで使えますが、本文の `prompt_cache_key` などは `enableOnPathSuffix` で上書きしない限り `/chat/completions`、`/completions`、`/responses`、`/messages` に適用されます。本文の検査を避けたい場合はヘッダーキーを優先してください。
 
 ## 手順 4：判断サービスルーティングの追加 { #step-4-add-decision-service-routing }
 
