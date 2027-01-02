@@ -182,3 +182,99 @@ def test_unassigned_worker_does_not_overwrite_fleet_aggregate():
     # Fleet-wide aggregate under key None must include both workers.
     assert cpu_mem[None] == pytest.approx((50.0, 50.0))
     assert gpu_vram[None] == pytest.approx((40.0, 60.0))
+
+
+def test_system_load_table_declares_timestamp_indexes():
+    index_columns = {
+        ix.name: tuple(col.name for col in ix.columns)
+        for ix in SystemLoad.__table__.indexes
+    }
+    assert index_columns.get("idx_system_loads_cluster_id_timestamp") == (
+        "cluster_id",
+        "timestamp",
+    )
+    assert index_columns.get("idx_system_loads_timestamp") == ("timestamp",)
+
+
+@pytest.mark.asyncio
+async def test_system_load_collector_purges_expired_rows_in_batches(monkeypatch):
+    import gpustack.server.system_load as system_load_mod
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    monkeypatch.setattr(server_db, "engine", engine)
+    monkeypatch.setattr(system_load_mod, "SYSTEM_LOAD_RETENTION_DAYS", 7, raising=False)
+    monkeypatch.setattr(system_load_mod, "_CLEANUP_BATCH_SIZE", 2, raising=False)
+
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    expired_base = now_ts - 8 * 86400
+    recent_ts = now_ts - 3600
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add_all(
+                [SystemLoad(timestamp=expired_base + idx, cpu=10.0) for idx in range(5)]
+                + [SystemLoad(timestamp=recent_ts, cpu=42.0)]
+            )
+            await session.commit()
+
+        collector = SystemLoadCollector()
+        await collector._collect_once()
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            remaining = await SystemLoad.all(session)
+            timestamps = [row.timestamp for row in remaining]
+            assert all(ts >= recent_ts for ts in timestamps)
+            assert recent_ts in timestamps
+    finally:
+        await engine.dispose()
+
+
+def test_v2_4_0_migration_creates_and_drops_system_loads_indexes():
+    import importlib.util
+    from pathlib import Path
+
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    mig_path = (
+        Path(__file__).resolve().parents[2]
+        / "gpustack/migrations/versions/2026_11_26_1000-b6e37a509d24_v2_4_0_database_changes.py"
+    )
+    spec = importlib.util.spec_from_file_location("v2_4_0_bundle", mig_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sync_engine = sa.create_engine("sqlite:///:memory:")
+    try:
+        with sync_engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "CREATE TABLE system_loads ("
+                    "id INTEGER PRIMARY KEY, "
+                    "timestamp INTEGER NOT NULL, "
+                    "cluster_id INTEGER)"
+                )
+            )
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                mod._upgrade_system_loads_indexes()
+                # Re-running upgrade must be idempotent.
+                mod._upgrade_system_loads_indexes()
+                names_after_up = {
+                    ix["name"] for ix in sa.inspect(conn).get_indexes("system_loads")
+                }
+                assert "idx_system_loads_cluster_id_timestamp" in names_after_up
+                assert "idx_system_loads_timestamp" in names_after_up
+
+                mod._downgrade_system_loads_indexes()
+                names_after_down = {
+                    ix["name"] for ix in sa.inspect(conn).get_indexes("system_loads")
+                }
+                assert "idx_system_loads_cluster_id_timestamp" not in names_after_down
+                assert "idx_system_loads_timestamp" not in names_after_down
+    finally:
+        sync_engine.dispose()

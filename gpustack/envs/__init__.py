@@ -805,6 +805,10 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
 # vLLM lookup-table tensor pattern.
 LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")
 
+# Days to retain historical system_loads time-series samples. Set <= 0 to
+# disable automatic retention cleanup.
+SYSTEM_LOAD_RETENTION_DAYS = int(os.getenv("GPUSTACK_SYSTEM_LOAD_RETENTION_DAYS", 7))
+
 # Comma-separated directory paths that the worker /files/* endpoints may
 # inspect alongside the worker's own cache_dir. Empty -- the default --
 # preserves existing local_path deployments outside cache_dir while still

@@ -1,9 +1,13 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
+import time
 
 from typing import Any, Iterable, Tuple, Dict, List, Optional
-from sqlmodel import select
+from sqlalchemy import delete
+from sqlmodel import col, select
+from gpustack import envs
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.system_load import SystemLoad
 from gpustack.server.cluster_load import (
@@ -14,6 +18,11 @@ from gpustack.server.cluster_load import (
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
+
+SYSTEM_LOAD_RETENTION_DAYS = envs.SYSTEM_LOAD_RETENTION_DAYS
+_CLEANUP_BATCH_SIZE = 5000
+_CLEANUP_MAX_BATCHES_PER_PASS = 20
+_CLEANUP_INTERVAL_SECONDS = 3600
 
 _PROVISIONING_STATES = tuple(
     state for state in WorkerStateEnum if state.is_provisioning
@@ -238,8 +247,47 @@ def summarize_worker_rows(
 
 
 class SystemLoadCollector:
-    def __init__(self, interval=60):
+    def __init__(self, interval=60, cleanup_interval=_CLEANUP_INTERVAL_SECONDS):
         self.interval = interval
+        self.cleanup_interval = cleanup_interval
+        self._last_cleanup_monotonic: Optional[float] = None
+
+    async def _cleanup_expired(self, session) -> int:
+        retention_days = SYSTEM_LOAD_RETENTION_DAYS
+        if retention_days <= 0:
+            return 0
+        now_mono = time.monotonic()
+        if (
+            self._last_cleanup_monotonic is not None
+            and (now_mono - self._last_cleanup_monotonic) < self.cleanup_interval
+        ):
+            return 0
+
+        cutoff = int(datetime.now(timezone.utc).timestamp()) - retention_days * 86400
+        deleted_total = 0
+        caught_up = False
+        for _ in range(_CLEANUP_MAX_BATCHES_PER_PASS):
+            stmt = (
+                select(SystemLoad.id)
+                .where(SystemLoad.timestamp < cutoff)
+                .limit(_CLEANUP_BATCH_SIZE)
+            )
+            expired_ids = list((await session.exec(stmt)).all())
+            if not expired_ids:
+                caught_up = True
+                break
+            await session.exec(
+                delete(SystemLoad).where(col(SystemLoad.id).in_(expired_ids))
+            )
+            await session.commit()
+            deleted_total += len(expired_ids)
+            if len(expired_ids) < _CLEANUP_BATCH_SIZE:
+                caught_up = True
+                break
+
+        if caught_up:
+            self._last_cleanup_monotonic = time.monotonic()
+        return deleted_total
 
     async def _collect_once(self) -> List[SystemLoad]:
         """Collect system load reusing warm worker caches and falling back to a
@@ -274,6 +322,11 @@ class SystemLoadCollector:
             system_loads = _build_system_loads(cpu_mem, gpu_vram)
             session.add_all(system_loads)
             await session.commit()
+            try:
+                await self._cleanup_expired(session)
+            except Exception as e:
+                await session.rollback()
+                logger.warning(f"Failed to clean up expired system loads: {e}")
             return system_loads
 
     async def start(self):

@@ -147,6 +147,11 @@ Bundles the pre-release schema changes for v2.4.0:
     ``model_instances.sleep_status``, and the ``SLEEPING`` value on
     ``modelinstancestateenum``. All columns are nullable with no backfill.
 
+19. Time-series indexes on ``system_loads``:
+    ``(cluster_id, timestamp)`` for dashboard recent-window lookups per
+    cluster and platform-wide (``cluster_id IS NULL``), and ``timestamp``
+    for bounded retention cleanup deletes.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -540,6 +545,7 @@ def upgrade() -> None:
     _upgrade_autoscaling_columns()
     _upgrade_instance_sleep()
     _upgrade_resource_pool_columns()
+    _upgrade_system_loads_indexes()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -809,6 +815,7 @@ def _drop_system_settings() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_system_loads_indexes()
     _downgrade_resource_pool_columns()
     _downgrade_instance_sleep()
     _downgrade_autoscaling_columns()
@@ -1773,3 +1780,27 @@ def _downgrade_resource_pool_columns() -> None:
     for table, column in reversed(_POOL_COLUMNS):
         if table_exists(table) and column_exists(table, column):
             op.drop_column(table, column)
+
+
+_SYSTEM_LOADS_INDEXES = (
+    ('idx_system_loads_cluster_id_timestamp', ['cluster_id', 'timestamp']),
+    ('idx_system_loads_timestamp', ['timestamp']),
+)
+
+
+def _upgrade_system_loads_indexes() -> None:
+    if not table_exists('system_loads'):
+        return
+    for index_name, columns in _SYSTEM_LOADS_INDEXES:
+        if all(column_exists('system_loads', col) for col in columns) and not index_exists(
+            'system_loads', index_name
+        ):
+            op.create_index(index_name, 'system_loads', columns, unique=False)
+
+
+def _downgrade_system_loads_indexes() -> None:
+    if not table_exists('system_loads'):
+        return
+    for index_name, _ in reversed(_SYSTEM_LOADS_INDEXES):
+        if index_exists('system_loads', index_name):
+            op.drop_index(index_name, table_name='system_loads')
