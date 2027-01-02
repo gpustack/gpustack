@@ -398,6 +398,19 @@ GPU_INSTANCE_PV_FINALIZING_UNREACHABLE_TOLERANCE = int(
 GPU_INSTANCE_FINALIZING_UNREACHABLE_TOLERANCE = int(
     os.getenv("GPUSTACK_GPU_INSTANCE_FINALIZING_UNREACHABLE_TOLERANCE", 1800)
 )  # in seconds
+# Maximum concurrent GPUInstance / PV / PVT reconciles per controller. Bounds
+# simultaneous cluster-proxy calls and transient DB checkouts during startup
+# replay or watch bursts, matching MODEL_RECONCILE_CONCURRENCY.
+GPU_INSTANCE_RECONCILE_CONCURRENCY = int(
+    os.getenv("GPUSTACK_GPU_INSTANCE_RECONCILE_CONCURRENCY", 8)
+)
+# Default total HTTP timeout (seconds) for non-watch Kubernetes CRD calls made
+# through ClusterOps. kubernetes_asyncio otherwise disables aiohttp timeouts
+# when _request_timeout is omitted, allowing a wedged cluster proxy or
+# downstream apiserver to stall reconciles indefinitely. 0 disables the bound.
+GPU_INSTANCE_CLUSTER_REQUEST_TIMEOUT = int(
+    os.getenv("GPUSTACK_GPU_INSTANCE_CLUSTER_REQUEST_TIMEOUT", 30)
+)
 
 # Model instance configuration
 MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD = int(

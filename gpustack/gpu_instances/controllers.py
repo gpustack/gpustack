@@ -179,9 +179,12 @@ class _InstanceAssetsError(Exception):
     """
 
     def __init__(self, phase: str, message: str):
-        super().__init__(message)
+        super().__init__(phase, message)
         self.phase = phase
         self.message = message
+
+    def __str__(self) -> str:
+        return self.message
 
 
 class _InstanceOps(NamedTuple):
@@ -283,6 +286,9 @@ class GPUInstanceController:
         # to be bounded. 0 gives up at once.
         self._deleting_unreachable_tolerance: int = max(
             0, envs.GPU_INSTANCE_FINALIZING_UNREACHABLE_TOLERANCE
+        )
+        self._reconcile_semaphore = asyncio.Semaphore(
+            max(1, envs.GPU_INSTANCE_RECONCILE_CONCURRENCY)
         )
 
     async def start(self):
@@ -396,7 +402,8 @@ class GPUInstanceController:
     async def _process(self, event: WorkEvent):
         keys = event.keys
         try:
-            await self._reconcile(event.object)
+            async with self._reconcile_semaphore:
+                await self._reconcile(event.object)
             # Success — reset the per-keys backoff counter.
             self._queue.forget(keys)
         except asyncio.CancelledError:
@@ -605,9 +612,51 @@ class GPUInstanceController:
             changes_unknown=event.changes_unknown,
         )
 
+    async def _load_pv_and_pvt(
+        self,
+        session: Optional[AsyncSession],
+        fresh: GPUInstance,
+        pv_name: str,
+    ) -> Tuple[GPUInstancePersistentVolume, GPUInstancePersistentVolumeType]:
+        if session is None:
+            async with async_session() as s:
+                pv, pvt = await self._load_pv_and_pvt(s, fresh, pv_name)
+                s.expunge_all()
+                return pv, pvt
+
+        pv = await GPUInstancePersistentVolume.first_by_fields(
+            session,
+            fields={
+                "owner_principal_id": fresh.owner_principal_id,
+                "name": pv_name,
+            },
+        )
+        if pv is None or pv.is_deleting():
+            logger.error(
+                f"No active server-side pv for {fresh.name} with pv name {pv_name}"
+            )
+            raise _InstanceAssetsError(
+                self.PHASE_PV_CREATE_FAILED,
+                f"Not found or deleting server-side persistent volume: {pv_name}",
+            )
+
+        pvt_name = pv.spec.type_
+        pvt = await GPUInstancePersistentVolumeType.one_by_id(
+            session, pv.persistent_volume_type_id
+        )
+        if pvt is None or pvt.is_deleting():
+            logger.error(
+                f"No active server-side pv type for {fresh.name} with pvt name {pvt_name}"
+            )
+            raise _InstanceAssetsError(
+                self.PHASE_PV_TYPE_CREATE_FAILED,
+                f"Not found or deleting server-side persistent volume type: {pvt_name}",
+            )
+        return pv, pvt
+
     async def _ops_create_instance_and_assets(  # noqa: C901
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         principal_identifier: str,
@@ -647,34 +696,8 @@ class GPUInstanceController:
             elif volume.persistent_template is not None:
                 pv_name = volume.persistent_template.name
         if pv_name is not None:
-            pv = await GPUInstancePersistentVolume.first_by_fields(
-                session,
-                fields={
-                    "owner_principal_id": fresh.owner_principal_id,
-                    "name": pv_name,
-                },
-            )
-            if pv is None or pv.is_deleting():
-                logger.error(
-                    f"No active server-side pv for {fresh.name} with pv name {pv_name}"
-                )
-                raise _InstanceAssetsError(
-                    self.PHASE_PV_CREATE_FAILED,
-                    f"Not found or deleting server-side persistent volume: {pv_name}",
-                )
-
+            pv, pvt = await self._load_pv_and_pvt(session, fresh, pv_name)
             pvt_name = pv.spec.type_
-            pvt = await GPUInstancePersistentVolumeType.one_by_id(
-                session, pv.persistent_volume_type_id
-            )
-            if pvt is None or pvt.is_deleting():
-                logger.error(
-                    f"No active server-side pv type for {fresh.name} with pvt name {pvt_name}"
-                )
-                raise _InstanceAssetsError(
-                    self.PHASE_PV_TYPE_CREATE_FAILED,
-                    f"Not found or deleting server-side persistent volume type: {pvt_name}",
-                )
 
             pvt_cluster_name = get_persistent_volume_type_name(
                 pvt_name,
@@ -759,66 +782,68 @@ class GPUInstanceController:
                     # reserved and telling the user nothing.
                     await self._release_unfinalizable_row(session, fresh)
                 return
-            ops = built.ops
-            principal_identifier = built.principal_identifier
-            async with ops:
-                # Update referenced SSH public keys if needed.
-                if (
-                    not fresh.is_deleting()
-                    and not fresh.is_creating()
-                    and (changes_unknown or "spec" in changed_fields)
-                ):
-                    try:
-                        data = await self._aggregate_ssh_public_key_data(session, fresh)
-                        await ops.upsert_ssh_public_key(
-                            name=fresh.name,
-                            spec={"data": data},
-                        )
-                    except Exception:
-                        logger.exception(
-                            f"Failed to sync worker-side ssh public key for {fresh.name}"
-                        )
+            session.expunge_all()
 
-                # --- upstream phase state machine ---
-                if fresh.is_creating():
-                    await self._reconcile_creating(
-                        session,
-                        fresh,
-                        ops,
-                        principal_identifier,
+        ops = built.ops
+        principal_identifier = built.principal_identifier
+        async with ops:
+            # Update referenced SSH public keys if needed.
+            if (
+                not fresh.is_deleting()
+                and not fresh.is_creating()
+                and (changes_unknown or "spec" in changed_fields)
+            ):
+                try:
+                    data = await self._aggregate_ssh_public_key_data(None, fresh)
+                    await ops.upsert_ssh_public_key(
+                        name=fresh.name,
+                        spec={"data": data},
                     )
-                elif fresh.is_starting():
-                    await self._reconcile_starting(
-                        session,
-                        fresh,
-                        ops,
-                        principal_identifier,
+                except Exception:
+                    logger.exception(
+                        f"Failed to sync worker-side ssh public key for {fresh.name}"
                     )
-                elif fresh.is_stopping():
-                    await self._reconcile_stopping(
-                        session,
-                        fresh,
-                        ops,
-                    )
-                elif fresh.is_deleting():
-                    await self._reconcile_deleting(
-                        session,
-                        fresh,
-                        ops,
-                        built.cluster,
-                    )
-                elif not (fresh.is_stopped() or fresh.is_failed()):
-                    # Ready / NotReady / Unknown: observe the worker side.
-                    await self._reconcile_observe(
-                        session,
-                        fresh,
-                        ops,
-                    )
-                # else settled (Stopped / *Failed): nothing to do.
+
+            # --- upstream phase state machine ---
+            if fresh.is_creating():
+                await self._reconcile_creating(
+                    None,
+                    fresh,
+                    ops,
+                    principal_identifier,
+                )
+            elif fresh.is_starting():
+                await self._reconcile_starting(
+                    None,
+                    fresh,
+                    ops,
+                    principal_identifier,
+                )
+            elif fresh.is_stopping():
+                await self._reconcile_stopping(
+                    None,
+                    fresh,
+                    ops,
+                )
+            elif fresh.is_deleting():
+                await self._reconcile_deleting(
+                    None,
+                    fresh,
+                    ops,
+                    built.cluster,
+                )
+            elif not (fresh.is_stopped() or fresh.is_failed()):
+                # Ready / NotReady / Unknown: observe the worker side.
+                await self._reconcile_observe(
+                    None,
+                    fresh,
+                    ops,
+                )
+            # else settled (Stopped / *Failed): nothing to do.
 
     async def _reconcile_creating(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         principal_identifier: str,
@@ -849,7 +874,7 @@ class GPUInstanceController:
 
     async def _reconcile_starting(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         principal_identifier: str,
@@ -902,7 +927,7 @@ class GPUInstanceController:
         await self._db_update_instance_status(session, fresh, read)
 
     async def _reconcile_stopping(
-        self, session: AsyncSession, fresh: GPUInstance, ops: ClusterOps
+        self, session: Optional[AsyncSession], fresh: GPUInstance, ops: ClusterOps
     ):
         """Issue stop until the worker reports Stopped, then settle to Stopped."""
         read = await ops.read_instance(fresh.name)
@@ -942,7 +967,7 @@ class GPUInstanceController:
 
     async def _reconcile_deleting(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         ops: ClusterOps,
         cluster: Cluster,
@@ -1037,7 +1062,7 @@ class GPUInstanceController:
         self._requeue_after(fresh, self._transitioning_interval)
 
     async def _cluster_unreachable_reason(
-        self, session: AsyncSession, cluster: Cluster
+        self, session: Optional[AsyncSession], cluster: Cluster
     ) -> Optional[str]:
         """Why the cluster cannot serve the instance right now, or None.
 
@@ -1058,6 +1083,9 @@ class GPUInstanceController:
             # deletion that never happened. The cluster row is still there, so
             # the row waits for it instead of claiming a deletion.
             return "the cluster was deleted"
+        if session is None:
+            async with async_session() as s:
+                return await self._cluster_unreachable_reason(s, cluster)
         if await _cluster_has_ready_worker(session, cluster):
             return None
         if await _cluster_has_worker(session, cluster):
@@ -1119,7 +1147,7 @@ class GPUInstanceController:
 
     async def _hold_deleting_unreachable(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         cluster: Cluster,
         reason: str,
@@ -1177,7 +1205,7 @@ class GPUInstanceController:
         self._requeue_after(fresh, self._transitioning_interval)
 
     async def _release_unfinalizable_row(
-        self, session: AsyncSession, fresh: GPUInstance
+        self, session: Optional[AsyncSession], fresh: GPUInstance
     ):
         """Release a row that can never finalize: its cluster or its owner is gone.
 
@@ -1195,17 +1223,24 @@ class GPUInstanceController:
         )
         await self._release_row(session, fresh)
 
-    async def _release_row(self, session: AsyncSession, fresh: GPUInstance):
+    async def _release_row(self, session: Optional[AsyncSession], fresh: GPUInstance):
         """Release the row: the template PV it opted into, then the row itself.
 
         Every release ends the same way — the instance's template PV is
         released with it, and the row goes — so they share the teardown.
         """
+        if session is None:
+            async with async_session() as s:
+                target = await GPUInstance.one_by_id(s, fresh.id)
+                if target is None:
+                    return
+                await self._release_row(s, target)
+                return
         await self._release_template_persistent_volume(session, fresh)
         await fresh.delete(session)
 
     async def _clear_deleting_unreachable_hold(
-        self, session: AsyncSession, fresh: GPUInstance
+        self, session: Optional[AsyncSession], fresh: GPUInstance
     ):
         """Drop the hold clock and its message once the delete lands.
 
@@ -1268,7 +1303,7 @@ class GPUInstanceController:
 
     async def _give_up_deleting_unreachable(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         cluster: Cluster,
         reason: str,
@@ -1306,7 +1341,7 @@ class GPUInstanceController:
         await self._release_row(session, fresh)
 
     async def _reconcile_observe(
-        self, session: AsyncSession, fresh: GPUInstance, ops: ClusterOps
+        self, session: Optional[AsyncSession], fresh: GPUInstance, ops: ClusterOps
     ):
         """Read the worker CR and merge its status back (change-gated).
 
@@ -1435,7 +1470,7 @@ class GPUInstanceController:
         )
 
     async def _db_update_instance_status(
-        self, session: AsyncSession, fresh: GPUInstance, downstream: dict
+        self, session: Optional[AsyncSession], fresh: GPUInstance, downstream: dict
     ):
         """Merge the worker CR status onto the row and write it back — only on a
         real change; a still-transitioning row that did not change is re-observed
@@ -1450,7 +1485,7 @@ class GPUInstanceController:
 
     async def _write_status(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         fresh: GPUInstance,
         expected: GPUInstanceStatus,
         *,
@@ -1464,6 +1499,18 @@ class GPUInstanceController:
         row is still transitioning, re-observe via an in-memory requeue instead
         of writing (no DB write, no bus event).
         """
+        if session is None:
+            async with async_session() as s:
+                target = await GPUInstance.one_by_id(s, fresh.id)
+                if target is None or target.deleted_at is not None:
+                    return
+                await self._write_status(
+                    s,
+                    target,
+                    expected,
+                    requeue_if_transitioning=requeue_if_transitioning,
+                )
+                return
         await session.refresh(fresh)
         current = fresh.status or GPUInstanceStatus()
         if (
@@ -1481,7 +1528,7 @@ class GPUInstanceController:
         )
 
     async def _write_phase_message(
-        self, session: AsyncSession, fresh: GPUInstance, message: str
+        self, session: Optional[AsyncSession], fresh: GPUInstance, message: str
     ):
         """Update only ``phase_message`` (keep the current phase) — for a
         transient action failure that will be retried via backoff."""
@@ -1572,9 +1619,14 @@ class GPUInstanceController:
 
     @staticmethod
     async def _aggregate_ssh_public_key_data(
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         instance: GPUInstance,
     ) -> str:
+        if session is None:
+            async with async_session() as s:
+                return await GPUInstanceController._aggregate_ssh_public_key_data(
+                    s, instance
+                )
         parts: List[str] = []
         for ref in instance.spec.ssh_public_keys or []:
             key = await GPUInstanceSSHPublicKey.first_by_fields(
@@ -1670,6 +1722,9 @@ class _PersistentVolumeFinalizeController:
         self._unreachable_tolerance: float = max(
             0, envs.GPU_INSTANCE_PV_FINALIZING_UNREACHABLE_TOLERANCE
         )
+        self._reconcile_semaphore = asyncio.Semaphore(
+            max(1, envs.GPU_INSTANCE_RECONCILE_CONCURRENCY)
+        )
 
     async def start(self):
         self._dispatch_task = asyncio.create_task(self._dispatch())
@@ -1724,7 +1779,8 @@ class _PersistentVolumeFinalizeController:
     async def _process(self, event: WorkEvent):
         keys = event.keys
         try:
-            await self._reconcile(event.object)
+            async with self._reconcile_semaphore:
+                await self._reconcile(event.object)
             # Success — reset the per-keys backoff counter.
             self._queue.forget(keys)
         except asyncio.CancelledError:
@@ -1787,21 +1843,22 @@ class _PersistentVolumeFinalizeController:
                 )
                 self._requeue_after(row, self._finalize_interval)
                 return
+            session.expunge_all()
 
-            probe = await self._probe_clusters(session, row, owner_identifier, clusters)
-            finalizing, phase_message, unreachable_since = self._verdict(row, probe)
-            if not finalizing:
-                await self._hard_delete(session, row)
-                return
+        probe = await self._probe_clusters(None, row, owner_identifier, clusters)
+        finalizing, phase_message, unreachable_since = self._verdict(row, probe)
+        if not finalizing:
+            await self._hard_delete(None, row)
+            return
 
-            await self._write_status(
-                session,
-                row,
-                finalizing=finalizing,
-                phase_message=phase_message,
-                unreachable_since=unreachable_since,
-            )
-            self._requeue_after(row, self._finalize_interval)
+        await self._write_status(
+            None,
+            row,
+            finalizing=finalizing,
+            phase_message=phase_message,
+            unreachable_since=unreachable_since,
+        )
+        self._requeue_after(row, self._finalize_interval)
 
     async def _live_clusters(self, session: AsyncSession) -> List[Cluster]:
         """The live Kubernetes clusters — the ones that can hold a downstream object.
@@ -1835,9 +1892,52 @@ class _PersistentVolumeFinalizeController:
         live = {cluster.id for cluster in clusters}
         return sorted(cid for cid in listed if cid in live)
 
+    async def _classify_probe_clusters(
+        self,
+        session: Optional[AsyncSession],
+        row,
+        clusters: List[Cluster],
+    ) -> Tuple[List[Cluster], List[int], List[int]]:
+        if session is None:
+            async with async_session() as s:
+                return await self._classify_probe_clusters(s, row, clusters)
+
+        reachable: List[Cluster] = []
+        finalizing: List[int] = []
+        unreachable: List[int] = []
+        status = row.status
+        listed = status.finalizing if status is not None else None
+        recorded = set(listed or [])
+        for cluster in clusters:
+            try:
+                if not await _cluster_has_ready_worker(session, cluster):
+                    if (
+                        not await _cluster_has_worker(session, cluster)
+                        and cluster.id not in recorded
+                    ):
+                        logger.info(
+                            "Skipping cluster %s for %s %s: it has no worker",
+                            cluster.id,
+                            self.SOURCE,
+                            row.name,
+                        )
+                        continue
+                    unreachable.append(cluster.id)
+                    continue
+                reachable.append(cluster)
+            except Exception:
+                logger.exception(
+                    "Failed checking the workers of cluster %s for %s %s",
+                    cluster.id,
+                    self.SOURCE,
+                    row.name,
+                )
+                finalizing.append(cluster.id)
+        return reachable, finalizing, unreachable
+
     async def _probe_clusters(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         row,
         owner_identifier: str,
         clusters: List[Cluster],
@@ -1849,51 +1949,10 @@ class _PersistentVolumeFinalizeController:
         workers are all down). A cluster whose probe errored is kept so the
         next round retries it.
         """
-        finalizing: List[int] = []
-        unreachable: List[int] = []
-        # The clusters a previous probe found holding the object. A worker row
-        # can disappear entirely (a worker without an ``external_id`` is deleted
-        # rather than soft-deleted), and an empty worker table must not make the
-        # finalizer forget that the row already recorded the cluster as a holder:
-        # that record is the stronger evidence.
-        status = row.status
-        listed = status.finalizing if status is not None else None
-        recorded = set(listed or [])
-        for cluster in clusters:
-            try:
-                if not await _cluster_has_ready_worker(session, cluster):
-                    if (
-                        not await _cluster_has_worker(session, cluster)
-                        and cluster.id not in recorded
-                    ):
-                        # The cluster never had a worker and the row never
-                        # recorded it, so it never held the downstream object:
-                        # the server creates it through the apiserver proxy,
-                        # which needs a READY worker.
-                        logger.info(
-                            "Skipping cluster %s for %s %s: it has no worker",
-                            cluster.id,
-                            self.SOURCE,
-                            row.name,
-                        )
-                        continue
-                    # The cluster has workers but none of them is READY, or its
-                    # worker rows are gone even though the row recorded it as a
-                    # holder. Either way the apiserver proxy cannot reach it, so
-                    # the remote delete cannot run now; wait for the connection
-                    # to come back.
-                    unreachable.append(cluster.id)
-                    continue
-            except Exception:
-                logger.exception(
-                    "Failed checking the workers of cluster %s for %s %s",
-                    cluster.id,
-                    self.SOURCE,
-                    row.name,
-                )
-                finalizing.append(cluster.id)
-                continue
-
+        reachable, finalizing, unreachable = await self._classify_probe_clusters(
+            session, row, clusters
+        )
+        for cluster in reachable:
             try:
                 ops = self._build_ops(cluster, owner_identifier)
                 async with ops:
@@ -2028,7 +2087,7 @@ class _PersistentVolumeFinalizeController:
 
     async def _write_status(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession],
         row,
         *,
         finalizing: Optional[List[int]] = None,
@@ -2038,6 +2097,19 @@ class _PersistentVolumeFinalizeController:
         """Persist ``finalizing`` / ``phase_message`` / ``unreachable_since`` onto
         status — but only on a real change, so a steady wait re-queues without a
         DB write."""
+        if session is None:
+            async with async_session() as s:
+                target = await self.MODEL.one_by_id(s, row.id)
+                if target is None or not target.is_deleting():
+                    return
+                await self._write_status(
+                    s,
+                    target,
+                    finalizing=finalizing,
+                    phase_message=phase_message,
+                    unreachable_since=unreachable_since,
+                )
+                return
         base = row.status or self.STATUS_CLS()
         target_finalizing = finalizing if finalizing is not None else base.finalizing
         if (
@@ -2055,7 +2127,14 @@ class _PersistentVolumeFinalizeController:
         )
         await row.update(session, source={"status": updated})
 
-    async def _hard_delete(self, session: AsyncSession, row):
+    async def _hard_delete(self, session: Optional[AsyncSession], row):
+        if session is None:
+            async with async_session() as s:
+                target = await self.MODEL.one_by_id(s, row.id)
+                if target is None:
+                    return
+                await self._hard_delete(s, target)
+                return
         try:
             await row.delete(session)
         except IntegrityError:
