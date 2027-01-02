@@ -1,7 +1,6 @@
 import asyncio
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-import inspect
 import logging
 from threading import Lock
 import time
@@ -355,8 +354,8 @@ class Worker:
             run_asyncio(self.start_async())
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
-        except Exception as e:
-            logger.exception(f"Error serving worker APIs: {e}")
+        except Exception:
+            logger.exception("Error serving worker APIs")
             sys.exit(1)
         finally:
             logger.info("Worker has shut down.")
@@ -383,19 +382,6 @@ class Worker:
     async def _graceful_shutdown(self) -> None:
         await asyncio.to_thread(self._stop_trace_proxy)
 
-    def _install_signal_handlers(self) -> None:
-        params = inspect.signature(add_signal_handlers_in_loop).parameters
-        accepts_shutdown_kwargs = (
-            "graceful_exit" in params and "on_shutdown" in params
-        ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts_shutdown_kwargs:
-            add_signal_handlers_in_loop(
-                on_shutdown=self._graceful_shutdown,
-                graceful_exit=True,
-            )
-        else:
-            add_signal_handlers_in_loop()
-
     async def start_async(self):
         """
         Start the worker.
@@ -405,7 +391,10 @@ class Worker:
 
         # Periodic threads use this loop to run coroutines, e.g. tunnel updates.
         self._loop = asyncio.get_running_loop()
-        self._install_signal_handlers()
+        add_signal_handlers_in_loop(
+            on_shutdown=self._graceful_shutdown,
+            graceful_exit=True,
+        )
 
         # Check version compatibility with server before registration
         await self._worker_manager.check_server_version()
