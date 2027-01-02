@@ -349,7 +349,7 @@ Bu zamanlama türü, kullanıcıların model örneğinin hangi GPU'ya dağıtıl
 
   Listeden bir veya daha fazla GPU seçin. Model örneği, kaynaklar izin verirse seçilen GPU'ya dağıtım yapmayı deneyecektir.
 
-  GGUF olmayan bir modelin çoğaltması birden fazla çalışana yayıldığında GPUStack, birincil çalışanı boş kaynaklara ve her çalışanda seçilen GPU sayısına göre belirler. Koşullar eşitse ilk seçilen (`gpu_ids` içinde ilk sırada yer alan) çalışan birincil çalışan olur.
+  GGUF olmayan bir modelin çoğaltması birden fazla çalışana yayıldığında GPUStack, birincil çalışanı boş kaynaklara ve her çalışanda seçilen GPU sayısına göre belirler. Koşullar eşitse ilk seçilen (`gpu_ids` içinde ilk sırada yer alan) çalışan birincil çalışan olur. Birincil çalışanı açıkça belirlemek için dağıtımın ortam değişkenlerinde [`GPUSTACK_MAIN_WORKER`](../environment-variables.md#model-deployment-configuration) ayarını kullanın.
 
 - **Çoğaltma başına GPU**
 

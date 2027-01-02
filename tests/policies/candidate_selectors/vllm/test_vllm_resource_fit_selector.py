@@ -1625,6 +1625,64 @@ async def test_manual_multi_worker_placement_follows_gpu_selection_order(
     ] == expected_workers
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reverse_workers', [False, True])
+@pytest.mark.parametrize(
+    'main_worker, gpu_ids, expected_workers',
+    [
+        (
+            'llm03-A100',
+            ['llm01-A100:cuda:0', 'llm02-A100:cuda:0', 'llm03-A100:cuda:0'],
+            ['llm03-A100', 'llm01-A100', 'llm02-A100'],
+        ),
+        # The named worker leads even when another worker has more selected GPUs.
+        (
+            'llm01-A100',
+            ['llm02-A100:cuda:0', 'llm02-A100:cuda:1', 'llm01-A100:cuda:0'],
+            ['llm01-A100', 'llm02-A100'],
+        ),
+        # A name outside the selection leaves the default order in place.
+        (
+            'llm03-A100',
+            ['llm02-A100:cuda:0', 'llm01-A100:cuda:0'],
+            ['llm02-A100', 'llm01-A100'],
+        ),
+        (
+            '',
+            ['llm02-A100:cuda:0', 'llm01-A100:cuda:0'],
+            ['llm02-A100', 'llm01-A100'],
+        ),
+    ],
+)
+async def test_manual_multi_worker_placement_honors_main_worker_env(
+    distributed_selector, reverse_workers, main_worker, gpu_ids, expected_workers
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+    if reverse_workers:
+        workers.reverse()
+    model = make_model(
+        len(gpu_ids),
+        gpu_ids,
+        backend_parameters=[f'--pipeline-parallel-size={len(gpu_ids)}'],
+        env={'GPUSTACK_MAIN_WORKER': main_worker},
+    )
+
+    [candidate] = await distributed_selector(model, []).select_candidates(workers)
+
+    assert [
+        candidate.worker.name,
+        *(worker.worker_name for worker in candidate.subordinate_workers),
+    ] == expected_workers
+    gpu_indexes = [candidate.gpu_indexes] + [
+        worker.gpu_indexes for worker in candidate.subordinate_workers
+    ]
+    assert sum(len(indexes) for indexes in gpu_indexes) == len(gpu_ids)
+
+
 def _distributed_instance(model, primary, follower, *, managed=False):
     instance = new_model_instance(2, 'existing', model.id, worker_id=primary)
     instance.model = model
@@ -1669,6 +1727,107 @@ async def test_ray_placement_skips_bound_workers_and_keeps_alternatives(
     workers.append(linux_nvidia_0_4090_24gx1())
     [candidate] = await selector().select_candidates(workers)
     assert set(member_worker_ids(candidate)) == {w.id for w in workers} - {busy}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'main_worker, reason',
+    [
+        ('llm03-A100', 'not available for this placement'),
+        ('llm04-A100', 'no GPUs are selected on it'),
+    ],
+)
+async def test_manual_placement_warns_when_main_worker_cannot_lead(
+    distributed_selector, caplog, main_worker, reason
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+    model = make_model(
+        2,
+        [f'{worker.name}:cuda:0' for worker in workers],
+        backend=BackendEnum.VLLM,
+        backend_parameters=['--pipeline-parallel-size=2'],
+        env={'GPUSTACK_MAIN_WORKER': main_worker},
+    )
+    # Ray allows one distributed instance per worker, so llm03 is filtered out.
+    existing = _distributed_instance(
+        make_model(backend=BackendEnum.VLLM), workers[2].id, 333
+    )
+
+    [candidate] = await distributed_selector(model, [existing]).select_candidates(
+        workers
+    )
+
+    assert member_worker_ids(candidate) == [workers[0].id, workers[1].id]
+    [warning] = [r for r in caplog.records if 'GPUSTACK_MAIN_WORKER' in r.message]
+    assert warning.levelname == 'WARNING'
+    assert main_worker in warning.message
+    assert reason in warning.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'env, expected_workers, overcommit',
+    [
+        ({}, ['llm02-A100', 'llm03-A100'], False),
+        ({'GPUSTACK_MAIN_WORKER': 'llm01-A100'}, ['llm01-A100', 'llm02-A100'], True),
+        ({'GPUSTACK_MAIN_WORKER': 'llm03-A100'}, ['llm03-A100', 'llm02-A100'], False),
+    ],
+)
+async def test_manual_main_worker_takes_precedence_over_free_vram(
+    distributed_selector, caplog, env, expected_workers, overcommit
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+    holder = new_model_instance(2, 'holder', 2, worker_id=workers[0].id)
+    holder.gpu_indexes = [0]
+    holder.computed_resource_claim = ComputedResourceClaim(
+        ram=0, vram={0: workers[0].status.gpu_devices[0].memory.total // 2}
+    )
+    model = make_model(
+        2,
+        [f'{worker.name}:cuda:0' for worker in workers],
+        backend_parameters=['--pipeline-parallel-size=2'],
+        env=env,
+    )
+
+    [candidate] = await distributed_selector(model, [holder]).select_candidates(workers)
+
+    assert [
+        candidate.worker.name,
+        *(worker.worker_name for worker in candidate.subordinate_workers),
+    ] == expected_workers
+    assert bool(candidate.overcommit) is overcommit
+    assert 'GPUSTACK_MAIN_WORKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('main_worker', ['llm01-A100', 'host01-7800'])
+async def test_manual_main_worker_selects_the_gpu_type_of_its_group(
+    distributed_selector, main_worker
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_rocm_1_7800_16gx1(),
+        linux_rocm_2_7800_16gx2(),
+    ]
+    model = make_model(
+        2,
+        [f'{w.name}:{w.status.gpu_devices[0].type}:0' for w in workers],
+        backend_parameters=['--pipeline-parallel-size=2'],
+        env={'GPUSTACK_MAIN_WORKER': main_worker},
+    )
+
+    candidates = await distributed_selector(model, []).select_candidates(workers)
+
+    assert [candidate.worker.name for candidate in candidates] == [main_worker]
 
 
 @pytest.mark.asyncio

@@ -255,6 +255,13 @@ def get_vram_claim_from_model_env(model: Model) -> Optional[int]:
     return None
 
 
+def get_main_worker_from_model_env(model: Model) -> Optional[str]:
+    """
+    Get the main worker name from model environment variable 'GPUSTACK_MAIN_WORKER' if set.
+    """
+    return ((model.env or {}).get('GPUSTACK_MAIN_WORKER') or '').strip() or None
+
+
 def should_skip_gpu_count_check(
     model: Model, *, backend_family: Optional[str] = None
 ) -> bool:

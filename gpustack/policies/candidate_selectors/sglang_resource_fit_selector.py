@@ -971,19 +971,18 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """Apply the same launch constraints to trial groups and final placements."""
         if not self._is_diffusion:
             candidates = [c for c in candidates if self._fits_parallelism(c)]
+        preferred = self._preferred_main_worker()
+        if preferred and candidates:
+            candidates = [
+                c
+                for c in candidates
+                if not c.subordinate_workers or c.worker.name == preferred
+            ]
+            if not candidates:
+                self._add_message(
+                    f"GPUSTACK_MAIN_WORKER requires {preferred} as the primary Worker."
+                )
         if self._managed_sglang and candidates:
-            preferred = self._pinned_router_primary()
-            if preferred:
-                candidates = [
-                    c
-                    for c in candidates
-                    if not c.subordinate_workers or c.worker.name == preferred
-                ]
-                if not candidates:
-                    self._add_message(
-                        f"GPUSTACK_MAIN_WORKER requires {preferred} as the primary Worker."
-                    )
-                    return []
             rejected = candidates
             candidates = reserve_sglang_smg_ram(candidates, self)
             if not candidates:
@@ -1263,16 +1262,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         return self._prefer_balanced_manual_pool(
             workers, gpu_memory_utilization, gpu_type
         ) or self._promote_manual_router_primary(
-            super()._rank_manual_workers(workers, gpu_memory_utilization, gpu_type),
+            self._sort_manual_workers(workers, gpu_memory_utilization, gpu_type),
             gpu_memory_utilization,
             gpu_type,
         )
-
-    def _pinned_router_primary(self) -> Optional[str]:
-        if not self._managed_sglang or not self._selected_gpu_workers:
-            return None
-        preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
-        return preferred if preferred in self._selected_gpu_workers else None
 
     def _promote_manual_router_primary(
         self,
@@ -1282,8 +1275,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         *,
         split_stages: bool = False,
     ) -> List[Worker]:
-        """Place a Worker able to host the managed Router first in manual fallback ranking."""
-        if not self._managed_sglang or len(workers) < 2:
+        """Place the named primary, or a Worker able to host the managed Router, first
+        in manual fallback ranking.
+        """
+        preferred = self._preferred_main_worker()
+        if len(workers) < 2 or not (self._managed_sglang or preferred):
             return workers
 
         pins = self._selected_gpu_indexes_by_gpu_type_and_worker.get(gpu_type, {})
@@ -1305,7 +1301,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 split_stages or len(pins.get(worker.name, [])) == width
             )
 
-        if preferred := self._pinned_router_primary():
+        if preferred:
             for index, worker in enumerate(workers):
                 if worker.name != preferred:
                     continue
@@ -1449,7 +1445,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """Keep a complete group starting at a viable primary whenever possible."""
         can_host = {}
         fallback = []
-        preferred = self._pinned_router_primary()
+        preferred = self._preferred_main_worker()
         for pool in reversed(pools):
             if len(pool) < count:
                 continue
@@ -1459,8 +1455,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 ordered = sorted(pool, key=lambda w: w.name != preferred)
                 if ordered[0].name != preferred:
                     logger.warning(
-                        "Skipping router promotion because GPUSTACK_MAIN_WORKER "
-                        "selects %s outside this group.",
+                        "Skipping this group because GPUSTACK_MAIN_WORKER selects "
+                        "%s outside it.",
                         preferred,
                     )
                     continue
@@ -1713,7 +1709,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not fractions:
             return
         min_fraction, max_fraction = min(fractions), max(fractions)
-        preferred = self._pinned_router_primary()
+        preferred = self._preferred_main_worker()
         router_hosts = set()
         devices = []
         for worker in workers:
